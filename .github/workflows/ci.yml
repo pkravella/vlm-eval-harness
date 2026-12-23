@@ -1,0 +1,46 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Rust
+        run: rustup toolchain install stable --profile minimal && rustup default stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install ffmpeg (Linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y ffmpeg
+      - name: Install ffmpeg (macOS)
+        if: runner.os == 'macOS'
+        run: brew install ffmpeg
+      - name: Test
+        run: cargo test --workspace --locked
+      - name: Smoke test run, diff and gate
+        run: |
+          ffmpeg -loglevel error -f lavfi -i testsrc=size=320x240:rate=30 -t 3 -pix_fmt yuv420p sample.mp4
+          cargo build --locked
+          bin=target/debug/streamdiff
+          $bin run --config examples/eval.toml --video sample.mp4 --out baseline.duckdb
+          $bin run --config examples/eval.toml --video sample.mp4 --out candidate.duckdb
+          $bin diff baseline.duckdb candidate.duckdb --format markdown >> "$GITHUB_STEP_SUMMARY"
+          # No latency rule: timing on shared runners is too noisy.
+          printf '[thresholds]\ndrop_rate_max = 0.0\n' > ci-gate.toml
+          $bin gate baseline.duckdb candidate.duckdb --rules ci-gate.toml

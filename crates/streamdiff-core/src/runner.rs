@@ -82,7 +82,7 @@ pub fn build_runner(cfg: &RunnerConfig) -> Result<Box<dyn Runner>> {
             json_mode: *json_mode,
         })?)),
         RunnerConfig::StdioJsonl { .. } => {
-            bail!("stdio_jsonl runner is scheduled for Phase 3; use type = \"stub\" for now")
+            bail!("the stdio_jsonl runner is not implemented yet")
         }
     }
 }

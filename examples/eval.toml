@@ -1,6 +1,6 @@
 # Example streamdiff evaluation config.
-# Phase 1 supports the "stub" runner; "onnx_yolo", "openai_vlm", and "stdio_jsonl"
-# are reserved in the schema for Phases 2-3.
+# Uses the "stub" runner, which needs no model. See yolo_eval.toml and vlm_eval.toml for
+# real models.
 
 video_uri = "sample.mp4"
 clock_mode = "deterministic" # "deterministic" | "realtime"
@@ -20,20 +20,3 @@ version = "0.1.0"
 type = "stub"
 simulated_latency_ms = 8.0
 detections_per_frame = 2
-
-# Phase 2 example:
-# [runner]
-# type = "onnx_yolo"
-# model_path = "models/yolo11n.onnx"
-# conf_threshold = 0.25
-# iou_threshold = 0.45
-# enable_tracking = true
-
-# Phase 3 example:
-# [runner]
-# type = "openai_vlm"
-# endpoint = "http://localhost:8000/v1/chat/completions"
-# model = "Qwen2.5-VL-7B-Instruct"
-# prompt = "List any safety hazards visible in this frame as JSON."
-# sample_every_n_frames = 30
-# stream = true
