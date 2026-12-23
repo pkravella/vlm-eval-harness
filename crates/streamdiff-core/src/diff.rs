@@ -1,4 +1,5 @@
 use crate::config::GateThresholds;
+use crate::tracker::box_iou;
 use anyhow::{Context, Result};
 use duckdb::Connection;
 use serde::Serialize;
@@ -21,6 +22,11 @@ pub struct RunStats {
     pub latency_p50_ms: f64,
     pub latency_p95_ms: f64,
     pub detections_total: u64,
+    pub unique_tracks: u64,
+    pub track_frag_rate: Option<f64>,
+    pub mean_track_len_frames: Option<f64>,
+    pub det_flicker_rate: Option<f64>,
+    pub box_iou_jitter: Option<f64>,
     pub vlm_events_total: u64,
     pub vlm_ttft_p50_ms: Option<f64>,
     pub vlm_ttft_p95_ms: Option<f64>,
@@ -136,6 +142,36 @@ pub fn compute_diff(baseline_db: &Path, candidate_db: &Path, window_ms: f64) -> 
         ),
     ];
 
+    if baseline.detections_total > 0 || candidate.detections_total > 0 {
+        deltas.push(metric_delta(
+            "det_flicker_rate",
+            baseline.det_flicker_rate.unwrap_or(0.0),
+            candidate.det_flicker_rate.unwrap_or(0.0),
+        ));
+        if baseline.unique_tracks > 0 || candidate.unique_tracks > 0 {
+            deltas.push(metric_delta(
+                "unique_tracks",
+                baseline.unique_tracks as f64,
+                candidate.unique_tracks as f64,
+            ));
+            deltas.push(metric_delta(
+                "track_frag_rate",
+                baseline.track_frag_rate.unwrap_or(0.0),
+                candidate.track_frag_rate.unwrap_or(0.0),
+            ));
+            deltas.push(metric_delta(
+                "mean_track_len_frames",
+                baseline.mean_track_len_frames.unwrap_or(0.0),
+                candidate.mean_track_len_frames.unwrap_or(0.0),
+            ));
+            deltas.push(metric_delta(
+                "box_iou_jitter",
+                baseline.box_iou_jitter.unwrap_or(0.0),
+                candidate.box_iou_jitter.unwrap_or(0.0),
+            ));
+        }
+    }
+
     if baseline.vlm_events_total > 0 || candidate.vlm_events_total > 0 {
         deltas.push(metric_delta(
             "vlm_ttft_p50_ms",
@@ -232,6 +268,19 @@ pub fn evaluate_gate(report: &DiffReport, thresholds: &GateThresholds) -> GateRe
         });
     }
 
+    if let Some(limit) = thresholds.track_frag_rate_increase
+        && let (Some(base_frag), Some(cand_frag)) =
+            (report.baseline.track_frag_rate, report.candidate.track_frag_rate)
+    {
+        let increase = cand_frag - base_frag;
+        checks.push(GateCheck {
+            rule: "track_frag_rate_increase".to_string(),
+            limit,
+            actual: increase,
+            passed: increase <= limit,
+        });
+    }
+
     if let Some(limit) = thresholds.vlm_ttft_p95_ms_max
         && let Some(actual) = report.candidate.vlm_ttft_p95_ms
     {
@@ -307,6 +356,8 @@ fn load_run_stats(conn: &Connection) -> Result<RunStats> {
         |r| r.get(0),
     )?;
 
+    let det_stats = load_detection_stability_stats(conn, &run_id)?;
+
     let (vlm_events_total, vlm_ttft_p50_ms, vlm_ttft_p95_ms, vlm_total_p95_ms): (
         i64,
         Option<f64>,
@@ -339,6 +390,11 @@ fn load_run_stats(conn: &Connection) -> Result<RunStats> {
         latency_p50_ms: p50,
         latency_p95_ms: p95,
         detections_total: detections_total as u64,
+        unique_tracks: det_stats.unique_tracks,
+        track_frag_rate: det_stats.track_frag_rate,
+        mean_track_len_frames: det_stats.mean_track_len_frames,
+        det_flicker_rate: det_stats.det_flicker_rate,
+        box_iou_jitter: det_stats.box_iou_jitter,
         vlm_events_total: vlm_events_total as u64,
         vlm_ttft_p50_ms,
         vlm_ttft_p95_ms,
@@ -442,6 +498,113 @@ fn compute_vlm_agreement(
     } else {
         Ok((Some(matches as f64 / aligned as f64), aligned))
     }
+}
+
+struct DetectionStabilityStats {
+    unique_tracks: u64,
+    track_frag_rate: Option<f64>,
+    mean_track_len_frames: Option<f64>,
+    det_flicker_rate: Option<f64>,
+    box_iou_jitter: Option<f64>,
+}
+
+fn load_detection_stability_stats(
+    conn: &Connection,
+    run_id: &str,
+) -> Result<DetectionStabilityStats> {
+    let mut frame_counts_stmt = conn.prepare(
+        "SELECT f.frame_idx, COUNT(d.frame_idx)
+         FROM frame_events f
+         LEFT JOIN detections d
+           ON f.run_id = d.run_id AND f.frame_idx = d.frame_idx
+         WHERE f.run_id = ?1 AND NOT f.dropped
+         GROUP BY f.frame_idx
+         ORDER BY f.frame_idx",
+    )?;
+    let counts: Vec<i64> = frame_counts_stmt
+        .query_map([run_id], |r| r.get::<_, i64>(1))?
+        .collect::<Result<Vec<_>, _>>()?;
+
+    let det_flicker_rate = if counts.len() >= 2 {
+        let mut sum = 0.0_f64;
+        for w in counts.windows(2) {
+            let prev = w[0];
+            let curr = w[1];
+            sum += (curr - prev).abs() as f64 / prev.max(1) as f64;
+        }
+        Some(sum / (counts.len() - 1) as f64)
+    } else {
+        None
+    };
+
+    let duration_secs: f64 = conn
+        .query_row(
+            "SELECT COALESCE((MAX(stream_ts_ms) - MIN(stream_ts_ms)) / 1000.0, 0.0)
+             FROM frame_events WHERE run_id = ?1",
+            [run_id],
+            |r| r.get(0),
+        )
+        .unwrap_or(0.0_f64)
+        .max(1e-3);
+
+    let mut track_stmt = conn.prepare(
+        "SELECT track_id, frame_idx, x1, y1, x2, y2
+         FROM detections
+         WHERE run_id = ?1 AND track_id IS NOT NULL
+         ORDER BY track_id, frame_idx",
+    )?;
+    let rows = track_stmt.query_map([run_id], |r| {
+        Ok((
+            r.get::<_, i64>(0)?,
+            r.get::<_, i64>(1)?,
+            [
+                r.get::<_, f32>(2)?,
+                r.get::<_, f32>(3)?,
+                r.get::<_, f32>(4)?,
+                r.get::<_, f32>(5)?,
+            ],
+        ))
+    })?;
+
+    let mut track_counts: BTreeMap<i64, u64> = BTreeMap::new();
+    let mut prev_by_track: Option<(i64, i64, [f32; 4])> = None;
+    let mut jitter_sum = 0.0_f64;
+    let mut jitter_n = 0u64;
+
+    for row in rows {
+        let (tid, fidx, bbox) = row?;
+        *track_counts.entry(tid).or_insert(0) += 1;
+        if let Some((prev_tid, prev_fidx, prev_bbox)) = prev_by_track
+            && prev_tid == tid
+            && fidx == prev_fidx + 1
+        {
+            jitter_sum += (1.0 - box_iou(prev_bbox, bbox)) as f64;
+            jitter_n += 1;
+        }
+        prev_by_track = Some((tid, fidx, bbox));
+    }
+
+    let unique_tracks = track_counts.len() as u64;
+    if unique_tracks == 0 {
+        return Ok(DetectionStabilityStats {
+            unique_tracks: 0,
+            track_frag_rate: None,
+            mean_track_len_frames: None,
+            det_flicker_rate,
+            box_iou_jitter: None,
+        });
+    }
+
+    let short_tracks = track_counts.values().filter(|&&c| c <= 5).count() as f64;
+    let total_track_frames: u64 = track_counts.values().sum();
+
+    Ok(DetectionStabilityStats {
+        unique_tracks,
+        track_frag_rate: Some(short_tracks / duration_secs),
+        mean_track_len_frames: Some(total_track_frames as f64 / unique_tracks as f64),
+        det_flicker_rate,
+        box_iou_jitter: (jitter_n > 0).then_some(jitter_sum / jitter_n as f64),
+    })
 }
 
 fn short_hash(s: &str) -> &str {

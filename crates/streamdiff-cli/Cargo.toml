@@ -8,6 +8,12 @@ license.workspace = true
 name = "streamdiff"
 path = "src/main.rs"
 
+[features]
+default = []
+coreml = ["streamdiff-core/coreml"]
+cuda = ["streamdiff-core/cuda"]
+tensorrt = ["streamdiff-core/tensorrt"]
+
 [dependencies]
 anyhow.workspace = true
 clap.workspace = true

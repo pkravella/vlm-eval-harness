@@ -1,0 +1,35 @@
+# Example config for running a local YOLO ONNX model with ByteTrack-style tracking.
+# Do NOT commit Ultralytics AGPL-3.0 weights to an Apache-2.0 repo; export locally, e.g.:
+#   pip install ultralytics
+#   yolo export model=yolo11n.pt format=onnx imgsz=640 simplify=true
+#
+# Build acceleration flags:
+#   Default (CPU):     cargo build --release
+#   macOS (CoreML):    cargo build --release --features coreml
+#   Ubuntu (CUDA):     cargo build --release --features cuda
+#   Ubuntu (TensorRT): cargo build --release --features tensorrt
+
+video_uri = "sample.mp4"
+clock_mode = "deterministic" # "deterministic" | "realtime"
+deadline_ms = 33.3
+warmup_frames = 2
+max_frames = 300
+window_ms = 1000.0
+
+[model]
+name = "yolo11n"
+version = "baseline"
+
+[runner]
+type = "onnx_yolo"
+model_path = "models/yolo11n.onnx"
+input_size = 640
+conf_threshold = 0.25
+iou_threshold = 0.45
+# Optional plain-text file (one class name per line); defaults to class_0, class_1, ...
+# labels_path = "models/labels.txt"
+enable_tracking = true
+track_high_thresh = 0.5
+track_low_thresh = 0.1
+track_match_iou = 0.25
+track_max_lost_frames = 30

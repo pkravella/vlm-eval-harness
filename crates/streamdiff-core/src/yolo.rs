@@ -1,0 +1,473 @@
+use crate::runner::{Runner, RunnerOutput};
+use crate::schema::Detection;
+use crate::tracker::{ByteTracker, TrackerConfig, box_iou};
+use crate::video::Frame;
+use anyhow::{Context, Result, bail};
+use ort::session::Session;
+use ort::value::Tensor;
+use std::fs;
+use std::path::Path;
+
+#[derive(Debug, Clone)]
+pub struct OnnxYoloOptions {
+    pub model_path: String,
+    pub input_size: u32,
+    pub conf_threshold: f32,
+    pub iou_threshold: f32,
+    pub labels_path: Option<String>,
+    pub enable_tracking: bool,
+    pub tracker: TrackerConfig,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct LetterboxTransform {
+    pub scale: f32,
+    pub pad_x: f32,
+    pub pad_y: f32,
+    pub orig_w: f32,
+    pub orig_h: f32,
+}
+
+pub struct OnnxYoloRunner {
+    session: Session,
+    input_name: String,
+    opts: OnnxYoloOptions,
+    labels: Vec<String>,
+    tracker: Option<ByteTracker>,
+    runtime_label: &'static str,
+}
+
+impl OnnxYoloRunner {
+    pub fn new(opts: OnnxYoloOptions) -> Result<Self> {
+        if !Path::new(&opts.model_path).exists() {
+            bail!("YOLO ONNX model not found: {}", opts.model_path);
+        }
+        if opts.input_size == 0 {
+            bail!("input_size must be > 0");
+        }
+
+        let labels = match &opts.labels_path {
+            Some(path) => load_labels(Path::new(path))?,
+            None => Vec::new(),
+        };
+
+        let (env, runtime_label) = init_ort_env()?;
+        let mut builder =
+            Session::builder(&env).map_err(|e| anyhow::anyhow!("ort session builder: {e}"))?;
+        let session = builder
+            .commit_from_file(&opts.model_path)
+            .map_err(|e| anyhow::anyhow!("failed to load ONNX model {}: {e}", opts.model_path))?;
+
+        let input_name = session
+            .inputs()
+            .first()
+            .map(|i| i.name().to_string())
+            .context("ONNX model has no inputs")?;
+
+        let tracker = opts.enable_tracking.then(|| ByteTracker::new(opts.tracker.clone()));
+
+        Ok(Self {
+            session,
+            input_name,
+            opts,
+            labels,
+            tracker,
+            runtime_label,
+        })
+    }
+
+    fn class_name(&self, class_id: i32) -> String {
+        if class_id >= 0
+            && let Some(label) = self.labels.get(class_id as usize)
+        {
+            return label.clone();
+        }
+        format!("class_{class_id}")
+    }
+}
+
+impl Runner for OnnxYoloRunner {
+    fn runtime_name(&self) -> &'static str {
+        self.runtime_label
+    }
+
+    fn run_frame(&mut self, run_id: &str, frame: &Frame) -> Result<RunnerOutput> {
+        let size = self.opts.input_size as usize;
+        let (nchw, lb) = letterbox_rgb_to_nchw(&frame.rgb, frame.width, frame.height, size)?;
+
+        let input_tensor = Tensor::from_array(([1usize, 3, size, size], nchw))
+            .map_err(|e| anyhow::anyhow!("failed to build input tensor: {e}"))?;
+
+        let outputs = self
+            .session
+            .run(ort::inputs![self.input_name.as_str() => input_tensor])
+            .map_err(|e| anyhow::anyhow!("ONNX inference failed: {e}"))?;
+
+        let (_, first_output) = outputs
+            .iter()
+            .next()
+            .context("ONNX model produced no outputs")?;
+        let (shape, data) = first_output
+            .try_extract_tensor::<f32>()
+            .map_err(|e| anyhow::anyhow!("failed to extract float32 output tensor: {e}"))?;
+
+        let dims: Vec<i64> = shape.iter().copied().collect();
+        let raw_boxes = decode_yolo_output(
+            &dims,
+            data,
+            self.opts.conf_threshold,
+            self.opts.iou_threshold,
+            lb,
+        )?;
+        drop(outputs);
+
+        let dets: Vec<Detection> = raw_boxes
+            .into_iter()
+            .map(|b| Detection {
+                run_id: run_id.to_string(),
+                frame_idx: frame.index,
+                stream_ts_ms: frame.stream_ts_ms,
+                track_id: None,
+                class_id: b.class_id,
+                class_name: self.class_name(b.class_id),
+                score: b.score,
+                x1: b.x1,
+                y1: b.y1,
+                x2: b.x2,
+                y2: b.y2,
+            })
+            .collect();
+
+        let detections = match &mut self.tracker {
+            Some(tracker) => tracker.update(frame.index, dets),
+            None => dets,
+        };
+
+        Ok(RunnerOutput {
+            detections,
+            vlm_events: Vec::new(),
+        })
+    }
+}
+
+fn init_ort_env() -> Result<(ort::environment::Environment, &'static str)> {
+    #[cfg(feature = "tensorrt")]
+    {
+        let env = ort::init()
+            .with_execution_providers([ort::ep::TensorRT::default().build()])
+            .build()
+            .map_err(|e| anyhow::anyhow!("failed to init ort with TensorRT: {e}"))?;
+        return Ok((env, "ort-tensorrt"));
+    }
+
+    #[cfg(all(feature = "cuda", not(feature = "tensorrt")))]
+    {
+        let env = ort::init()
+            .with_execution_providers([ort::ep::CUDA::default().build()])
+            .build()
+            .map_err(|e| anyhow::anyhow!("failed to init ort with CUDA: {e}"))?;
+        return Ok((env, "ort-cuda"));
+    }
+
+    #[cfg(all(feature = "coreml", not(feature = "cuda"), not(feature = "tensorrt")))]
+    {
+        let env = ort::init()
+            .with_execution_providers([ort::ep::CoreML::default().build()])
+            .build()
+            .map_err(|e| anyhow::anyhow!("failed to init ort with CoreML: {e}"))?;
+        return Ok((env, "ort-coreml"));
+    }
+
+    #[cfg(not(any(feature = "coreml", feature = "cuda", feature = "tensorrt")))]
+    {
+        let env = ort::init()
+            .build()
+            .map_err(|e| anyhow::anyhow!("failed to init ort CPU runtime: {e}"))?;
+        Ok((env, "ort-cpu"))
+    }
+}
+
+fn load_labels(path: &Path) -> Result<Vec<String>> {
+    let raw = fs::read_to_string(path)
+        .with_context(|| format!("failed to read labels file {}", path.display()))?;
+    Ok(raw
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(ToOwned::to_owned)
+        .collect())
+}
+
+/// Aspect-preserving resize with constant gray padding (114/255) into NCHW float32 `[0, 1]`.
+pub fn letterbox_rgb_to_nchw(
+    rgb: &[u8],
+    src_w: u32,
+    src_h: u32,
+    dst: usize,
+) -> Result<(Vec<f32>, LetterboxTransform)> {
+    let expected = (src_w as usize) * (src_h as usize) * 3;
+    if rgb.len() != expected {
+        bail!("RGB buffer mismatch: expected {expected} bytes, got {}", rgb.len());
+    }
+    if src_w == 0 || src_h == 0 || dst == 0 {
+        bail!("invalid image dimensions for letterbox");
+    }
+
+    let scale = (dst as f32 / src_w as f32).min(dst as f32 / src_h as f32);
+    let new_w = ((src_w as f32 * scale).round() as usize).clamp(1, dst);
+    let new_h = ((src_h as f32 * scale).round() as usize).clamp(1, dst);
+    let pad_x = (dst - new_w) / 2;
+    let pad_y = (dst - new_h) / 2;
+
+    let plane = dst * dst;
+    let pad_val = 114.0_f32 / 255.0_f32;
+    let mut out = vec![pad_val; 3 * plane];
+
+    for y in 0..new_h {
+        let sy = ((y as f32 + 0.5) / scale - 0.5).clamp(0.0, (src_h - 1) as f32);
+        let y0 = sy.floor() as usize;
+        let y1 = (y0 + 1).min(src_h as usize - 1);
+        let fy = sy - y0 as f32;
+        let dy = y + pad_y;
+
+        for x in 0..new_w {
+            let sx = ((x as f32 + 0.5) / scale - 0.5).clamp(0.0, (src_w - 1) as f32);
+            let x0 = sx.floor() as usize;
+            let x1 = (x0 + 1).min(src_w as usize - 1);
+            let fx = sx - x0 as f32;
+            let dx = x + pad_x;
+            let out_idx = dy * dst + dx;
+
+            for c in 0..3 {
+                let p00 = rgb[(y0 * src_w as usize + x0) * 3 + c] as f32;
+                let p10 = rgb[(y0 * src_w as usize + x1) * 3 + c] as f32;
+                let p01 = rgb[(y1 * src_w as usize + x0) * 3 + c] as f32;
+                let p11 = rgb[(y1 * src_w as usize + x1) * 3 + c] as f32;
+                let top = p00 + (p10 - p00) * fx;
+                let bot = p01 + (p11 - p01) * fx;
+                out[c * plane + out_idx] = (top + (bot - top) * fy) / 255.0;
+            }
+        }
+    }
+
+    Ok((
+        out,
+        LetterboxTransform {
+            scale,
+            pad_x: pad_x as f32,
+            pad_y: pad_y as f32,
+            orig_w: src_w as f32,
+            orig_h: src_h as f32,
+        },
+    ))
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct DecodedBox {
+    pub x1: f32,
+    pub y1: f32,
+    pub x2: f32,
+    pub y2: f32,
+    pub score: f32,
+    pub class_id: i32,
+}
+
+/// Decodes common YOLO ONNX output layouts:
+/// - `[1, 4 + C, N]` (standard anchor-free export)
+/// - `[1, N, 6]` (end-to-end NMS export: `x1, y1, x2, y2, score, class_id`)
+pub fn decode_yolo_output(
+    dims: &[i64],
+    data: &[f32],
+    conf_thresh: f32,
+    iou_thresh: f32,
+    lb: LetterboxTransform,
+) -> Result<Vec<DecodedBox>> {
+    if dims.len() != 3 || dims[0] != 1 {
+        bail!("unsupported YOLO output shape: {dims:?} (expected [1, 4+C, N] or [1, N, 6])");
+    }
+
+    let d1 = dims[1] as usize;
+    let d2 = dims[2] as usize;
+    if data.len() < d1 * d2 {
+        bail!("YOLO output buffer smaller than shape {dims:?}");
+    }
+
+    // End-to-end NMS format: [1, N, 6]
+    if d2 == 6 {
+        let mut boxes = Vec::new();
+        for i in 0..d1 {
+            let base = i * 6;
+            let score = data[base + 4];
+            if score < conf_thresh {
+                continue;
+            }
+            let (x1, y1, x2, y2) =
+                unletterbox(data[base], data[base + 1], data[base + 2], data[base + 3], lb);
+            if x2 > x1 && y2 > y1 {
+                boxes.push(DecodedBox {
+                    x1,
+                    y1,
+                    x2,
+                    y2,
+                    score,
+                    class_id: data[base + 5].round() as i32,
+                });
+            }
+        }
+        return Ok(boxes);
+    }
+
+    // Anchor-free [1, 4+C, N] (or transposed [1, N, 4+C]).
+    // Real exports have many more anchors than channels (e.g. 8400 vs 84), so `d1 <= d2`
+    // cleanly distinguishes the standard layout from transposed exports.
+    let (channels, anchors, transposed) = if d1 <= d2 {
+        (d1, d2, false)
+    } else {
+        (d2, d1, true)
+    };
+    if channels <= 4 {
+        bail!("invalid YOLO channel dimension in shape {dims:?}");
+    }
+    let num_classes = channels - 4;
+    let mut candidates = Vec::new();
+
+    for a in 0..anchors {
+        let at = |c: usize| -> f32 {
+            if transposed {
+                data[a * channels + c]
+            } else {
+                data[c * anchors + a]
+            }
+        };
+
+        let mut best_score = 0.0_f32;
+        let mut best_cls = 0i32;
+        for c in 0..num_classes {
+            let s = at(4 + c);
+            if s > best_score {
+                best_score = s;
+                best_cls = c as i32;
+            }
+        }
+        if best_score < conf_thresh {
+            continue;
+        }
+
+        let cx = at(0);
+        let cy = at(1);
+        let w = at(2);
+        let h = at(3);
+        let (x1, y1, x2, y2) =
+            unletterbox(cx - w * 0.5, cy - h * 0.5, cx + w * 0.5, cy + h * 0.5, lb);
+        if x2 > x1 && y2 > y1 {
+            candidates.push(DecodedBox {
+                x1,
+                y1,
+                x2,
+                y2,
+                score: best_score,
+                class_id: best_cls,
+            });
+        }
+    }
+
+    Ok(class_aware_nms(candidates, iou_thresh))
+}
+
+fn unletterbox(x1: f32, y1: f32, x2: f32, y2: f32, lb: LetterboxTransform) -> (f32, f32, f32, f32) {
+    let inv = 1.0 / lb.scale;
+    (
+        ((x1 - lb.pad_x) * inv).clamp(0.0, lb.orig_w),
+        ((y1 - lb.pad_y) * inv).clamp(0.0, lb.orig_h),
+        ((x2 - lb.pad_x) * inv).clamp(0.0, lb.orig_w),
+        ((y2 - lb.pad_y) * inv).clamp(0.0, lb.orig_h),
+    )
+}
+
+pub fn class_aware_nms(mut boxes: Vec<DecodedBox>, iou_thresh: f32) -> Vec<DecodedBox> {
+    boxes.sort_by(|a, b| b.score.total_cmp(&a.score));
+    let mut keep: Vec<DecodedBox> = Vec::new();
+    for b in boxes {
+        let suppressed = keep.iter().any(|k| {
+            k.class_id == b.class_id
+                && box_iou([k.x1, k.y1, k.x2, k.y2], [b.x1, b.y1, b.x2, b.y2]) > iou_thresh
+        });
+        if !suppressed {
+            keep.push(b);
+        }
+    }
+    keep
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn letterbox_preserves_aspect_and_pads() {
+        let w = 4u32;
+        let h = 2u32;
+        let rgb = vec![255u8; (w * h * 3) as usize];
+        let (nchw, lb) = letterbox_rgb_to_nchw(&rgb, w, h, 4).unwrap();
+        assert_eq!(nchw.len(), 3 * 4 * 4);
+        assert!((lb.scale - 1.0).abs() < 1e-6);
+        assert_eq!(lb.pad_x, 0.0);
+        assert_eq!(lb.pad_y, 1.0);
+        // Top padding row should be ~114/255.
+        assert!((nchw[0] - 114.0 / 255.0).abs() < 1e-4);
+        // Center row should be 1.0.
+        assert!((nchw[4] - 1.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn decodes_anchor_free_layout_and_applies_nms() {
+        // Shape [1, 6, 8]: 4 box coords + 2 classes, 8 anchors.
+        // Anchors 0 and 1 heavily overlap on class 0; anchor 2 is class 1; anchors 3..7 are below thresh.
+        let data = vec![
+            // cx
+            100.0, 102.0, 200.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+            // cy
+            100.0, 100.0, 200.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+            // w
+            50.0, 50.0, 40.0, 10.0, 10.0, 10.0, 10.0, 10.0,
+            // h
+            50.0, 50.0, 40.0, 10.0, 10.0, 10.0, 10.0, 10.0,
+            // class 0
+            0.9, 0.8, 0.1, 0.0, 0.0, 0.0, 0.0, 0.0,
+            // class 1
+            0.05, 0.05, 0.75, 0.0, 0.0, 0.0, 0.0, 0.0,
+        ];
+        let lb = LetterboxTransform {
+            scale: 1.0,
+            pad_x: 0.0,
+            pad_y: 0.0,
+            orig_w: 640.0,
+            orig_h: 640.0,
+        };
+        let out = decode_yolo_output(&[1, 6, 8], &data, 0.25, 0.45, lb).unwrap();
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0].class_id, 0);
+        assert!((out[0].score - 0.9).abs() < 1e-5);
+        assert_eq!(out[1].class_id, 1);
+    }
+
+    #[test]
+    fn decodes_end_to_end_nms_layout() {
+        let data = vec![
+            10.0, 20.0, 110.0, 120.0, 0.88, 3.0,
+            10.0, 20.0, 110.0, 120.0, 0.05, 1.0,
+        ];
+        let lb = LetterboxTransform {
+            scale: 2.0,
+            pad_x: 0.0,
+            pad_y: 0.0,
+            orig_w: 320.0,
+            orig_h: 240.0,
+        };
+        let out = decode_yolo_output(&[1, 2, 6], &data, 0.25, 0.45, lb).unwrap();
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].class_id, 3);
+        assert!((out[0].x1 - 5.0).abs() < 1e-4);
+        assert!((out[0].x2 - 55.0).abs() < 1e-4);
+    }
+}

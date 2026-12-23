@@ -6,15 +6,17 @@ Streaming regression and model-vs-model diffing harness for video perception (de
 
 Implemented:
 - FFmpeg video file ingest (`ffprobe` metadata + raw RGB24 decoding behind a `VideoSource` trait)
-- Deterministic and real-time clock controllers (with frame dropping and deadline tracking)
+- Deterministic and real-time clock controllers (with frame dropping, deadline tracking, and `warmup_frames`)
 - Background DuckDB writer thread with normalized `runs`, `frame_events`, `detections`, `vlm_events`, and `window_metrics` tables
+- YOLO ONNX runner (`onnx_yolo`) via `ort` with aspect-preserving letterboxing, `[1, 4+C, N]` and end-to-end `[1, N, 6]` decoding, class-aware NMS, optional `labels_path`, and a built-in ByteTrack-style two-stage IoU tracker (`coreml` / `cuda` / `tensorrt` Cargo feature flags)
 - OpenAI-compatible local VLM runner (`openai_vlm`): JPEG base64 frame encoding, SSE streaming for true TTFT measurement, non-streaming fallback, canonical JSON extraction (including ` ```json ` fences), and optional bearer token via `api_key_env`
-- CLI: `run`, `diff` (table / JSON / Markdown for PR comments, incl. `vlm_ttft_p50/p95`, `vlm_total_p95`, and frame-aligned `vlm_event_agreement`), `gate`, `query`
+- CLI: `run`, `diff` (table / JSON / Markdown for PR comments, incl. detection flicker, track fragmentation, box IoU jitter, `vlm_ttft_p50/p95`, `vlm_total_p95`, and frame-aligned `vlm_event_agreement`), `gate`, `query`
 - `stub` runner for zero-dependency smoke tests and CI checks
 
 Next up:
-- Phase 2: `ort` YOLO detector + Rust ByteTrack-style tracker (CoreML on Mac, CUDA/TensorRT on Ubuntu)
-- Phase 3: Generic JSONL/stdio replay adapter + RTSP benchmarks on Mac/Ubuntu
+- Generic JSONL/stdio replay adapter
+- RTSP live tests + Mac/Ubuntu performance benchmarks (CPU vs CoreML vs CUDA)
+- Sample GitHub Action workflow posting `streamdiff diff --format markdown` on PRs
 
 ## Requirements
 

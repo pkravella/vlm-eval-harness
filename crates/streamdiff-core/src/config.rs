@@ -36,12 +36,24 @@ pub enum RunnerConfig {
     },
     OnnxYolo {
         model_path: String,
+        #[serde(default = "default_yolo_input_size")]
+        input_size: u32,
         #[serde(default = "default_conf_threshold")]
         conf_threshold: f32,
         #[serde(default = "default_iou_threshold")]
         iou_threshold: f32,
         #[serde(default)]
+        labels_path: Option<String>,
+        #[serde(default)]
         enable_tracking: bool,
+        #[serde(default = "default_track_high_thresh")]
+        track_high_thresh: f32,
+        #[serde(default = "default_track_low_thresh")]
+        track_low_thresh: f32,
+        #[serde(default = "default_track_match_iou")]
+        track_match_iou: f32,
+        #[serde(default = "default_track_max_lost")]
+        track_max_lost_frames: u64,
     },
     OpenaiVlm {
         endpoint: String,
@@ -145,12 +157,32 @@ fn default_stub_detections() -> usize {
     1
 }
 
+fn default_yolo_input_size() -> u32 {
+    640
+}
+
 fn default_conf_threshold() -> f32 {
     0.25
 }
 
 fn default_iou_threshold() -> f32 {
     0.45
+}
+
+fn default_track_high_thresh() -> f32 {
+    0.5
+}
+
+fn default_track_low_thresh() -> f32 {
+    0.1
+}
+
+fn default_track_match_iou() -> f32 {
+    0.25
+}
+
+fn default_track_max_lost() -> u64 {
+    30
 }
 
 fn default_sample_every_n_frames() -> u64 {

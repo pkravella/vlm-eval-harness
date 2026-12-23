@@ -1,7 +1,9 @@
 use crate::config::RunnerConfig;
 use crate::schema::{Detection, VlmEvent};
+use crate::tracker::TrackerConfig;
 use crate::video::Frame;
 use crate::vlm::{OpenaiVlmOptions, OpenaiVlmRunner};
+use crate::yolo::{OnnxYoloOptions, OnnxYoloRunner};
 use anyhow::{Result, bail};
 use std::thread;
 use std::time::Duration;
@@ -26,9 +28,32 @@ pub fn build_runner(cfg: &RunnerConfig) -> Result<Box<dyn Runner>> {
             simulated_latency_ms: *simulated_latency_ms,
             detections_per_frame: *detections_per_frame,
         })),
-        RunnerConfig::OnnxYolo { .. } => {
-            bail!("onnx_yolo runner is scheduled for Phase 2; use type = \"stub\" for now")
-        }
+        RunnerConfig::OnnxYolo {
+            model_path,
+            input_size,
+            conf_threshold,
+            iou_threshold,
+            labels_path,
+            enable_tracking,
+            track_high_thresh,
+            track_low_thresh,
+            track_match_iou,
+            track_max_lost_frames,
+        } => Ok(Box::new(OnnxYoloRunner::new(OnnxYoloOptions {
+            model_path: model_path.clone(),
+            input_size: *input_size,
+            conf_threshold: *conf_threshold,
+            iou_threshold: *iou_threshold,
+            labels_path: labels_path.clone(),
+            enable_tracking: *enable_tracking,
+            tracker: TrackerConfig {
+                high_thresh: *track_high_thresh,
+                low_thresh: *track_low_thresh,
+                match_iou_thresh: *track_match_iou,
+                max_lost_frames: *track_max_lost_frames,
+                velocity_alpha: 0.5,
+            },
+        })?)),
         RunnerConfig::OpenaiVlm {
             endpoint,
             model,

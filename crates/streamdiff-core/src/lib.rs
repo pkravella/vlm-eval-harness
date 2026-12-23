@@ -5,8 +5,10 @@ pub mod engine;
 pub mod runner;
 pub mod schema;
 pub mod store;
+pub mod tracker;
 pub mod video;
 pub mod vlm;
+pub mod yolo;
 
 pub use config::{ClockMode, EvalConfig, GateConfig, GateThresholds, ModelConfig, RunnerConfig};
 pub use diff::{DiffReport, GateResult, MetricDelta, WindowDelta, compute_diff, evaluate_gate};
