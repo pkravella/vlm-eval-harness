@@ -1,6 +1,6 @@
 # streamdiff
 
-[![CI](https://github.com/pkravella/vlm-eval-harness/actions/workflows/ci.yml/badge.svg)](https://github.com/pkravella/vlm-eval-harness/actions/workflows/ci.yml)
+[![CI](https://github.com/pkravella/vlm-eval-harness/actions/workflows/ci.yml/badge.svg?branch=main&event=push)](https://github.com/pkravella/vlm-eval-harness/actions/workflows/ci.yml)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 
 Regression testing for video models. Run a baseline and a candidate over the same video, compare them, and fail CI if the candidate got worse.
