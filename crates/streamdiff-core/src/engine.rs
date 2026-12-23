@@ -375,7 +375,10 @@ mod tests {
                 name: "m".to_string(),
                 version: "v".to_string(),
             },
-            runner: RunnerConfig::StdioJsonl { command: vec![] },
+            runner: RunnerConfig::Stub {
+                simulated_latency_ms: 0.0,
+                detections_per_frame: 0,
+            },
         }
     }
 

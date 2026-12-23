@@ -1,10 +1,11 @@
 use crate::config::RunnerConfig;
 use crate::schema::{Detection, VlmEvent};
+use crate::stdio::StdioRunner;
 use crate::tracker::TrackerConfig;
 use crate::video::Frame;
 use crate::vlm::{OpenaiVlmOptions, OpenaiVlmRunner};
 use crate::yolo::{OnnxYoloOptions, OnnxYoloRunner};
-use anyhow::{Result, bail};
+use anyhow::Result;
 use std::thread;
 use std::time::Duration;
 
@@ -89,9 +90,13 @@ pub fn build_runner(cfg: &RunnerConfig) -> Result<Box<dyn Runner>> {
             report_usage: *report_usage,
             avoid_prompt_cache: *avoid_prompt_cache,
         })?)),
-        RunnerConfig::StdioJsonl { .. } => {
-            bail!("the stdio_jsonl runner is not implemented yet")
-        }
+        RunnerConfig::StdioJsonl {
+            command,
+            timeout_secs,
+        } => Ok(Box::new(StdioRunner::new(
+            command,
+            Duration::from_secs((*timeout_secs).max(1)),
+        )?)),
     }
 }
 

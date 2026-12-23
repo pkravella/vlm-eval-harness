@@ -49,3 +49,8 @@ jobs:
           # No latency rule: timing on shared runners is too noisy.
           printf '[thresholds]\ndrop_rate_max = 0.0\n' > ci-gate.toml
           $bin gate baseline.duckdb candidate.duckdb --rules ci-gate.toml
+          # The custom model example must run and give the same detections twice.
+          $bin run --config examples/custom_eval.toml --video sample.mp4 --out custom1.duckdb
+          $bin run --config examples/custom_eval.toml --video sample.mp4 --out custom2.duckdb
+          printf '[thresholds]\ndet_agreement_min = 1.0\n' > custom-gate.toml
+          $bin gate custom1.duckdb custom2.duckdb --rules custom-gate.toml

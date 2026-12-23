@@ -5,6 +5,7 @@ pub mod diff;
 pub mod engine;
 pub mod runner;
 pub mod schema;
+pub mod stdio;
 pub mod store;
 pub mod tracker;
 pub mod video;
