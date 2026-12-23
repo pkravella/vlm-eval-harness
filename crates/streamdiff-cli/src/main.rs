@@ -3,7 +3,8 @@ use clap::{Parser, Subcommand, ValueEnum};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use streamdiff_core::{
-    DiffReport, EvalConfig, GateConfig, QueryTable, compute_diff, evaluate_gate, run_eval,
+    DiffReport, EvalConfig, GateConfig, Noise, QueryTable, RunStats, RunSummary, MIN_RUNS,
+    compute_diff, evaluate_gate, run_eval,
     run_query,
 };
 
@@ -38,6 +39,12 @@ enum Commands {
         /// Override warmup_frames from config (unrecorded warmup before timing starts)
         #[arg(long)]
         warmup_frames: Option<u64>,
+        /// Run this many times, so diff and gate can tell a real latency change from noise
+        #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u32).range(1..))]
+        repeat: u32,
+        /// Add to the latest runs in the output file instead of starting a new set
+        #[arg(long)]
+        append: bool,
     },
     /// Compare baseline and candidate .duckdb run files
     Diff {
@@ -120,6 +127,8 @@ fn real_main() -> Result<ExitCode> {
             model_version,
             max_frames,
             warmup_frames,
+            repeat,
+            append,
         } => {
             let mut cfg = EvalConfig::from_path(&config)?;
             if let Some(v) = video {
@@ -134,41 +143,19 @@ fn real_main() -> Result<ExitCode> {
             if let Some(w) = warmup_frames {
                 cfg.warmup_frames = w;
             }
-            let summary = run_eval(&cfg, &out)?;
-            if summary.warmup_frames > 0 {
-                println!(
-                    "Run {} complete -> {}\n  warmup: {} frames (excluded from metrics)\n  frames: {} total, {} processed, {} skipped, {} dropped, {} deadline misses\n  latency: p50={:.2}ms  p95={:.2}ms\n  outputs: {} detections, {} vlm events",
-                    summary.run_id,
-                    summary.output_path,
-                    summary.warmup_frames,
-                    summary.frames_total,
-                    summary.frames_processed,
-                    summary.frames_skipped,
-                    summary.frames_dropped,
-                    summary.deadline_misses,
-                    summary.latency_p50_ms,
-                    summary.latency_p95_ms,
-                    summary.detections_total,
-                    summary.vlm_events_total,
-                );
-            } else {
-                println!(
-                    "Run {} complete -> {}\n  frames: {} total, {} processed, {} skipped, {} dropped, {} deadline misses\n  latency: p50={:.2}ms  p95={:.2}ms\n  outputs: {} detections, {} vlm events",
-                    summary.run_id,
-                    summary.output_path,
-                    summary.frames_total,
-                    summary.frames_processed,
-                    summary.frames_skipped,
-                    summary.frames_dropped,
-                    summary.deadline_misses,
-                    summary.latency_p50_ms,
-                    summary.latency_p95_ms,
-                    summary.detections_total,
-                    summary.vlm_events_total,
-                );
+            let mut p95s = Vec::new();
+            for i in 0..repeat {
+                if repeat > 1 {
+                    println!("[{}/{repeat}]", i + 1);
+                }
+                let summary = run_eval(&cfg, &out, append || i > 0)?;
+                print_run_summary(&summary);
+                p95s.push(summary.latency_p95_ms);
             }
-            if let Some(err) = &summary.first_error {
-                eprintln!("warning: failed frames: {}, first error: {err}", summary.frames_failed);
+            if repeat > 1 {
+                let min = p95s.iter().copied().fold(f64::INFINITY, f64::min);
+                let max = p95s.iter().copied().fold(0.0, f64::max);
+                println!("{repeat} runs, latency p95 from {min:.2}ms to {max:.2}ms");
             }
             Ok(ExitCode::SUCCESS)
         }
@@ -221,6 +208,7 @@ fn real_main() -> Result<ExitCode> {
                     );
                     for c in &result.checks {
                         let status = match (c.passed, c.actual) {
+                            (true, _) if c.within_noise => "PASS (within noise)",
                             (true, _) => "PASS",
                             (false, Some(_)) => "FAIL",
                             (false, None) => "FAIL (no data)",
@@ -231,6 +219,21 @@ fn real_main() -> Result<ExitCode> {
                             fmt_opt(c.actual, |v| format!("{v:.3}")),
                             c.limit,
                             status
+                        );
+                    }
+                    if result.checks.iter().any(|c| c.within_noise) {
+                        println!(
+                            "\nLatency is over the limit, but it varies too much between runs to call that a real change. More runs would help."
+                        );
+                    }
+                    if report.baseline.runs.min(report.candidate.runs) < MIN_RUNS
+                        && result
+                            .checks
+                            .iter()
+                            .any(|c| c.rule == "latency_p95_pct_increase" && !c.passed && c.actual.is_some())
+                    {
+                        println!(
+                            "\nThis could be normal variation. Record at least {MIN_RUNS} runs of each, e.g. with `run --repeat 5`, to rule that out."
                         );
                     }
                     if !result.passed && result.checks.iter().all(|c| c.passed) {
@@ -253,6 +256,32 @@ fn real_main() -> Result<ExitCode> {
             }
             Ok(ExitCode::SUCCESS)
         }
+    }
+}
+
+fn print_run_summary(summary: &RunSummary) {
+    println!("Run {} complete -> {}", summary.run_id, summary.output_path);
+    if summary.warmup_frames > 0 {
+        println!("  warmup: {} frames (excluded from metrics)", summary.warmup_frames);
+    }
+    println!(
+        "  frames: {} total, {} processed, {} skipped, {} dropped, {} deadline misses",
+        summary.frames_total,
+        summary.frames_processed,
+        summary.frames_skipped,
+        summary.frames_dropped,
+        summary.deadline_misses
+    );
+    println!(
+        "  latency: p50={:.2}ms  p95={:.2}ms",
+        summary.latency_p50_ms, summary.latency_p95_ms
+    );
+    println!(
+        "  outputs: {} detections, {} vlm events",
+        summary.detections_total, summary.vlm_events_total
+    );
+    if let Some(err) = &summary.first_error {
+        eprintln!("warning: failed frames: {}, first error: {err}", summary.frames_failed);
     }
 }
 
@@ -285,6 +314,19 @@ fn fmt_opt(value: Option<f64>, fmt: impl Fn(f64) -> String) -> String {
     value.map(fmt).unwrap_or_else(|| "-".to_string())
 }
 
+fn fmt_noise(noise: Noise) -> String {
+    let side = if noise.within_noise { "within" } else { "beyond" };
+    format!("{side} noise of {:.1}%", noise.margin_pct)
+}
+
+fn fmt_runs(run: &RunStats) -> String {
+    if run.runs > 1 {
+        format!(", average of {} runs", run.runs)
+    } else {
+        String::new()
+    }
+}
+
 fn fmt_classes(names: &[String]) -> String {
     if names.is_empty() {
         "-".to_string()
@@ -306,18 +348,20 @@ fn print_diff_table(report: &DiffReport) {
         println!("warning: {w}");
     }
     println!(
-        "baseline:  {} {} ({}, {})",
+        "baseline:  {} {} ({}, {}{})",
         report.baseline.model_name,
         report.baseline.model_version,
         report.baseline.runtime,
-        report.baseline.clock_mode
+        report.baseline.clock_mode,
+        fmt_runs(&report.baseline)
     );
     println!(
-        "candidate: {} {} ({}, {})\n",
+        "candidate: {} {} ({}, {}{})\n",
         report.candidate.model_name,
         report.candidate.model_version,
         report.candidate.runtime,
-        report.candidate.clock_mode
+        report.candidate.clock_mode,
+        fmt_runs(&report.candidate)
     );
     println!(
         "{:<22} {:>12} {:>12} {:>12} {:>10}",
@@ -328,8 +372,9 @@ fn print_diff_table(report: &DiffReport) {
             .pct_change
             .map(|p| format!("{p:+.1}%"))
             .unwrap_or_else(|| "-".to_string());
+        let noise = d.noise.map(|n| format!("  {}", fmt_noise(n))).unwrap_or_default();
         println!(
-            "{:<22} {:>12.3} {:>12.3} {:>+12.3} {:>10}",
+            "{:<22} {:>12.3} {:>12.3} {:>+12.3} {:>10}{noise}",
             d.name, d.baseline, d.candidate, d.delta, pct
         );
     }
@@ -399,18 +444,20 @@ fn print_diff_markdown(report: &DiffReport) {
         println!("> **Warning:** {w}\n");
     }
     println!(
-        "- **Baseline:** `{} {}` (`{}`, `{}`)",
+        "- **Baseline:** `{} {}` (`{}`, `{}`{})",
         report.baseline.model_name,
         report.baseline.model_version,
         report.baseline.runtime,
-        report.baseline.clock_mode
+        report.baseline.clock_mode,
+        fmt_runs(&report.baseline)
     );
     println!(
-        "- **Candidate:** `{} {}` (`{}`, `{}`)\n",
+        "- **Candidate:** `{} {}` (`{}`, `{}`{})\n",
         report.candidate.model_name,
         report.candidate.model_version,
         report.candidate.runtime,
-        report.candidate.clock_mode
+        report.candidate.clock_mode,
+        fmt_runs(&report.candidate)
     );
     println!("| Metric | Baseline | Candidate | Delta | % |");
     println!("|---|---:|---:|---:|---:|");
@@ -420,8 +467,12 @@ fn print_diff_markdown(report: &DiffReport) {
             .map(|p| format!("{p:+.1}%"))
             .unwrap_or_else(|| "—".to_string());
         println!(
-            "| `{}` | {:.3} | {:.3} | {:+.3} | {} |",
-            d.name, d.baseline, d.candidate, d.delta, pct
+            "| `{}` | {:.3} | {:.3} | {:+.3} | {pct}{} |",
+            d.name,
+            d.baseline,
+            d.candidate,
+            d.delta,
+            d.noise.map(|n| format!(" ({})", fmt_noise(n))).unwrap_or_default()
         );
     }
     let det = &report.detection_agreement;

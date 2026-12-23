@@ -2,7 +2,7 @@ use crate::clock::{ClockController, FrameAction};
 use crate::config::EvalConfig;
 use crate::runner::{Runner, build_runner};
 use crate::schema::{FrameError, FrameEvent, RunMeta, WindowMetric};
-use crate::store::StoreWriter;
+use crate::store::{StoreWriter, latest_run};
 use crate::video::{FfmpegVideoSource, VideoSource};
 use anyhow::{Result, bail};
 use chrono::Utc;
@@ -48,11 +48,12 @@ struct WindowAcc {
     vlm_events: u64,
 }
 
-pub fn run_eval(cfg: &EvalConfig, out_path: &Path) -> Result<RunSummary> {
+/// `append` adds this run to the latest group in the file, as another run of the same setup.
+pub fn run_eval(cfg: &EvalConfig, out_path: &Path, append: bool) -> Result<RunSummary> {
     let mut source =
         FfmpegVideoSource::open(&cfg.video_uri, cfg.target_width, cfg.target_height)?;
     let mut runner = build_runner(&cfg.runner)?;
-    run_loop(cfg, &mut source, runner.as_mut(), out_path)
+    run_loop(cfg, &mut source, runner.as_mut(), out_path, append)
 }
 
 pub(crate) fn run_loop(
@@ -60,10 +61,31 @@ pub(crate) fn run_loop(
     source: &mut dyn VideoSource,
     runner: &mut dyn Runner,
     out_path: &Path,
+    append: bool,
 ) -> Result<RunSummary> {
+    let run_id = Uuid::new_v4().to_string();
+    let config_json = serde_json::to_string(cfg)?;
+    let hardware_info = format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH);
+    let group_id = match latest_run(out_path)?.filter(|_| append) {
+        Some(last) => {
+            for (what, same) in [
+                ("config", last.config_json == config_json),
+                ("video", last.video_sha256 == source.meta().sha256),
+                ("hardware", last.hardware_info == hardware_info),
+            ] {
+                if !same {
+                    bail!(
+                        "can't append to {}: its latest run used a different {what}",
+                        out_path.display()
+                    );
+                }
+            }
+            last.group_id
+        }
+        None => run_id.clone(),
+    };
     let store = StoreWriter::open(out_path)?;
 
-    let run_id = Uuid::new_v4().to_string();
     let meta = RunMeta {
         run_id: run_id.clone(),
         model_name: cfg.model.name.clone(),
@@ -72,9 +94,10 @@ pub(crate) fn run_loop(
         clock_mode: cfg.clock_mode.as_str().to_string(),
         video_uri: cfg.video_uri.clone(),
         video_sha256: source.meta().sha256.clone(),
-        hardware_info: format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH),
-        config_json: serde_json::to_string(cfg)?,
+        hardware_info,
+        config_json,
         created_at: Utc::now().to_rfc3339(),
+        group_id,
     };
     store.write_run(meta)?;
 
@@ -382,9 +405,8 @@ mod tests {
         }
     }
 
-    /// Runs `runner` over 30 fake frames, then diffs the file against itself.
-    fn run_fake(cfg: &EvalConfig, runner: &mut dyn Runner) -> (Result<RunSummary>, DiffReport) {
-        let mut source = FakeSource {
+    fn fake_source() -> FakeSource {
+        FakeSource {
             meta: VideoMeta {
                 width: 1,
                 height: 1,
@@ -393,12 +415,45 @@ mod tests {
             },
             next: 0,
             frames: 30,
-        };
+        }
+    }
+
+    /// Runs `runner` over 30 fake frames, then diffs the file against itself.
+    fn run_fake(cfg: &EvalConfig, runner: &mut dyn Runner) -> (Result<RunSummary>, DiffReport) {
+        let mut source = fake_source();
         let path = std::env::temp_dir().join(format!("streamdiff-{}.duckdb", Uuid::new_v4()));
-        let summary = run_loop(cfg, &mut source, runner, &path);
+        let summary = run_loop(cfg, &mut source, runner, &path, false);
         let report = compute_diff(&path, &path, 1000.0, &[], &[]).unwrap();
         std::fs::remove_file(&path).unwrap();
         (summary, report)
+    }
+
+    #[test]
+    fn appended_runs_share_a_group_only_if_the_setup_matches() {
+        let path = std::env::temp_dir().join(format!("streamdiff-{}.duckdb", Uuid::new_v4()));
+        let run = |cfg: &EvalConfig, video: &str, append: bool| {
+            let mut source = fake_source();
+            source.meta.sha256 = video.to_string();
+            run_loop(cfg, &mut source, &mut FailingRunner(vec![]), &path, append)
+        };
+        let runs = || compute_diff(&path, &path, 1000.0, &[], &[]).unwrap().baseline.runs;
+
+        let cfg = test_config();
+        run(&cfg, "a", true).unwrap(); // Nothing to append to yet, so it starts a group.
+        run(&cfg, "a", true).unwrap();
+        assert_eq!(runs(), 2);
+
+        let mut other = test_config();
+        other.model.version = "v2".to_string();
+        let err = run(&other, "a", true).unwrap_err().to_string();
+        assert!(err.contains("different config"), "{err}");
+        let err = run(&cfg, "b", true).unwrap_err().to_string();
+        assert!(err.contains("different video"), "{err}");
+        assert_eq!(runs(), 2);
+
+        run(&cfg, "a", false).unwrap();
+        assert_eq!(runs(), 1);
+        std::fs::remove_file(&path).unwrap();
     }
 
     #[test]

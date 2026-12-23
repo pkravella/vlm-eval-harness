@@ -3,10 +3,12 @@ use crate::schema::Detection;
 use crate::tracker::{ByteTracker, TrackerConfig, box_iou};
 use crate::video::Frame;
 use anyhow::{Context, Result, bail};
+use ort::environment::Environment;
 use ort::session::Session;
 use ort::value::Tensor;
 use std::fs;
 use std::path::Path;
+use std::sync::Mutex;
 
 #[derive(Debug, Clone)]
 pub struct OnnxYoloOptions {
@@ -71,7 +73,7 @@ impl OnnxYoloRunner {
             None => Vec::new(),
         };
 
-        let (env, runtime_label) = init_ort_env()?;
+        let (env, runtime_label) = ort_env()?;
         let mut builder =
             Session::builder(&env).map_err(|e| anyhow::anyhow!("ort session builder: {e}"))?;
         let session = builder
@@ -171,7 +173,17 @@ impl Runner for OnnxYoloRunner {
     }
 }
 
-fn init_ort_env() -> Result<(ort::environment::Environment, &'static str)> {
+/// ONNX Runtime allows one environment per process, so repeated runs share it.
+fn ort_env() -> Result<(Environment, &'static str)> {
+    static SHARED: Mutex<Option<(Environment, &'static str)>> = Mutex::new(None);
+    let mut shared = SHARED.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(env) = &*shared {
+        return Ok(env.clone());
+    }
+    Ok(shared.insert(init_ort_env()?).clone())
+}
+
+fn init_ort_env() -> Result<(Environment, &'static str)> {
     #[cfg(feature = "tensorrt")]
     {
         let env = ort::init()
@@ -514,5 +526,11 @@ mod tests {
         assert_eq!(out[0].class_id, 3);
         assert!((out[0].x1 - 5.0).abs() < 1e-4);
         assert!((out[0].x2 - 55.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn a_second_model_can_load_in_the_same_process() {
+        drop(ort_env().unwrap());
+        ort_env().unwrap();
     }
 }
