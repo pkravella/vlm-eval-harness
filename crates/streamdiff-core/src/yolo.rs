@@ -166,7 +166,7 @@ impl Runner for OnnxYoloRunner {
         Ok(RunnerOutput {
             skipped: false,
             detections,
-            vlm_events: Vec::new(),
+            ..Default::default()
         })
     }
 }

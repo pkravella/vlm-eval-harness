@@ -15,5 +15,5 @@ pub use config::{ClockMode, EvalConfig, GateConfig, GateThresholds, ModelConfig,
 pub use detection_diff::{ClassAgreement, DetectionAgreement, FrameDisagreement};
 pub use diff::{DiffReport, GateResult, MetricDelta, WindowDelta, compute_diff, evaluate_gate};
 pub use engine::{RunSummary, run_eval};
-pub use schema::{Detection, FrameEvent, RunMeta, VlmEvent, WindowMetric};
+pub use schema::{Detection, FrameError, FrameEvent, RunMeta, VlmEvent, WindowMetric};
 pub use store::{QueryTable, run_query};

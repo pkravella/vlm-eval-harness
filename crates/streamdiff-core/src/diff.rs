@@ -8,6 +8,9 @@ use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
+/// Runs whose cached share of prompt tokens differs by more than this can't be timed fairly.
+const MAX_CACHE_SHARE_GAP: f64 = 0.1;
+
 #[derive(Debug, Clone, Serialize)]
 pub struct RunStats {
     pub run_id: String,
@@ -33,6 +36,14 @@ pub struct RunStats {
     pub vlm_ttft_p50_ms: Option<f64>,
     pub vlm_ttft_p95_ms: Option<f64>,
     pub vlm_total_p95_ms: Option<f64>,
+    /// Share of prompt tokens the server took from its cache. `None` if it didn't report them.
+    pub vlm_cached_token_share: Option<f64>,
+    pub frames_failed: u64,
+    /// Failed frames as a share of the frames the runner tried.
+    pub error_rate: f64,
+    pub first_error: Option<String>,
+    /// `None` for files written before runs recorded whether they finished.
+    pub complete: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -130,6 +141,31 @@ pub fn compute_diff(
         ));
     }
 
+    for (side, run) in [("baseline", &baseline), ("candidate", &candidate)] {
+        if run.complete == Some(false) {
+            warnings.push(format!("the {side} run didn't finish, so it only covers part of the video"));
+        }
+        if let Some(err) = &run.first_error {
+            warnings.push(format!(
+                "failed frames in the {side} run: {} ({:.1}%), first error: {err}",
+                run.frames_failed,
+                run.error_rate * 100.0
+            ));
+        }
+    }
+    if let (Some(b), Some(c)) = (baseline.vlm_cached_token_share, candidate.vlm_cached_token_share) {
+        let percent = format!("baseline={:.0}% candidate={:.0}%", b * 100.0, c * 100.0);
+        if (b - c).abs() > MAX_CACHE_SHARE_GAP {
+            warnings.push(format!(
+                "the VLM server reused different amounts of cached prompt ({percent}), so latency isn't comparable; restart it before each run or set avoid_prompt_cache"
+            ));
+        } else if b.min(c) > 0.5 {
+            warnings.push(format!(
+                "the VLM server reused most of the prompt from its cache in both runs ({percent}), so latency is lower than it would be on new frames"
+            ));
+        }
+    }
+
     let vlm = compute_vlm_agreement(
         &base_conn,
         &baseline.run_id,
@@ -208,6 +244,10 @@ pub fn compute_diff(
             candidate.vlm_events_total as f64,
         ),
     ]);
+
+    if baseline.frames_failed > 0 || candidate.frames_failed > 0 {
+        deltas.push(metric_delta("error_rate", baseline.error_rate, candidate.error_rate));
+    }
 
     if baseline.detections_total > 0 || candidate.detections_total > 0 {
         if let Some(agree) = detection_agreement.agreement {
@@ -337,6 +377,31 @@ pub fn evaluate_gate(report: &DiffReport, thresholds: &GateThresholds) -> GateRe
         })
     };
 
+    // Failed frames aren't in any other metric, so they fail the gate unless a rule allows them.
+    let error_limit = thresholds
+        .error_rate_max
+        .or((cand.frames_failed > 0).then_some(0.0));
+    let has_rules = [
+        thresholds.latency_p95_pct_increase,
+        thresholds.drop_rate_max,
+        thresholds.deadline_miss_rate_max,
+        thresholds.track_frag_rate_increase,
+        thresholds.vlm_ttft_p95_ms_max,
+        thresholds.vlm_event_agreement_min,
+        thresholds.det_agreement_min,
+        thresholds.error_rate_max,
+    ]
+    .iter()
+    .any(Option::is_some);
+    let has_latency_rule = thresholds.latency_p95_pct_increase.is_some()
+        || thresholds.deadline_miss_rate_max.is_some()
+        || thresholds.vlm_ttft_p95_ms_max.is_some();
+    let cache_gap = base
+        .vlm_cached_token_share
+        .zip(cand.vlm_cached_token_share)
+        .map(|(b, c)| (b - c).abs())
+        .filter(|_| has_latency_rule);
+
     let mut checks: Vec<GateCheck> = [
         at_most(
             "latency_p95_pct_increase",
@@ -378,12 +443,28 @@ pub fn evaluate_gate(report: &DiffReport, thresholds: &GateThresholds) -> GateRe
             thresholds.det_agreement_min,
             report.detection_agreement.agreement,
         ),
+        at_most(
+            "error_rate_max",
+            error_limit,
+            (cand.frames_total > 0).then_some(cand.error_rate),
+        ),
+        at_most(
+            "vlm_cache_match",
+            cache_gap.map(|_| MAX_CACHE_SHARE_GAP),
+            cache_gap,
+        ),
     ]
     .into_iter()
     .flatten()
     .collect();
 
-    let has_rules = !checks.is_empty();
+    let complete = base.complete != Some(false) && cand.complete != Some(false);
+    checks.push(GateCheck {
+        rule: "complete_runs".to_string(),
+        limit: 1.0,
+        actual: Some(if complete { 1.0 } else { 0.0 }),
+        passed: complete,
+    });
     if !thresholds.allow_video_mismatch {
         let same = base.video_sha256 == cand.video_sha256;
         checks.push(GateCheck {
@@ -482,6 +563,37 @@ fn load_run_stats(conn: &Connection) -> Result<RunStats> {
         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
     )?;
 
+    // Files from older versions don't have these columns and tables.
+    let complete = if has_column(conn, "runs", "status")? {
+        let status: Option<String> =
+            conn.query_row("SELECT status FROM runs WHERE run_id = ?1", [&run_id], |r| r.get(0))?;
+        status.map(|s| s == "complete")
+    } else {
+        None
+    };
+    let vlm_cached_token_share = if has_column(conn, "vlm_events", "cached_tokens")? {
+        conn.query_row(
+            "SELECT SUM(cached_tokens) / NULLIF(SUM(tokens_in), 0)
+             FROM vlm_events
+             WHERE run_id = ?1 AND cached_tokens IS NOT NULL AND tokens_in IS NOT NULL",
+            [&run_id],
+            |r| r.get(0),
+        )?
+    } else {
+        None
+    };
+    let (frames_failed, first_error): (i64, Option<String>) =
+        if has_column(conn, "frame_errors", "message")? {
+            conn.query_row(
+                "SELECT COUNT(*), arg_min(message, frame_idx) FROM frame_errors WHERE run_id = ?1",
+                [&run_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?
+        } else {
+            (0, None)
+        };
+    let frames_tried = frames_due - frames_dropped + frames_failed;
+
     let denom = frames_total.max(1) as f64;
     Ok(RunStats {
         run_id,
@@ -507,7 +619,21 @@ fn load_run_stats(conn: &Connection) -> Result<RunStats> {
         vlm_ttft_p50_ms,
         vlm_ttft_p95_ms,
         vlm_total_p95_ms,
+        vlm_cached_token_share,
+        frames_failed: frames_failed as u64,
+        error_rate: frames_failed as f64 / frames_tried.max(1) as f64,
+        first_error,
+        complete,
     })
+}
+
+fn has_column(conn: &Connection, table: &str, column: &str) -> Result<bool> {
+    Ok(conn.query_row(
+        "SELECT COUNT(*) > 0 FROM information_schema.columns
+         WHERE table_name = ?1 AND column_name = ?2",
+        [table, column],
+        |r| r.get(0),
+    )?)
 }
 
 /// Per-window `(latency p95, drop rate)` for one run.
@@ -907,6 +1033,8 @@ mod tests {
                     text: text.to_string(),
                     structured_json: crate::vlm::extract_structured_json(text),
                     tokens_out: None,
+                    tokens_in: None,
+                    cached_tokens: None,
                 })
                 .collect();
             store.write_vlm_events(events).unwrap();
@@ -1079,6 +1207,122 @@ mod tests {
     fn plain_text_vlm_output_still_compares_as_text() {
         let report = diff_runs("video", &["clear", "fire"], &[" clear ", "smoke"], &[]);
         assert_eq!(report.vlm_event_agreement, Some(0.5));
+    }
+
+    /// Runs of ten frames with one event each, changed by the given SQL.
+    fn diff_after_sql(base_sql: &str, cand_sql: &str) -> DiffReport {
+        let (a, b) = (TempDb::new(), TempDb::new());
+        for (db, sql) in [(&a, base_sql), (&b, cand_sql)] {
+            db.add_run("1", "video", 10.0, &["x"; 10]);
+            Connection::open(&db.0).unwrap().execute_batch(sql).unwrap();
+        }
+        compute_diff(&a.0, &b.0, 1000.0, &[], &[]).unwrap()
+    }
+
+    fn failed_check(report: &DiffReport, rules: &str) -> Vec<String> {
+        evaluate_gate(report, &toml::from_str(rules).unwrap())
+            .checks
+            .into_iter()
+            .filter(|c| !c.passed)
+            .map(|c| c.rule)
+            .collect()
+    }
+
+    const ONE_FAILED_FRAME: &str = "
+        UPDATE frame_events SET latency_ms = NULL WHERE frame_idx = 3;
+        DELETE FROM vlm_events WHERE frame_start_idx = 3;
+        INSERT INTO frame_errors VALUES ('1', 3, 99.0, 'http status 500: boom');";
+
+    #[test]
+    fn failed_frames_warn_and_fail_the_gate_unless_allowed() {
+        let report = diff_after_sql("", ONE_FAILED_FRAME);
+        assert_eq!(report.candidate.frames_failed, 1);
+        assert_eq!(report.candidate.error_rate, 0.1);
+        assert!(report.warnings.iter().any(|w| w.contains("candidate") && w.contains("boom")));
+        assert_eq!(failed_check(&report, "drop_rate_max = 0.1"), ["error_rate_max"]);
+        assert!(failed_check(&report, "error_rate_max = 0.1").is_empty());
+        assert_eq!(failed_check(&report, "error_rate_max = 0.05"), ["error_rate_max"]);
+    }
+
+    #[test]
+    fn incomplete_runs_warn_and_fail_the_gate() {
+        let stopped = "UPDATE runs SET status = 'running'";
+        for (base, cand, side) in [("", stopped, "candidate"), (stopped, "", "baseline")] {
+            let report = diff_after_sql(base, cand);
+            assert!(
+                report.warnings.iter().any(|w| w.contains(side) && w.contains("didn't finish")),
+                "{:?}",
+                report.warnings
+            );
+            assert_eq!(failed_check(&report, "drop_rate_max = 0.1"), ["complete_runs"]);
+        }
+    }
+
+    #[test]
+    fn run_files_from_older_versions_still_open() {
+        let old = "
+            CREATE TABLE r (run_id TEXT PRIMARY KEY, model_name TEXT, model_version TEXT,
+                runtime TEXT, clock_mode TEXT, video_uri TEXT, video_sha256 TEXT,
+                hardware_info TEXT, config_json TEXT, created_at TEXT);
+            INSERT INTO r SELECT * EXCLUDE (status) FROM runs;
+            DROP TABLE runs;
+            ALTER TABLE r RENAME TO runs;
+            ALTER TABLE vlm_events DROP COLUMN tokens_in;
+            ALTER TABLE vlm_events DROP COLUMN cached_tokens;
+            DROP TABLE frame_errors;";
+        let report = diff_after_sql(old, "");
+        assert_eq!(report.baseline.complete, None);
+        assert_eq!(report.candidate.complete, Some(true));
+        assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+        assert!(gate(&report, "drop_rate_max = 0.1"));
+
+        // Adding a run to an old file must not make the old run look unfinished.
+        let db = TempDb::new();
+        db.add_run("1", "video", 10.0, &["x"]);
+        Connection::open(&db.0).unwrap().execute_batch(old).unwrap();
+        db.add_run("2", "video", 10.0, &["x"]);
+        let status: Vec<Option<String>> = Connection::open(&db.0)
+            .unwrap()
+            .prepare("SELECT status FROM runs ORDER BY run_id")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(status, [None, Some("complete".to_string())]);
+    }
+
+    fn cached(tokens: i64) -> String {
+        format!("UPDATE vlm_events SET tokens_in = 1000, cached_tokens = {tokens}")
+    }
+
+    #[test]
+    fn different_cache_use_warns_and_fails_latency_rules_only() {
+        let latency_rules = [
+            "latency_p95_pct_increase = 15.0",
+            "deadline_miss_rate_max = 0.1",
+            "vlm_ttft_p95_ms_max = 800.0",
+        ];
+        for (base, cand) in [(20, 990), (990, 20)] {
+            let report = diff_after_sql(&cached(base), &cached(cand));
+            assert!(report.warnings.iter().any(|w| w.contains("cache")), "{:?}", report.warnings);
+            for rule in latency_rules {
+                assert_eq!(failed_check(&report, rule), ["vlm_cache_match"]);
+            }
+            assert!(gate(&report, "vlm_event_agreement_min = 0.9"));
+        }
+    }
+
+    #[test]
+    fn similar_cache_use_passes_but_mostly_cached_runs_warn() {
+        // A long shared system prompt is cached in both runs, which is a fair comparison.
+        let report = diff_after_sql(&cached(400), &cached(420));
+        assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+        assert!(gate(&report, "latency_p95_pct_increase = 15.0"));
+
+        let report = diff_after_sql(&cached(990), &cached(990));
+        assert!(report.warnings.iter().any(|w| w.contains("cache")), "{:?}", report.warnings);
+        assert!(gate(&report, "latency_p95_pct_increase = 15.0"));
     }
 
     fn gate(report: &DiffReport, toml_rules: &str) -> bool {

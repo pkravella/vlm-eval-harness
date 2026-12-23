@@ -6,7 +6,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use jpeg_encoder::{ColorType, Encoder};
 use serde_json::{Value, json};
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read};
 use std::time::{Duration, Instant};
 use ureq::Agent;
 use uuid::Uuid;
@@ -25,6 +25,8 @@ pub struct OpenaiVlmOptions {
     pub timeout_secs: u64,
     pub event_type: String,
     pub json_mode: bool,
+    pub report_usage: bool,
+    pub avoid_prompt_cache: bool,
 }
 
 pub struct OpenaiVlmRunner {
@@ -53,6 +55,8 @@ impl OpenaiVlmRunner {
 
         let config = Agent::config_builder()
             .timeout_global(Some(Duration::from_secs(opts.timeout_secs.max(1))))
+            // Handled in call_endpoint, so the server's explanation isn't lost.
+            .http_status_as_error(false)
             .build();
         let agent: Agent = config.into();
 
@@ -64,6 +68,12 @@ impl OpenaiVlmRunner {
     }
 
     fn build_request_body(&self, jpeg_b64: &str) -> Value {
+        // Prompt caches match from the start, so a unique tag up front makes the rest a miss.
+        let prompt = if self.opts.avoid_prompt_cache {
+            format!("[{}]\n{}", Uuid::new_v4().simple(), self.opts.prompt)
+        } else {
+            self.opts.prompt.clone()
+        };
         let mut body = json!({
             "model": self.opts.model,
             "stream": self.opts.stream,
@@ -71,7 +81,7 @@ impl OpenaiVlmRunner {
                 {
                     "role": "user",
                     "content": [
-                        { "type": "text", "text": self.opts.prompt },
+                        { "type": "text", "text": prompt },
                         {
                             "type": "image_url",
                             "image_url": {
@@ -84,6 +94,12 @@ impl OpenaiVlmRunner {
         });
 
         let obj = body.as_object_mut().expect("json object");
+        if self.opts.stream && self.opts.report_usage {
+            obj.insert(
+                "stream_options".to_string(),
+                json!({ "include_usage": true }),
+            );
+        }
         if let Some(max_tokens) = self.opts.max_tokens {
             obj.insert("max_tokens".to_string(), json!(max_tokens));
         }
@@ -99,9 +115,8 @@ impl OpenaiVlmRunner {
         body
     }
 
-    fn call_endpoint(&self, frame: &Frame) -> Result<(String, f64, f64, Option<i64>)> {
-        let jpeg = encode_rgb_jpeg(&frame.rgb, frame.width, frame.height, self.opts.jpeg_quality)?;
-        let jpeg_b64 = BASE64.encode(&jpeg);
+    fn call_endpoint(&self, jpeg: &[u8]) -> Result<VlmReply> {
+        let jpeg_b64 = BASE64.encode(jpeg);
         let payload = serde_json::to_vec(&self.build_request_body(&jpeg_b64))?;
 
         let mut req = self
@@ -119,6 +134,20 @@ impl OpenaiVlmRunner {
         let resp = req
             .send(payload.as_slice())
             .with_context(|| format!("VLM request failed to {}", self.opts.endpoint))?;
+        let status = resp.status();
+        if !status.is_success() {
+            let mut body = String::new();
+            let _ = resp
+                .into_body()
+                .into_reader()
+                .take(64 * 1024)
+                .read_to_string(&mut body);
+            bail!(
+                "VLM request to {} returned HTTP {status}: {}",
+                self.opts.endpoint,
+                error_message(&body)
+            );
+        }
 
         if self.opts.stream {
             parse_sse_response(resp.into_body().into_reader(), start)
@@ -146,8 +175,17 @@ impl Runner for OpenaiVlmRunner {
             });
         }
 
-        let (text, ttft_ms, total_ms, tokens_out) = self.call_endpoint(frame)?;
-        let structured_json = extract_structured_json(&text);
+        let jpeg = encode_rgb_jpeg(&frame.rgb, frame.width, frame.height, self.opts.jpeg_quality)?;
+        let reply = match self.call_endpoint(&jpeg) {
+            Ok(reply) => reply,
+            Err(err) => {
+                return Ok(RunnerOutput {
+                    error: Some(format!("{err:#}")),
+                    ..Default::default()
+                });
+            }
+        };
+        let structured_json = extract_structured_json(&reply.text);
 
         let event = VlmEvent {
             run_id: run_id.to_string(),
@@ -155,18 +193,19 @@ impl Runner for OpenaiVlmRunner {
             frame_start_idx: frame.index,
             frame_end_idx: frame.index,
             stream_ts_ms: frame.stream_ts_ms,
-            ttft_ms,
-            total_ms,
+            ttft_ms: reply.ttft_ms,
+            total_ms: reply.total_ms,
             event_type: self.opts.event_type.clone(),
-            text,
+            text: reply.text,
             structured_json,
-            tokens_out,
+            tokens_out: reply.usage.tokens_out,
+            tokens_in: reply.usage.tokens_in,
+            cached_tokens: reply.usage.cached_tokens,
         };
 
         Ok(RunnerOutput {
-            skipped: false,
-            detections: Vec::new(),
             vlm_events: vec![event],
+            ..Default::default()
         })
     }
 }
@@ -190,16 +229,56 @@ pub fn encode_rgb_jpeg(rgb: &[u8], width: u32, height: u32, quality: u8) -> Resu
     Ok(out)
 }
 
-fn parse_sse_response<R: std::io::Read>(
-    reader: R,
-    start: Instant,
-) -> Result<(String, f64, f64, Option<i64>)> {
+struct VlmReply {
+    text: String,
+    ttft_ms: f64,
+    total_ms: f64,
+    usage: Usage,
+}
+
+#[derive(Default)]
+struct Usage {
+    tokens_in: Option<i64>,
+    tokens_out: Option<i64>,
+    cached_tokens: Option<i64>,
+}
+
+impl Usage {
+    fn from_response(val: &Value) -> Option<Self> {
+        let usage = val.get("usage").filter(|u| u.is_object())?;
+        let count = |path: &str| usage.pointer(path).and_then(Value::as_i64);
+        Some(Self {
+            tokens_in: count("/prompt_tokens"),
+            tokens_out: count("/completion_tokens"),
+            cached_tokens: count("/prompt_tokens_details/cached_tokens"),
+        })
+    }
+}
+
+/// The server's explanation from an error body: `error.message`, `error`, or the raw text.
+fn error_message(body: &str) -> String {
+    let parsed: Option<Value> = serde_json::from_str(body).ok();
+    let message = parsed
+        .as_ref()
+        .and_then(|v| v.pointer("/error/message").or_else(|| v.get("error")))
+        .and_then(Value::as_str)
+        .unwrap_or(body)
+        .trim();
+    if message.is_empty() {
+        "(empty response)".to_string()
+    } else {
+        message.chars().take(500).collect()
+    }
+}
+
+fn parse_sse_response<R: Read>(reader: R, start: Instant) -> Result<VlmReply> {
     let mut buf = BufReader::new(reader);
     let mut line = String::new();
     let mut text = String::new();
     let mut ttft_ms: Option<f64> = None;
-    let mut usage_tokens: Option<i64> = None;
+    let mut usage = Usage::default();
     let mut chunk_count = 0i64;
+    let mut finished = false;
 
     loop {
         line.clear();
@@ -218,17 +297,23 @@ fn parse_sse_response<R: std::io::Read>(
             continue;
         }
         if payload == "[DONE]" {
+            finished = true;
             break;
         }
 
         let val: Value = serde_json::from_str(payload)
             .with_context(|| format!("invalid SSE JSON chunk: {payload}"))?;
-
-        if let Some(tokens) = val
-            .pointer("/usage/completion_tokens")
-            .and_then(|v| v.as_i64())
+        if val.get("error").is_some_and(|e| !e.is_null()) {
+            bail!("VLM server failed mid-response: {}", error_message(payload));
+        }
+        if let Some(reported) = Usage::from_response(&val) {
+            usage = reported;
+        }
+        if val
+            .pointer("/choices/0/finish_reason")
+            .is_some_and(|r| !r.is_null())
         {
-            usage_tokens = Some(tokens);
+            finished = true;
         }
 
         if let Some(delta) = val
@@ -243,14 +328,23 @@ fn parse_sse_response<R: std::io::Read>(
             chunk_count += 1;
         }
     }
+    if !finished {
+        bail!("VLM response stream ended early");
+    }
 
     let total_ms = start.elapsed().as_secs_f64() * 1000.0;
-    let ttft = ttft_ms.unwrap_or(total_ms);
-    let tokens_out = usage_tokens.or_else(|| (chunk_count > 0).then_some(chunk_count));
-    Ok((text, ttft, total_ms, tokens_out))
+    usage.tokens_out = usage
+        .tokens_out
+        .or_else(|| (chunk_count > 0).then_some(chunk_count));
+    Ok(VlmReply {
+        text,
+        ttft_ms: ttft_ms.unwrap_or(total_ms),
+        total_ms,
+        usage,
+    })
 }
 
-fn parse_json_response(raw: &str, total_ms: f64) -> Result<(String, f64, f64, Option<i64>)> {
+fn parse_json_response(raw: &str, total_ms: f64) -> Result<VlmReply> {
     let val: Value =
         serde_json::from_str(raw).with_context(|| format!("invalid VLM JSON response: {raw}"))?;
     let text = val
@@ -258,10 +352,12 @@ fn parse_json_response(raw: &str, total_ms: f64) -> Result<(String, f64, f64, Op
         .and_then(|v| v.as_str())
         .unwrap_or_default()
         .to_string();
-    let tokens_out = val
-        .pointer("/usage/completion_tokens")
-        .and_then(|v| v.as_i64());
-    Ok((text, total_ms, total_ms, tokens_out))
+    Ok(VlmReply {
+        text,
+        ttft_ms: total_ms,
+        total_ms,
+        usage: Usage::from_response(&val).unwrap_or_default(),
+    })
 }
 
 /// Extract compact canonical JSON if the output is raw JSON or wrapped in a ```json fence.
@@ -290,7 +386,7 @@ pub fn extract_structured_json(text: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::{Read, Write};
+    use std::io::Write;
     use std::net::TcpListener;
     use std::thread;
 
@@ -418,6 +514,8 @@ mod tests {
             timeout_secs: 5,
             event_type: "alert".to_string(),
             json_mode: true,
+            report_usage: true,
+            avoid_prompt_cache: false,
         })
         .unwrap();
 
@@ -476,6 +574,8 @@ mod tests {
             timeout_secs: 5,
             event_type: "caption".to_string(),
             json_mode: false,
+            report_usage: true,
+            avoid_prompt_cache: false,
         })
         .unwrap();
 
@@ -487,5 +587,151 @@ mod tests {
         assert_eq!(ev.ttft_ms, ev.total_ms);
 
         server.join().unwrap();
+    }
+
+    /// Answers one request per entry with raw HTTP bytes, and returns the request bodies.
+    fn serve(responses: Vec<String>) -> (String, thread::JoinHandle<Vec<Value>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            responses
+                .iter()
+                .map(|resp| {
+                    let (mut stream, _) = listener.accept().unwrap();
+                    let req = read_http_request(&mut stream);
+                    stream.write_all(resp.as_bytes()).unwrap();
+                    serde_json::from_str(req.split_once("\r\n\r\n").unwrap().1).unwrap()
+                })
+                .collect()
+        });
+        (format!("http://{addr}/v1/chat/completions"), server)
+    }
+
+    fn http(status: &str, body: &str) -> String {
+        format!(
+            "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+    }
+
+    fn test_options(endpoint: String) -> OpenaiVlmOptions {
+        OpenaiVlmOptions {
+            endpoint,
+            model: "mock-vlm".to_string(),
+            prompt: "Describe scene".to_string(),
+            api_key_env: None,
+            sample_every_n_frames: 1,
+            stream: true,
+            max_tokens: Some(32),
+            temperature: Some(0.0),
+            jpeg_quality: 80,
+            timeout_secs: 1,
+            event_type: "caption".to_string(),
+            json_mode: false,
+            report_usage: true,
+            avoid_prompt_cache: false,
+        }
+    }
+
+    fn run_once(opts: OpenaiVlmOptions) -> RunnerOutput {
+        OpenaiVlmRunner::new(opts).unwrap().run_frame("run-1", &test_frame()).unwrap()
+    }
+
+    #[test]
+    fn http_errors_are_reported_with_the_servers_message() {
+        for (body, expected) in [
+            (r#"{"error":{"message":"model \"nope\" not found"}}"#, "model \"nope\" not found"),
+            (r#"{"error":"out of memory"}"#, "out of memory"),
+            ("upstream is down", "upstream is down"),
+        ] {
+            let (url, server) = serve(vec![http("404 Not Found", body)]);
+            let out = run_once(test_options(url));
+            server.join().unwrap();
+            let err = out.error.expect("the failure should be reported");
+            assert!(err.contains("404") && err.contains(expected), "{err}");
+            assert!(out.vlm_events.is_empty());
+        }
+    }
+
+    #[test]
+    fn timeouts_and_refused_connections_are_reported() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        assert!(run_once(test_options(url.clone())).error.unwrap().contains("timeout"));
+        drop(listener);
+        assert!(run_once(test_options(url)).error.is_some());
+    }
+
+    #[test]
+    fn broken_streams_are_errors_not_short_answers() {
+        let partial = "data: {\"choices\":[{\"delta\":{\"content\":\"a per\"}}]}\n\n";
+        let error = "data: {\"error\":{\"message\":\"ran out of memory\"}}\n\n";
+        for (body, expected) in [
+            (partial.to_string(), "ended early"),
+            (format!("{partial}{error}data: [DONE]\n\n"), "ran out of memory"),
+        ] {
+            let (url, server) = serve(vec![http("200 OK", &body)]);
+            let out = run_once(test_options(url));
+            server.join().unwrap();
+            let err = out.error.expect("the failure should be reported");
+            assert!(err.contains(expected), "{err}");
+        }
+    }
+
+    #[test]
+    fn a_stream_without_done_is_fine_if_it_has_a_finish_reason() {
+        let body = "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\n";
+        let (url, server) = serve(vec![http("200 OK", body)]);
+        let out = run_once(test_options(url));
+        server.join().unwrap();
+        assert_eq!(out.error, None);
+        assert_eq!(out.vlm_events[0].text, "ok");
+    }
+
+    const USAGE: &str = r#""usage":{"prompt_tokens":1100,"completion_tokens":4,"prompt_tokens_details":{"cached_tokens":1090}}"#;
+
+    #[test]
+    fn cached_prompt_tokens_are_recorded() {
+        let sse = format!(
+            "data: {{\"choices\":[{{\"delta\":{{\"content\":\"ok\"}}}}]}}\n\ndata: {{\"choices\":[],{USAGE}}}\n\ndata: [DONE]\n\n"
+        );
+        let json = format!("{{\"choices\":[{{\"message\":{{\"content\":\"ok\"}}}}],{USAGE}}}");
+        for (stream, body) in [(true, sse), (false, json)] {
+            let (url, server) = serve(vec![http("200 OK", &body)]);
+            let out = run_once(OpenaiVlmOptions { stream, ..test_options(url) });
+            let req = server.join().unwrap().remove(0);
+            let ev = &out.vlm_events[0];
+            assert_eq!((ev.tokens_in, ev.cached_tokens, ev.tokens_out), (Some(1100), Some(1090), Some(4)));
+            // Only valid on streaming requests; servers reject it otherwise.
+            assert_eq!(req.pointer("/stream_options/include_usage").is_some(), stream);
+        }
+    }
+
+    #[test]
+    fn usage_reporting_can_be_turned_off() {
+        let (url, server) = serve(vec![http("200 OK", "data: [DONE]\n\n")]);
+        run_once(OpenaiVlmOptions { report_usage: false, ..test_options(url) });
+        assert!(server.join().unwrap()[0].get("stream_options").is_none());
+    }
+
+    #[test]
+    fn avoid_prompt_cache_starts_each_prompt_with_a_unique_tag() {
+        let done = http("200 OK", "data: [DONE]\n\n");
+        let (url, server) = serve(vec![done.clone(), done]);
+        let opts = OpenaiVlmOptions { avoid_prompt_cache: true, ..test_options(url) };
+        let mut runner = OpenaiVlmRunner::new(opts).unwrap();
+        for _ in 0..2 {
+            runner.run_frame("run-1", &test_frame()).unwrap();
+        }
+        let prompts: Vec<String> = server
+            .join()
+            .unwrap()
+            .iter()
+            .map(|r| r.pointer("/messages/0/content/0/text").unwrap().as_str().unwrap().to_string())
+            .collect();
+        assert_ne!(prompts[0], prompts[1]);
+        for p in &prompts {
+            assert!(p.ends_with("Describe scene") && !p.starts_with("Describe"), "{p}");
+        }
     }
 }
