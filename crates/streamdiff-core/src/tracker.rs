@@ -238,19 +238,30 @@ fn greedy_iou_match(
         }
     }
 
-    pairs.sort_by(|a, b| b.0.total_cmp(&a.0));
+    best_pairs(pairs, tracks.len(), dets.len())
+        .into_iter()
+        .map(|(_, ti, di)| (ti, di))
+        .collect()
+}
 
-    let mut used_t = vec![false; tracks.len()];
-    let mut used_d = vec![false; dets.len()];
-    let mut matches = Vec::new();
-    for (_, ti, di) in pairs {
-        if !used_t[ti] && !used_d[di] {
-            used_t[ti] = true;
-            used_d[di] = true;
-            matches.push((ti, di));
+/// Greedily picks `(iou, a, b)` pairs, highest IoU first, using each `a` and `b` at most once.
+pub(crate) fn best_pairs(
+    mut pairs: Vec<(f32, usize, usize)>,
+    a_len: usize,
+    b_len: usize,
+) -> Vec<(f32, usize, usize)> {
+    pairs.sort_by(|a, b| b.0.total_cmp(&a.0));
+    let mut used_a = vec![false; a_len];
+    let mut used_b = vec![false; b_len];
+    pairs.retain(|&(_, a, b)| {
+        let free = !used_a[a] && !used_b[b];
+        if free {
+            used_a[a] = true;
+            used_b[b] = true;
         }
-    }
-    matches
+        free
+    });
+    pairs
 }
 
 pub fn box_iou(a: [f32; 4], b: [f32; 4]) -> f32 {

@@ -274,6 +274,14 @@ fn fmt_opt(value: Option<f64>, fmt: impl Fn(f64) -> String) -> String {
     value.map(fmt).unwrap_or_else(|| "-".to_string())
 }
 
+fn fmt_classes(names: &[String]) -> String {
+    if names.is_empty() {
+        "-".to_string()
+    } else {
+        names.join(", ")
+    }
+}
+
 fn print_diff_table(report: &DiffReport) {
     for w in &report.warnings {
         println!("warning: {w}");
@@ -305,6 +313,40 @@ fn print_diff_table(report: &DiffReport) {
             "{:<22} {:>12.3} {:>12.3} {:>+12.3} {:>10}",
             d.name, d.baseline, d.candidate, d.delta, pct
         );
+    }
+    let det = &report.detection_agreement;
+    if !det.classes.is_empty() {
+        println!(
+            "\nDetection agreement by class ({} frames compared, matched box IoU {}):",
+            det.frames_compared,
+            fmt_opt(det.mean_iou, |v| format!("{v:.3}"))
+        );
+        println!(
+            "{:<22} {:>10} {:>9} {:>9} {:>9}",
+            "CLASS", "AGREEMENT", "MATCHED", "MISSED", "EXTRA"
+        );
+        for c in &det.classes {
+            println!(
+                "{:<22} {:>9.1}% {:>9} {:>9} {:>9}",
+                c.class_name,
+                c.agreement * 100.0,
+                c.matched,
+                c.missed,
+                c.extra
+            );
+        }
+    }
+    if !det.worst_frames.is_empty() {
+        println!("\nFrames with the most detection differences:");
+        for f in det.worst_frames.iter().take(5) {
+            println!(
+                "  frame {:<6} {:>8.2}s  missed: {}  extra: {}",
+                f.frame_idx,
+                f.stream_ts_ms / 1000.0,
+                fmt_classes(&f.missed),
+                fmt_classes(&f.extra)
+            );
+        }
     }
     if !report.vlm_field_agreement.is_empty() {
         println!("\nVLM agreement by field:");
@@ -361,6 +403,41 @@ fn print_diff_markdown(report: &DiffReport) {
             "| `{}` | {:.3} | {:.3} | {:+.3} | {} |",
             d.name, d.baseline, d.candidate, d.delta, pct
         );
+    }
+    let det = &report.detection_agreement;
+    if !det.classes.is_empty() {
+        println!("\n#### Detection Agreement By Class\n");
+        println!(
+            "{} frames compared, matched box IoU {}\n",
+            det.frames_compared,
+            fmt_opt(det.mean_iou, |v| format!("{v:.3}"))
+        );
+        println!("| Class | Agreement | Matched | Missed | Extra |");
+        println!("|---|---:|---:|---:|---:|");
+        for c in &det.classes {
+            println!(
+                "| `{}` | {:.1}% | {} | {} | {} |",
+                c.class_name,
+                c.agreement * 100.0,
+                c.matched,
+                c.missed,
+                c.extra
+            );
+        }
+    }
+    if !det.worst_frames.is_empty() {
+        println!("\n#### Frames With The Most Detection Differences\n");
+        println!("| Frame | Time (s) | Missed | Extra |");
+        println!("|---:|---:|---|---|");
+        for f in det.worst_frames.iter().take(5) {
+            println!(
+                "| {} | {:.2} | {} | {} |",
+                f.frame_idx,
+                f.stream_ts_ms / 1000.0,
+                fmt_classes(&f.missed),
+                fmt_classes(&f.extra)
+            );
+        }
     }
     if !report.vlm_field_agreement.is_empty() {
         println!("\n#### VLM Agreement By Field\n");

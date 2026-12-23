@@ -6,6 +6,7 @@
 latency_p95_pct_increase = 15.0
 drop_rate_max = 0.05
 deadline_miss_rate_max = 0.10
+# det_agreement_min = 0.90         # share of detected objects that both runs found
 # track_frag_rate_increase = 0.05
 # vlm_ttft_p95_ms_max = 800.0
 # vlm_event_agreement_min = 0.85   # pass --ignore-vlm-field for free-text fields

@@ -1,4 +1,5 @@
 use crate::config::GateThresholds;
+use crate::detection_diff::{DetectedBox, DetectionAgreement, FrameDetections, compare_detections};
 use crate::tracker::box_iou;
 use anyhow::{Context, Result};
 use duckdb::{Connection, params};
@@ -60,6 +61,7 @@ pub struct DiffReport {
     pub warnings: Vec<String>,
     pub baseline: RunStats,
     pub candidate: RunStats,
+    pub detection_agreement: DetectionAgreement,
     pub vlm_event_agreement: Option<f64>,
     pub vlm_aligned_events: u64,
     pub vlm_field_agreement: Vec<FieldAgreement>,
@@ -137,6 +139,31 @@ pub fn compute_diff(
         ));
     }
 
+    let base_dets = load_frame_detections(&base_conn, &baseline.run_id)?;
+    let cand_dets = load_frame_detections(&cand_conn, &candidate.run_id)?;
+    let detection_agreement = compare_detections(&base_dets, &cand_dets);
+    if baseline.detections_total > 0 || candidate.detections_total > 0 {
+        let compared = detection_agreement.frames_compared;
+        if compared < base_dets.len().max(cand_dets.len()) as u64 {
+            warnings.push(format!(
+                "only {compared} frames were processed by both runs (baseline={} candidate={}); det_agreement covers just those",
+                base_dets.len(),
+                cand_dets.len()
+            ));
+        }
+        let base_classes = class_names(&base_dets);
+        let cand_classes = class_names(&cand_dets);
+        if !base_classes.is_empty()
+            && !cand_classes.is_empty()
+            && base_classes.is_disjoint(&cand_classes)
+        {
+            warnings.push(
+                "the runs have no class names in common, so no detections can match; check labels_path"
+                    .to_string(),
+            );
+        }
+    }
+
     let mut deltas = Vec::new();
     for (name, base, cand) in [
         ("latency_p50_ms", baseline.latency_p50_ms, candidate.latency_p50_ms),
@@ -167,6 +194,9 @@ pub fn compute_diff(
     ]);
 
     if baseline.detections_total > 0 || candidate.detections_total > 0 {
+        if let Some(agree) = detection_agreement.agreement {
+            deltas.push(metric_delta("det_agreement", 1.0, agree));
+        }
         deltas.push(metric_delta(
             "det_flicker_rate",
             baseline.det_flicker_rate.unwrap_or(0.0),
@@ -257,6 +287,7 @@ pub fn compute_diff(
         warnings,
         baseline,
         candidate,
+        detection_agreement,
         vlm_event_agreement: vlm.agreement,
         vlm_aligned_events: vlm.aligned,
         vlm_field_agreement: vlm.fields,
@@ -277,6 +308,15 @@ pub fn evaluate_gate(report: &DiffReport, thresholds: &GateThresholds) -> GateRe
             limit,
             actual,
             passed: actual.is_some_and(|a| a <= limit),
+        })
+    };
+
+    let at_least = |rule: &str, limit: Option<f64>, actual: Option<f64>| {
+        limit.map(|limit| GateCheck {
+            rule: rule.to_string(),
+            limit,
+            actual,
+            passed: actual.is_some_and(|a| a >= limit),
         })
     };
 
@@ -311,12 +351,16 @@ pub fn evaluate_gate(report: &DiffReport, thresholds: &GateThresholds) -> GateRe
             thresholds.vlm_ttft_p95_ms_max,
             cand.vlm_ttft_p95_ms,
         ),
-        thresholds.vlm_event_agreement_min.map(|limit| GateCheck {
-            rule: "vlm_event_agreement_min".to_string(),
-            limit,
-            actual: report.vlm_event_agreement,
-            passed: report.vlm_event_agreement.is_some_and(|a| a >= limit),
-        }),
+        at_least(
+            "vlm_event_agreement_min",
+            thresholds.vlm_event_agreement_min,
+            report.vlm_event_agreement,
+        ),
+        at_least(
+            "det_agreement_min",
+            thresholds.det_agreement_min,
+            report.detection_agreement.agreement,
+        ),
     ]
     .into_iter()
     .flatten()
@@ -631,6 +675,41 @@ fn json_eq(a: &Value, b: &Value) -> bool {
     }
 }
 
+/// Detections by frame, with an empty entry for processed frames where nothing was found.
+fn load_frame_detections(
+    conn: &Connection,
+    run_id: &str,
+) -> Result<BTreeMap<i64, FrameDetections>> {
+    let mut stmt = conn.prepare(
+        "SELECT f.frame_idx, f.stream_ts_ms, d.class_name, d.x1, d.y1, d.x2, d.y2
+         FROM frame_events f
+         LEFT JOIN detections d
+           ON f.run_id = d.run_id AND f.frame_idx = d.frame_idx
+         WHERE f.run_id = ?1 AND NOT f.dropped AND f.latency_ms IS NOT NULL
+         ORDER BY f.frame_idx, d.score DESC, d.x1, d.y1",
+    )?;
+    let mut rows = stmt.query([run_id])?;
+    let mut out: BTreeMap<i64, FrameDetections> = BTreeMap::new();
+    while let Some(r) = rows.next()? {
+        let frame = out.entry(r.get(0)?).or_default();
+        frame.stream_ts_ms = r.get(1)?;
+        if let Some(class_name) = r.get::<_, Option<String>>(2)? {
+            frame.boxes.push(DetectedBox {
+                class_name,
+                xyxy: [r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?],
+            });
+        }
+    }
+    Ok(out)
+}
+
+fn class_names(frames: &BTreeMap<i64, FrameDetections>) -> BTreeSet<&str> {
+    frames
+        .values()
+        .flat_map(|f| f.boxes.iter().map(|b| b.class_name.as_str()))
+        .collect()
+}
+
 struct DetectionStabilityStats {
     unique_tracks: u64,
     track_frag_rate: Option<f64>,
@@ -638,6 +717,9 @@ struct DetectionStabilityStats {
     det_flicker_rate: Option<f64>,
     box_iou_jitter: Option<f64>,
 }
+
+/// `(track_id, frame_idx, box)`
+type TrackPoint = (i64, i64, [f32; 4]);
 
 fn load_detection_stability_stats(
     conn: &Connection,
@@ -698,21 +780,26 @@ fn load_detection_stability_stats(
     })?;
 
     let mut track_counts: BTreeMap<i64, u64> = BTreeMap::new();
-    let mut prev_by_track: Option<(i64, i64, [f32; 4])> = None;
+    // Jitter is how far each box lands from where the previous two frames say it should be, so
+    // steady motion scores 0.
+    let mut prev: Option<TrackPoint> = None;
+    let mut prev2: Option<TrackPoint> = None;
     let mut jitter_sum = 0.0_f64;
     let mut jitter_n = 0u64;
 
     for row in rows {
         let (tid, fidx, bbox) = row?;
         *track_counts.entry(tid).or_insert(0) += 1;
-        if let Some((prev_tid, prev_fidx, prev_bbox)) = prev_by_track
-            && prev_tid == tid
-            && fidx == prev_fidx + 1
+        if let (Some((tid1, fidx1, box1)), Some((tid2, fidx2, box2))) = (prev, prev2)
+            && (tid1, tid2) == (tid, tid)
+            && (fidx1, fidx2) == (fidx - 1, fidx - 2)
         {
-            jitter_sum += (1.0 - box_iou(prev_bbox, bbox)) as f64;
+            let expected = std::array::from_fn(|i| 2.0 * box1[i] - box2[i]);
+            jitter_sum += (1.0 - box_iou(expected, bbox)) as f64;
             jitter_n += 1;
         }
-        prev_by_track = Some((tid, fidx, bbox));
+        prev2 = prev;
+        prev = Some((tid, fidx, bbox));
     }
 
     let unique_tracks = track_counts.len() as u64;
@@ -745,7 +832,7 @@ fn short_hash(s: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::schema::{FrameEvent, RunMeta, VlmEvent};
+    use crate::schema::{Detection, FrameEvent, RunMeta, VlmEvent};
     use crate::store::StoreWriter;
     use std::path::PathBuf;
     use uuid::Uuid;
@@ -808,6 +895,72 @@ mod tests {
             store.write_vlm_events(events).unwrap();
             store.finish().unwrap();
         }
+    }
+
+    impl TempDb {
+        /// A run of ten frames with one tracked `class_name` box per given x position.
+        fn with_boxes(class_name: &str, xs: &[f32]) -> Self {
+            let db = Self::new();
+            db.add_run("1", "video", 10.0, &[]);
+            let store = StoreWriter::open(&db.0).unwrap();
+            let dets = xs
+                .iter()
+                .enumerate()
+                .map(|(i, &x)| Detection {
+                    run_id: "1".to_string(),
+                    frame_idx: i as u64,
+                    stream_ts_ms: i as f64 * 33.0,
+                    track_id: Some(1),
+                    class_id: 0,
+                    class_name: class_name.to_string(),
+                    score: 0.9,
+                    x1: x,
+                    y1: 0.0,
+                    x2: x + 40.0,
+                    y2: 40.0,
+                })
+                .collect();
+            store.write_detections(dets).unwrap();
+            store.finish().unwrap();
+            db
+        }
+    }
+
+    fn jitter(xs: &[f32]) -> f64 {
+        let db = TempDb::with_boxes("person", xs);
+        let report = compute_diff(&db.0, &db.0, 1000.0, &[]).unwrap();
+        report.baseline.box_iou_jitter.unwrap()
+    }
+
+    #[test]
+    fn steady_motion_is_not_jitter() {
+        assert!(jitter(&[0.0, 10.0, 20.0, 30.0, 40.0]) < 1e-6);
+    }
+
+    #[test]
+    fn a_wobbling_box_is_jitter() {
+        assert!(jitter(&[0.0, 10.0, 0.0, 10.0, 0.0]) > 0.2);
+    }
+
+    #[test]
+    fn detection_agreement_reaches_the_report_and_the_gate() {
+        let person = TempDb::with_boxes("person", &[0.0, 0.0]);
+        let chair = TempDb::with_boxes("chair", &[0.0, 0.0]);
+        let rules = "det_agreement_min = 0.9";
+
+        let same = compute_diff(&person.0, &person.0, 1000.0, &[]).unwrap();
+        assert!(gate(&same, rules));
+
+        let swapped = compute_diff(&person.0, &chair.0, 1000.0, &[]).unwrap();
+        assert!(!gate(&swapped, rules));
+        let delta = swapped.deltas.iter().find(|d| d.name == "det_agreement");
+        assert_eq!(delta.map(|d| d.candidate), Some(0.0));
+        assert!(swapped.warnings.iter().any(|w| w.contains("class names")));
+    }
+
+    #[test]
+    fn detection_agreement_gate_fails_without_detections() {
+        assert!(!gate(&diff_runs("video", &[], &[], &[]), "det_agreement_min = 0.9"));
     }
 
     impl Drop for TempDb {
