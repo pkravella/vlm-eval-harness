@@ -1,0 +1,39 @@
+# Example streamdiff evaluation config.
+# Phase 1 supports the "stub" runner; "onnx_yolo", "openai_vlm", and "stdio_jsonl"
+# are reserved in the schema for Phases 2-3.
+
+video_uri = "sample.mp4"
+clock_mode = "deterministic" # "deterministic" | "realtime"
+deadline_ms = 33.3           # frame budget for deadline_miss_rate (e.g. 30 FPS = 33.3ms)
+max_frames = 300             # optional cap; omit to read entire stream
+window_ms = 1000.0           # tumbling window size for window_metrics
+
+# Optional resize before feeding frames to the runner
+# target_width = 640
+# target_height = 640
+
+[model]
+name = "stub-detector"
+version = "0.1.0"
+
+[runner]
+type = "stub"
+simulated_latency_ms = 8.0
+detections_per_frame = 2
+
+# Phase 2 example:
+# [runner]
+# type = "onnx_yolo"
+# model_path = "models/yolo11n.onnx"
+# conf_threshold = 0.25
+# iou_threshold = 0.45
+# enable_tracking = true
+
+# Phase 3 example:
+# [runner]
+# type = "openai_vlm"
+# endpoint = "http://localhost:8000/v1/chat/completions"
+# model = "Qwen2.5-VL-7B-Instruct"
+# prompt = "List any safety hazards visible in this frame as JSON."
+# sample_every_n_frames = 30
+# stream = true

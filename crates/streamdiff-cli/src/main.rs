@@ -1,0 +1,384 @@
+use anyhow::{Context, Result, bail};
+use clap::{Parser, Subcommand, ValueEnum};
+use std::path::PathBuf;
+use std::process::ExitCode;
+use streamdiff_core::{
+    DiffReport, EvalConfig, GateConfig, QueryTable, compute_diff, evaluate_gate, run_eval,
+    run_query,
+};
+
+#[derive(Parser)]
+#[command(
+    name = "streamdiff",
+    version,
+    about = "Streaming regression and model-vs-model diffing harness for video perception"
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(Subcommand)]
+enum Commands {
+    /// Run a model or stub against a video/RTSP stream and write a .duckdb artifact
+    Run {
+        #[arg(long)]
+        config: PathBuf,
+        #[arg(long)]
+        out: PathBuf,
+        /// Override video URI from config
+        #[arg(long)]
+        video: Option<String>,
+        /// Override model version from config
+        #[arg(long)]
+        model_version: Option<String>,
+        /// Override max_frames (measured frames after warmup) from config
+        #[arg(long)]
+        max_frames: Option<u64>,
+        /// Override warmup_frames from config (unrecorded warmup before timing starts)
+        #[arg(long)]
+        warmup_frames: Option<u64>,
+    },
+    /// Compare baseline and candidate .duckdb run files
+    Diff {
+        baseline: PathBuf,
+        candidate: PathBuf,
+        /// Tumbling window size (e.g. 500ms, 1s, 5s)
+        #[arg(long, default_value = "1s")]
+        window: String,
+        #[arg(long, value_enum, default_value_t = OutputFormat::Table)]
+        format: OutputFormat,
+    },
+    /// Evaluate regression thresholds and exit non-zero on failure
+    Gate {
+        baseline: PathBuf,
+        candidate: PathBuf,
+        #[arg(long)]
+        rules: PathBuf,
+        #[arg(long, default_value = "1s")]
+        window: String,
+        #[arg(long, value_enum, default_value_t = OutputFormat::Table)]
+        format: OutputFormat,
+    },
+    /// Run ad-hoc SQL directly against a .duckdb run file
+    Query {
+        db: PathBuf,
+        sql: String,
+        #[arg(long, value_enum, default_value_t = QueryFormat::Table)]
+        format: QueryFormat,
+    },
+}
+
+#[derive(Copy, Clone, ValueEnum)]
+enum OutputFormat {
+    Table,
+    Json,
+    Markdown,
+}
+
+#[derive(Copy, Clone, ValueEnum)]
+enum QueryFormat {
+    Table,
+    Json,
+}
+
+fn main() -> ExitCode {
+    tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+        .with_writer(std::io::stderr)
+        .init();
+
+    match real_main() {
+        Ok(code) => code,
+        Err(err) => {
+            eprintln!("error: {err:#}");
+            ExitCode::from(2)
+        }
+    }
+}
+
+fn real_main() -> Result<ExitCode> {
+    let cli = Cli::parse();
+
+    match cli.command {
+        Commands::Run {
+            config,
+            out,
+            video,
+            model_version,
+            max_frames,
+            warmup_frames,
+        } => {
+            let mut cfg = EvalConfig::from_path(&config)?;
+            if let Some(v) = video {
+                cfg.video_uri = v;
+            }
+            if let Some(ver) = model_version {
+                cfg.model.version = ver;
+            }
+            if let Some(max) = max_frames {
+                cfg.max_frames = Some(max);
+            }
+            if let Some(w) = warmup_frames {
+                cfg.warmup_frames = w;
+            }
+            let summary = run_eval(&cfg, &out)?;
+            if summary.warmup_frames > 0 {
+                println!(
+                    "Run {} complete -> {}\n  warmup: {} frames (excluded from metrics)\n  frames: {} total, {} processed, {} dropped, {} deadline misses\n  latency: p50={:.2}ms  p95={:.2}ms\n  outputs: {} detections, {} vlm events",
+                    summary.run_id,
+                    summary.output_path,
+                    summary.warmup_frames,
+                    summary.frames_total,
+                    summary.frames_processed,
+                    summary.frames_dropped,
+                    summary.deadline_misses,
+                    summary.latency_p50_ms,
+                    summary.latency_p95_ms,
+                    summary.detections_total,
+                    summary.vlm_events_total,
+                );
+            } else {
+                println!(
+                    "Run {} complete -> {}\n  frames: {} total, {} processed, {} dropped, {} deadline misses\n  latency: p50={:.2}ms  p95={:.2}ms\n  outputs: {} detections, {} vlm events",
+                    summary.run_id,
+                    summary.output_path,
+                    summary.frames_total,
+                    summary.frames_processed,
+                    summary.frames_dropped,
+                    summary.deadline_misses,
+                    summary.latency_p50_ms,
+                    summary.latency_p95_ms,
+                    summary.detections_total,
+                    summary.vlm_events_total,
+                );
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Commands::Diff {
+            baseline,
+            candidate,
+            window,
+            format,
+        } => {
+            let window_ms = parse_duration_ms(&window)?;
+            let report = compute_diff(&baseline, &candidate, window_ms)?;
+            match format {
+                OutputFormat::Table => print_diff_table(&report),
+                OutputFormat::Json => println!("{}", serde_json::to_string_pretty(&report)?),
+                OutputFormat::Markdown => print_diff_markdown(&report),
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Commands::Gate {
+            baseline,
+            candidate,
+            rules,
+            window,
+            format,
+        } => {
+            let window_ms = parse_duration_ms(&window)?;
+            let gate_cfg = GateConfig::from_path(&rules)?;
+            let report = compute_diff(&baseline, &candidate, window_ms)?;
+            let result = evaluate_gate(&report, &gate_cfg.thresholds);
+
+            match format {
+                OutputFormat::Json => {
+                    let payload = serde_json::json!({
+                        "gate": result,
+                        "diff": report,
+                    });
+                    println!("{}", serde_json::to_string_pretty(&payload)?);
+                }
+                OutputFormat::Table | OutputFormat::Markdown => {
+                    for w in &report.warnings {
+                        eprintln!("warning: {w}");
+                    }
+                    println!(
+                        "{:<28} {:>10} {:>10}  {}",
+                        "RULE", "ACTUAL", "LIMIT", "STATUS"
+                    );
+                    for c in &result.checks {
+                        let status = if c.passed { "PASS" } else { "FAIL" };
+                        println!(
+                            "{:<28} {:>10.3} {:>10.3}  {}",
+                            c.rule, c.actual, c.limit, status
+                        );
+                    }
+                    if result.checks.is_empty() {
+                        println!("(no active rules matched available metrics)");
+                    }
+                }
+            }
+
+            if result.passed {
+                Ok(ExitCode::SUCCESS)
+            } else {
+                Ok(ExitCode::from(1))
+            }
+        }
+        Commands::Query { db, sql, format } => {
+            let table = run_query(&db, &sql)?;
+            match format {
+                QueryFormat::Table => print_query_table(&table),
+                QueryFormat::Json => println!("{}", serde_json::to_string_pretty(&table)?),
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+    }
+}
+
+fn parse_duration_ms(raw: &str) -> Result<f64> {
+    let s = raw.trim();
+    if let Some(ms) = s.strip_suffix("ms") {
+        let v: f64 = ms.parse().context("invalid ms duration")?;
+        if v <= 0.0 {
+            bail!("window duration must be > 0");
+        }
+        return Ok(v);
+    }
+    if let Some(sec) = s.strip_suffix('s') {
+        let v: f64 = sec.parse().context("invalid seconds duration")?;
+        if v <= 0.0 {
+            bail!("window duration must be > 0");
+        }
+        return Ok(v * 1000.0);
+    }
+    let v: f64 = s
+        .parse()
+        .with_context(|| format!("invalid window duration '{raw}' (use e.g. 500ms or 1s)"))?;
+    if v <= 0.0 {
+        bail!("window duration must be > 0");
+    }
+    Ok(v)
+}
+
+fn print_diff_table(report: &DiffReport) {
+    for w in &report.warnings {
+        println!("warning: {w}");
+    }
+    println!(
+        "baseline:  {} {} ({}, {})",
+        report.baseline.model_name,
+        report.baseline.model_version,
+        report.baseline.runtime,
+        report.baseline.clock_mode
+    );
+    println!(
+        "candidate: {} {} ({}, {})\n",
+        report.candidate.model_name,
+        report.candidate.model_version,
+        report.candidate.runtime,
+        report.candidate.clock_mode
+    );
+    println!(
+        "{:<22} {:>12} {:>12} {:>12} {:>10}",
+        "METRIC", "BASELINE", "CANDIDATE", "DELTA", "PCT"
+    );
+    for d in &report.deltas {
+        let pct = d
+            .pct_change
+            .map(|p| format!("{p:+.1}%"))
+            .unwrap_or_else(|| "-".to_string());
+        println!(
+            "{:<22} {:>12.3} {:>12.3} {:>+12.3} {:>10}",
+            d.name, d.baseline, d.candidate, d.delta, pct
+        );
+    }
+    if !report.worst_windows.is_empty() {
+        println!("\nWorst windows (by p95 latency delta):");
+        println!(
+            "{:<18} {:>12} {:>12} {:>12}",
+            "WINDOW (s)", "BASE p95", "CAND p95", "DELTA"
+        );
+        for w in report.worst_windows.iter().take(5) {
+            println!(
+                "{:>6.2} - {:<8.2} {:>12.2} {:>12.2} {:>+12.2}",
+                w.window_start_ms / 1000.0,
+                w.window_end_ms / 1000.0,
+                w.baseline_p95_ms,
+                w.candidate_p95_ms,
+                w.delta_p95_ms
+            );
+        }
+    }
+}
+
+fn print_diff_markdown(report: &DiffReport) {
+    println!("### `streamdiff` comparison\n");
+    for w in &report.warnings {
+        println!("> **Warning:** {w}\n");
+    }
+    println!(
+        "- **Baseline:** `{} {}` (`{}`, `{}`)",
+        report.baseline.model_name,
+        report.baseline.model_version,
+        report.baseline.runtime,
+        report.baseline.clock_mode
+    );
+    println!(
+        "- **Candidate:** `{} {}` (`{}`, `{}`)\n",
+        report.candidate.model_name,
+        report.candidate.model_version,
+        report.candidate.runtime,
+        report.candidate.clock_mode
+    );
+    println!("| Metric | Baseline | Candidate | Delta | % |");
+    println!("|---|---:|---:|---:|---:|");
+    for d in &report.deltas {
+        let pct = d
+            .pct_change
+            .map(|p| format!("{p:+.1}%"))
+            .unwrap_or_else(|| "—".to_string());
+        println!(
+            "| `{}` | {:.3} | {:.3} | {:+.3} | {} |",
+            d.name, d.baseline, d.candidate, d.delta, pct
+        );
+    }
+    if !report.worst_windows.is_empty() {
+        println!("\n#### Worst Windows (p95 latency)\n");
+        println!("| Window (s) | Base p95 (ms) | Cand p95 (ms) | Delta (ms) |");
+        println!("|---|---:|---:|---:|");
+        for w in report.worst_windows.iter().take(5) {
+            println!(
+                "| {:.2}–{:.2} | {:.2} | {:.2} | {:+.2} |",
+                w.window_start_ms / 1000.0,
+                w.window_end_ms / 1000.0,
+                w.baseline_p95_ms,
+                w.candidate_p95_ms,
+                w.delta_p95_ms
+            );
+        }
+    }
+}
+
+fn print_query_table(table: &QueryTable) {
+    if table.columns.is_empty() {
+        return;
+    }
+    let mut widths: Vec<usize> = table.columns.iter().map(|c| c.len()).collect();
+    for row in &table.rows {
+        for (i, cell) in row.iter().enumerate() {
+            if i < widths.len() {
+                widths[i] = widths[i].max(cell.len());
+            }
+        }
+    }
+    let header: Vec<String> = table
+        .columns
+        .iter()
+        .enumerate()
+        .map(|(i, c)| format!("{:<width$}", c, width = widths[i]))
+        .collect();
+    println!("{}", header.join(" | "));
+    let sep: Vec<String> = widths.iter().map(|w| "-".repeat(*w)).collect();
+    println!("{}", sep.join("-+-"));
+    for row in &table.rows {
+        let cells: Vec<String> = row
+            .iter()
+            .enumerate()
+            .map(|(i, v)| format!("{:<width$}", v, width = widths[i]))
+            .collect();
+        println!("{}", cells.join(" | "));
+    }
+}

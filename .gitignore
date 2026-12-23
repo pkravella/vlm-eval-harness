@@ -1,0 +1,10 @@
+/target
+*.duckdb
+*.duckdb.wal
+*.parquet
+*.onnx
+*.pt
+*.mp4
+*.mkv
+*.avi
+.DS_Store

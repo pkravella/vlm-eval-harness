@@ -1,0 +1,10 @@
+# CI regression gate thresholds for `streamdiff gate`
+# Omit any field you don't want to enforce.
+
+[thresholds]
+latency_p95_pct_increase = 15.0
+drop_rate_max = 0.05
+deadline_miss_rate_max = 0.10
+# track_frag_rate_increase = 0.05
+# vlm_ttft_p95_ms_max = 800.0
+# vlm_event_agreement_min = 0.85

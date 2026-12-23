@@ -1,0 +1,35 @@
+# Example config for evaluating any OpenAI-compatible local VLM server:
+#   - vLLM:       http://localhost:8000/v1/chat/completions
+#   - llama.cpp:  http://localhost:8080/v1/chat/completions
+#   - Ollama:     http://localhost:11434/v1/chat/completions
+#   - LM Studio:  http://localhost:1234/v1/chat/completions
+
+video_uri = "sample.mp4"
+clock_mode = "deterministic" # "deterministic" | "realtime"
+deadline_ms = 2000.0
+warmup_frames = 1            # frame 0 triggers 1 unrecorded VLM warmup call
+max_frames = 90              # measured frames after warmup
+window_ms = 1000.0
+
+# Downscale frames before JPEG encoding to keep token counts predictable
+target_width = 512
+target_height = 288
+
+[model]
+name = "qwen2.5-vl"
+version = "baseline"
+
+[runner]
+type = "openai_vlm"
+endpoint = "http://localhost:8000/v1/chat/completions"
+model = "Qwen2.5-VL-7B-Instruct"
+prompt = "Return JSON: {\"person_present\": bool, \"hazard\": bool, \"summary\": string}"
+# api_key_env = "VLM_API_KEY"
+sample_every_n_frames = 30
+stream = true
+max_tokens = 128
+temperature = 0.0
+jpeg_quality = 80
+timeout_secs = 60
+event_type = "alert"
+json_mode = true

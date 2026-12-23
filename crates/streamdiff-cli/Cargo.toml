@@ -1,0 +1,17 @@
+[package]
+name = "streamdiff-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "streamdiff"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+serde_json.workspace = true
+streamdiff-core = { path = "../streamdiff-core" }
+tracing.workspace = true
+tracing-subscriber.workspace = true
