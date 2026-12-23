@@ -52,13 +52,16 @@ cargo run -- gate baseline.duckdb candidate.duckdb --rules examples/gate.toml
 # Leave free-text VLM fields out of the agreement score
 cargo run -- diff baseline.duckdb candidate.duckdb --ignore-vlm-field summary
 
+# Only compare the classes you care about (repeatable, also works with gate)
+cargo run -- diff baseline.duckdb candidate.duckdb --det-class person --det-class car
+
 # Run ad-hoc SQL against any run file
 cargo run -- query candidate.duckdb "SELECT COUNT(*), AVG(latency_ms) FROM frame_events"
 ```
 
 ## Notes
 
-- `det_agreement` matches objects on each frame by class name and box overlap (IoU >= 0.5). It's the share of all objects either run found that both found. "Missed" means only the baseline found it, "extra" means only the candidate did.
+- `det_agreement` matches objects on each frame by class name and box overlap (IoU >= 0.5). It's the share of all objects either run found that both found. "Missed" means only the baseline found it, "extra" means only the candidate did. `--det-class` limits this score, its breakdown and the worst frames, but not other metrics such as `detections_total`.
 - `box_iou_jitter` measures how far each tracked box lands from where its last two frames predict, so steady motion doesn't count.
 - The gate fails if a rule has no data to check, if no rules are set, or if the runs used different videos (override with `allow_video_mismatch = true`).
 - Frames a VLM runner samples out have a NULL `latency_ms` and don't count towards latency or deadline misses.

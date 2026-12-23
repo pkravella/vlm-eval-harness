@@ -49,6 +49,9 @@ enum Commands {
         /// VLM JSON field to leave out of vlm_event_agreement, e.g. free text (repeatable, dotted path)
         #[arg(long = "ignore-vlm-field", value_name = "FIELD")]
         ignore_vlm_fields: Vec<String>,
+        /// Only count this class in det_agreement, its breakdown and worst frames (repeatable)
+        #[arg(long = "det-class", value_name = "CLASS")]
+        det_classes: Vec<String>,
         #[arg(long, value_enum, default_value_t = OutputFormat::Table)]
         format: OutputFormat,
     },
@@ -63,6 +66,9 @@ enum Commands {
         /// VLM JSON field to leave out of vlm_event_agreement, e.g. free text (repeatable, dotted path)
         #[arg(long = "ignore-vlm-field", value_name = "FIELD")]
         ignore_vlm_fields: Vec<String>,
+        /// Only count this class in det_agreement, its breakdown and worst frames (repeatable)
+        #[arg(long = "det-class", value_name = "CLASS")]
+        det_classes: Vec<String>,
         #[arg(long, value_enum, default_value_t = OutputFormat::Table)]
         format: OutputFormat,
     },
@@ -168,10 +174,11 @@ fn real_main() -> Result<ExitCode> {
             candidate,
             window,
             ignore_vlm_fields,
+            det_classes,
             format,
         } => {
             let window_ms = parse_duration_ms(&window)?;
-            let report = compute_diff(&baseline, &candidate, window_ms, &ignore_vlm_fields)?;
+            let report = compute_diff(&baseline, &candidate, window_ms, &ignore_vlm_fields, &det_classes)?;
             match format {
                 OutputFormat::Table => print_diff_table(&report),
                 OutputFormat::Json => println!("{}", serde_json::to_string_pretty(&report)?),
@@ -185,11 +192,12 @@ fn real_main() -> Result<ExitCode> {
             rules,
             window,
             ignore_vlm_fields,
+            det_classes,
             format,
         } => {
             let window_ms = parse_duration_ms(&window)?;
             let gate_cfg = GateConfig::from_path(&rules)?;
-            let report = compute_diff(&baseline, &candidate, window_ms, &ignore_vlm_fields)?;
+            let report = compute_diff(&baseline, &candidate, window_ms, &ignore_vlm_fields, &det_classes)?;
             let result = evaluate_gate(&report, &gate_cfg.thresholds);
 
             match format {
@@ -282,6 +290,14 @@ fn fmt_classes(names: &[String]) -> String {
     }
 }
 
+fn fmt_class_filter(classes: &[String]) -> String {
+    if classes.is_empty() {
+        String::new()
+    } else {
+        format!("only {}; ", classes.join(", "))
+    }
+}
+
 fn print_diff_table(report: &DiffReport) {
     for w in &report.warnings {
         println!("warning: {w}");
@@ -317,7 +333,8 @@ fn print_diff_table(report: &DiffReport) {
     let det = &report.detection_agreement;
     if !det.classes.is_empty() {
         println!(
-            "\nDetection agreement by class ({} frames compared, matched box IoU {}):",
+            "\nDetection agreement by class ({}{} frames compared, matched box IoU {}):",
+            fmt_class_filter(&report.det_classes),
             det.frames_compared,
             fmt_opt(det.mean_iou, |v| format!("{v:.3}"))
         );
@@ -408,7 +425,8 @@ fn print_diff_markdown(report: &DiffReport) {
     if !det.classes.is_empty() {
         println!("\n#### Detection Agreement By Class\n");
         println!(
-            "{} frames compared, matched box IoU {}\n",
+            "{}{} frames compared, matched box IoU {}\n",
+            fmt_class_filter(&report.det_classes),
             det.frames_compared,
             fmt_opt(det.mean_iou, |v| format!("{v:.3}"))
         );

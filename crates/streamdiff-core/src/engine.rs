@@ -351,7 +351,7 @@ mod tests {
         };
         let path = std::env::temp_dir().join(format!("streamdiff-{}.duckdb", Uuid::new_v4()));
         let summary = run_loop(&cfg, &mut source, &mut SamplingRunner, &path).unwrap();
-        let report = compute_diff(&path, &path, 1000.0, &[]).unwrap();
+        let report = compute_diff(&path, &path, 1000.0, &[], &[]).unwrap();
         std::fs::remove_file(&path).unwrap();
 
         assert_eq!(summary.frames_total, 30);

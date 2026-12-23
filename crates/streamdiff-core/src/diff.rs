@@ -62,6 +62,8 @@ pub struct DiffReport {
     pub baseline: RunStats,
     pub candidate: RunStats,
     pub detection_agreement: DetectionAgreement,
+    /// Class names `detection_agreement` is limited to; empty means all.
+    pub det_classes: Vec<String>,
     pub vlm_event_agreement: Option<f64>,
     pub vlm_aligned_events: u64,
     pub vlm_field_agreement: Vec<FieldAgreement>,
@@ -92,11 +94,14 @@ pub struct GateResult {
     pub checks: Vec<GateCheck>,
 }
 
+/// `ignore_vlm_fields` leaves JSON fields out of VLM agreement. `det_classes` limits detection
+/// agreement to those class names; empty means all classes.
 pub fn compute_diff(
     baseline_db: &Path,
     candidate_db: &Path,
     window_ms: f64,
     ignore_vlm_fields: &[String],
+    det_classes: &[String],
 ) -> Result<DiffReport> {
     let base_conn = open_ro(baseline_db)?;
     let cand_conn = open_ro(candidate_db)?;
@@ -139,12 +144,11 @@ pub fn compute_diff(
         ));
     }
 
-    let base_dets = load_frame_detections(&base_conn, &baseline.run_id)?;
-    let cand_dets = load_frame_detections(&cand_conn, &candidate.run_id)?;
-    let detection_agreement = compare_detections(&base_dets, &cand_dets);
+    let mut base_dets = load_frame_detections(&base_conn, &baseline.run_id)?;
+    let mut cand_dets = load_frame_detections(&cand_conn, &candidate.run_id)?;
     if baseline.detections_total > 0 || candidate.detections_total > 0 {
-        let compared = detection_agreement.frames_compared;
-        if compared < base_dets.len().max(cand_dets.len()) as u64 {
+        let compared = base_dets.keys().filter(|k| cand_dets.contains_key(k)).count();
+        if compared < base_dets.len().max(cand_dets.len()) {
             warnings.push(format!(
                 "only {compared} frames were processed by both runs (baseline={} candidate={}); det_agreement covers just those",
                 base_dets.len(),
@@ -162,7 +166,19 @@ pub fn compute_diff(
                     .to_string(),
             );
         }
+        for class in det_classes {
+            if !base_classes.contains(class.as_str()) && !cand_classes.contains(class.as_str()) {
+                warnings.push(format!("neither run detected class '{class}'"));
+            }
+        }
     }
+    if !det_classes.is_empty() {
+        // Keep emptied frames: both runs still processed them.
+        for frame in base_dets.values_mut().chain(cand_dets.values_mut()) {
+            frame.boxes.retain(|b| det_classes.contains(&b.class_name));
+        }
+    }
+    let detection_agreement = compare_detections(&base_dets, &cand_dets);
 
     let mut deltas = Vec::new();
     for (name, base, cand) in [
@@ -288,6 +304,7 @@ pub fn compute_diff(
         baseline,
         candidate,
         detection_agreement,
+        det_classes: det_classes.to_vec(),
         vlm_event_agreement: vlm.agreement,
         vlm_aligned_events: vlm.aligned,
         vlm_field_agreement: vlm.fields,
@@ -902,7 +919,12 @@ mod tests {
         fn with_boxes(class_name: &str, xs: &[f32]) -> Self {
             let db = Self::new();
             db.add_run("1", "video", 10.0, &[]);
-            let store = StoreWriter::open(&db.0).unwrap();
+            db.add_boxes(class_name, xs);
+            db
+        }
+
+        fn add_boxes(&self, class_name: &str, xs: &[f32]) {
+            let store = StoreWriter::open(&self.0).unwrap();
             let dets = xs
                 .iter()
                 .enumerate()
@@ -922,13 +944,12 @@ mod tests {
                 .collect();
             store.write_detections(dets).unwrap();
             store.finish().unwrap();
-            db
         }
     }
 
     fn jitter(xs: &[f32]) -> f64 {
         let db = TempDb::with_boxes("person", xs);
-        let report = compute_diff(&db.0, &db.0, 1000.0, &[]).unwrap();
+        let report = compute_diff(&db.0, &db.0, 1000.0, &[], &[]).unwrap();
         report.baseline.box_iou_jitter.unwrap()
     }
 
@@ -948,10 +969,10 @@ mod tests {
         let chair = TempDb::with_boxes("chair", &[0.0, 0.0]);
         let rules = "det_agreement_min = 0.9";
 
-        let same = compute_diff(&person.0, &person.0, 1000.0, &[]).unwrap();
+        let same = compute_diff(&person.0, &person.0, 1000.0, &[], &[]).unwrap();
         assert!(gate(&same, rules));
 
-        let swapped = compute_diff(&person.0, &chair.0, 1000.0, &[]).unwrap();
+        let swapped = compute_diff(&person.0, &chair.0, 1000.0, &[], &[]).unwrap();
         assert!(!gate(&swapped, rules));
         let delta = swapped.deltas.iter().find(|d| d.name == "det_agreement");
         assert_eq!(delta.map(|d| d.candidate), Some(0.0));
@@ -961,6 +982,39 @@ mod tests {
     #[test]
     fn detection_agreement_gate_fails_without_detections() {
         assert!(!gate(&diff_runs("video", &[], &[], &[]), "det_agreement_min = 0.9"));
+    }
+
+    fn diff_classes(base: &TempDb, cand: &TempDb, classes: &[&str]) -> DiffReport {
+        let classes: Vec<String> = classes.iter().map(|c| c.to_string()).collect();
+        compute_diff(&base.0, &cand.0, 1000.0, &[], &classes).unwrap()
+    }
+
+    #[test]
+    fn det_class_filter_limits_agreement_worst_frames_and_gate() {
+        // Both runs see the same person; the candidate also sees a kite in every frame.
+        let base = TempDb::with_boxes("person", &[0.0, 0.0]);
+        let cand = TempDb::with_boxes("person", &[0.0, 0.0]);
+        cand.add_boxes("kite", &[100.0, 100.0]);
+        let rules = "det_agreement_min = 0.9";
+
+        let all = diff_classes(&base, &cand, &[]);
+        assert_eq!(all.detection_agreement.agreement, Some(0.5));
+        assert!(!gate(&all, rules));
+
+        let people = diff_classes(&base, &cand, &["person"]);
+        assert_eq!(people.detection_agreement.agreement, Some(1.0));
+        assert_eq!(people.detection_agreement.classes.len(), 1);
+        assert!(people.detection_agreement.worst_frames.is_empty());
+        assert_eq!(people.detection_agreement.frames_compared, 10);
+        assert!(gate(&people, rules));
+    }
+
+    #[test]
+    fn det_class_that_neither_run_found_warns_and_fails_the_gate() {
+        let db = TempDb::with_boxes("person", &[0.0]);
+        let report = diff_classes(&db, &db, &["persn"]);
+        assert!(report.warnings.iter().any(|w| w.contains("persn")));
+        assert!(!gate(&report, "det_agreement_min = 0.9"));
     }
 
     impl Drop for TempDb {
@@ -974,7 +1028,7 @@ mod tests {
         a.add_run("1", "video", 10.0, base);
         b.add_run("1", video_b, 10.0, cand);
         let ignore: Vec<String> = ignore.iter().map(|s| s.to_string()).collect();
-        compute_diff(&a.0, &b.0, 1000.0, &ignore).unwrap()
+        compute_diff(&a.0, &b.0, 1000.0, &ignore, &[]).unwrap()
     }
 
     #[test]
@@ -983,7 +1037,7 @@ mod tests {
         a.add_run("1", "video", 10.0, &[]);
         b.add_run("1", "video", 500.0, &[]);
         b.add_run("2", "video", 10.0, &[]);
-        let report = compute_diff(&a.0, &b.0, 1000.0, &[]).unwrap();
+        let report = compute_diff(&a.0, &b.0, 1000.0, &[], &[]).unwrap();
         assert_eq!(report.worst_windows.len(), 1);
         assert_eq!(report.worst_windows[0].delta_p95_ms, Some(0.0));
     }
