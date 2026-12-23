@@ -4,7 +4,7 @@ use crate::tracker::{best_pairs, box_iou};
 use serde::Serialize;
 use std::collections::BTreeMap;
 
-const MATCH_IOU: f32 = 0.5;
+pub(crate) const MATCH_IOU: f32 = 0.5;
 const MAX_WORST_FRAMES: usize = 10;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -74,16 +74,7 @@ pub fn compare_detections(
         };
         out.frames_compared += 1;
 
-        let mut pairs = Vec::new();
-        for (bi, b) in base.boxes.iter().enumerate() {
-            for (ci, c) in cand.boxes.iter().enumerate() {
-                let iou = box_iou(b.xyxy, c.xyxy);
-                if b.class_name == c.class_name && iou >= MATCH_IOU {
-                    pairs.push((iou, bi, ci));
-                }
-            }
-        }
-        let pairs = best_pairs(pairs, base.boxes.len(), cand.boxes.len());
+        let pairs = match_boxes(&base.boxes, &cand.boxes);
 
         let mut base_matched = vec![false; base.boxes.len()];
         let mut cand_matched = vec![false; cand.boxes.len()];
@@ -140,6 +131,20 @@ pub fn compare_detections(
         .sort_by_key(|f| std::cmp::Reverse(f.missed.len() + f.extra.len()));
     out.worst_frames.truncate(MAX_WORST_FRAMES);
     out
+}
+
+/// Pairs up boxes of the same class as `(iou, index in a, index in b)`.
+pub(crate) fn match_boxes(a: &[DetectedBox], b: &[DetectedBox]) -> Vec<(f32, usize, usize)> {
+    let mut pairs = Vec::new();
+    for (ai, x) in a.iter().enumerate() {
+        for (bi, y) in b.iter().enumerate() {
+            let iou = box_iou(x.xyxy, y.xyxy);
+            if x.class_name == y.class_name && iou >= MATCH_IOU {
+                pairs.push((iou, ai, bi));
+            }
+        }
+    }
+    best_pairs(pairs, a.len(), b.len())
 }
 
 #[derive(Default)]

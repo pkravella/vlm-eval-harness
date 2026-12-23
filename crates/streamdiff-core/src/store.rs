@@ -19,6 +19,10 @@ CREATE TABLE IF NOT EXISTS runs (
     hardware_info   TEXT,
     config_json     TEXT,
     created_at      TEXT,
+    source_width    BIGINT,
+    source_height   BIGINT,
+    frame_width     BIGINT,
+    frame_height    BIGINT,
     group_id        TEXT, -- shared by repeated runs of one setup
     status          TEXT -- 'running' until the run finishes, then 'complete'
 );
@@ -82,6 +86,10 @@ CREATE TABLE IF NOT EXISTS window_metrics (
 
 -- Files written by older versions lack these columns.
 ALTER TABLE runs ADD COLUMN IF NOT EXISTS group_id TEXT;
+ALTER TABLE runs ADD COLUMN IF NOT EXISTS source_width BIGINT;
+ALTER TABLE runs ADD COLUMN IF NOT EXISTS source_height BIGINT;
+ALTER TABLE runs ADD COLUMN IF NOT EXISTS frame_width BIGINT;
+ALTER TABLE runs ADD COLUMN IF NOT EXISTS frame_height BIGINT;
 ALTER TABLE runs ADD COLUMN IF NOT EXISTS status TEXT;
 ALTER TABLE vlm_events ADD COLUMN IF NOT EXISTS tokens_in BIGINT;
 ALTER TABLE vlm_events ADD COLUMN IF NOT EXISTS cached_tokens BIGINT;
@@ -213,8 +221,8 @@ fn writer_loop(mut conn: Connection, rx: crossbeam_channel::Receiver<StoreMsg>) 
             StoreMsg::Run(r) => {
                 run_id = Some(r.run_id.clone());
                 conn.execute(
-                    "INSERT OR REPLACE INTO runs (run_id, model_name, model_version, runtime, clock_mode, video_uri, video_sha256, hardware_info, config_json, created_at, group_id, status)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 'running')",
+                    "INSERT OR REPLACE INTO runs (run_id, model_name, model_version, runtime, clock_mode, video_uri, video_sha256, hardware_info, config_json, created_at, group_id, source_width, source_height, frame_width, frame_height, status)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, 'running')",
                     params![
                         r.run_id,
                         r.model_name,
@@ -227,6 +235,10 @@ fn writer_loop(mut conn: Connection, rx: crossbeam_channel::Receiver<StoreMsg>) 
                         r.config_json,
                         r.created_at,
                         r.group_id,
+                        r.source_width,
+                        r.source_height,
+                        r.frame_width,
+                        r.frame_height,
                     ],
                 )?;
             }

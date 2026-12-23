@@ -20,6 +20,9 @@ pub struct Frame {
 pub struct VideoMeta {
     pub width: u32,
     pub height: u32,
+    /// Size before any resizing.
+    pub source_width: u32,
+    pub source_height: u32,
     pub fps: f64,
     pub sha256: String,
 }
@@ -81,6 +84,8 @@ impl FfmpegVideoSource {
             meta: VideoMeta {
                 width: out_w,
                 height: out_h,
+                source_width: probed.width,
+                source_height: probed.height,
                 fps: probed.fps,
                 sha256,
             },

@@ -17,6 +17,7 @@ Implemented:
 - Background DuckDB writer thread with normalized `runs`, `frame_events`, `detections`, `vlm_events`, `frame_errors`, and `window_metrics` tables
 - YOLO ONNX runner (`onnx_yolo`) via `ort` with aspect-preserving letterboxing, `[1, 4+C, N]` and end-to-end `[1, N, 6]` decoding, class-aware NMS, optional `labels_path`, and a built-in ByteTrack-style two-stage IoU tracker (`coreml` / `cuda` / `tensorrt` Cargo feature flags)
 - OpenAI-compatible local VLM runner (`openai_vlm`): JPEG base64 frame encoding, SSE streaming for true TTFT measurement, non-streaming fallback, canonical JSON extraction (including ` ```json ` fences), and optional bearer token via `api_key_env`
+- Recall and precision against MOTChallenge or COCO labels
 - CLI: `run`, `diff` (table / JSON / Markdown for PR comments, incl. frame-by-frame `det_agreement` with a per-class breakdown, detection flicker, track fragmentation, box IoU jitter, `vlm_ttft_p50/p95`, `vlm_total_p95`, and frame-aligned `vlm_event_agreement` scored per JSON field), `gate`, `query`
 - Custom model runner (`stdio_jsonl`): connect any program, such as a PyTorch script, through stdin and stdout
 - `stub` runner for zero-dependency smoke tests and CI checks
@@ -61,7 +62,7 @@ cargo run -- query candidate.duckdb "SELECT COUNT(*), AVG(latency_ms) FROM frame
 
 ## Notes
 
-- `det_agreement` matches objects on each frame by class name and box overlap (IoU >= 0.5). It's the share of all objects either run found that both found. "Missed" means only the baseline found it, "extra" means only the candidate did. `--det-class` limits this score, its breakdown and the worst frames, but not other metrics such as `detections_total`.
+- `det_agreement` matches objects on each frame by class name and box overlap (IoU >= 0.5), allowing for runs that resized their frames differently. It's the share of all objects either run found that both found. "Missed" means only the baseline found it, "extra" means only the candidate did. `--det-class` limits this score, its breakdown and the worst frames, but not other metrics such as `detections_total`.
 - `box_iou_jitter` measures how far each tracked box lands from where its last two frames predict, so steady motion doesn't count.
 - By default `diff` and `gate` use the latest run in each file. Runs made with `--repeat` or `--append` count as one set.
 - The gate fails if a rule has no data to check, if no rules are set, or if the runs used different videos (override with `allow_video_mismatch = true`).
@@ -88,6 +89,23 @@ done
 
 - `--append` needs the same config, video and hardware as the runs already in the file. It can't tell if the model file itself changed, so start a new file if it did.
 - Latency, drop and deadline figures are averages over the runs. Detections and VLM answers come from the latest run. For a VLM server that caches prompts, also see below.
+
+### Scoring against labels
+
+Without labels, streamdiff can only say that two models disagree. With them, it can say which one is right:
+
+```bash
+cargo run -- diff baseline.duckdb candidate.duckdb --labels gt.txt
+```
+
+- **Recall** is the share of labeled objects a model found. **Precision** is the share of its detections that match a label. Matching uses class name and IoU >= 0.5, like `det_agreement`.
+- `gate` takes the same options, with the rules `recall_min`, `precision_min`, `recall_decrease_max` and `precision_decrease_max`.
+- Labels can be [MOTChallenge](https://motchallenge.net/) `gt.txt` files or COCO JSON (`.json`) for one video. Boxes should be in the original video's pixels. They're scaled if the run resized its frames, but runs from older versions that did so must be recorded again.
+- Only labeled classes and labeled frames that both runs processed are scored. In MOT files, a frame without rows between the first and last labeled frames counts as empty.
+- If the labels and the model use different names, map them: `--label-class pedestrian=person`.
+- MOT frames count from 1 and COCO `frame_id` from 0. Use `--labels-start` if yours differ. COCO files without `frame_id` need it, and take frame numbers from file names.
+- MOT rows flagged 0, MOT distractor classes and COCO `iscrowd` areas count neither for nor against a model.
+- Scores depend on the model's confidence threshold, so compare models at the thresholds you'd use in production.
 
 ### VLM runs
 
