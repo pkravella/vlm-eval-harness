@@ -30,6 +30,6 @@ iou_threshold = 0.45
 # labels_path = "models/labels.txt"
 enable_tracking = true
 track_high_thresh = 0.5
-track_low_thresh = 0.1
+track_low_thresh = 0.1       # weaker boxes down to this score can extend a track, not start one
 track_match_iou = 0.25
 track_max_lost_frames = 30

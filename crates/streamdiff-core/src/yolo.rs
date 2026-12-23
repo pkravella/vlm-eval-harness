@@ -19,6 +19,26 @@ pub struct OnnxYoloOptions {
     pub tracker: TrackerConfig,
 }
 
+impl OnnxYoloOptions {
+    /// With tracking on, boxes below `conf_threshold` must still reach the tracker so it can use
+    /// them to extend existing tracks.
+    fn decode_threshold(&self) -> f32 {
+        if self.enable_tracking {
+            self.conf_threshold.min(self.tracker.low_thresh)
+        } else {
+            self.conf_threshold
+        }
+    }
+
+    /// `conf_threshold` stays a floor on the boxes that can start a track.
+    fn tracker_config(&self) -> TrackerConfig {
+        TrackerConfig {
+            high_thresh: self.tracker.high_thresh.max(self.conf_threshold),
+            ..self.tracker.clone()
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct LetterboxTransform {
     pub scale: f32,
@@ -64,7 +84,7 @@ impl OnnxYoloRunner {
             .map(|i| i.name().to_string())
             .context("ONNX model has no inputs")?;
 
-        let tracker = opts.enable_tracking.then(|| ByteTracker::new(opts.tracker.clone()));
+        let tracker = opts.enable_tracking.then(|| ByteTracker::new(opts.tracker_config()));
 
         Ok(Self {
             session,
@@ -115,7 +135,7 @@ impl Runner for OnnxYoloRunner {
         let raw_boxes = decode_yolo_output(
             &dims,
             data,
-            self.opts.conf_threshold,
+            self.opts.decode_threshold(),
             self.opts.iou_threshold,
             lb,
         )?;
@@ -144,6 +164,7 @@ impl Runner for OnnxYoloRunner {
         };
 
         Ok(RunnerOutput {
+            skipped: false,
             detections,
             vlm_events: Vec::new(),
         })
@@ -402,6 +423,30 @@ pub fn class_aware_nms(mut boxes: Vec<DecodedBox>, iou_thresh: f32) -> Vec<Decod
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn options(conf_threshold: f32, enable_tracking: bool) -> OnnxYoloOptions {
+        OnnxYoloOptions {
+            model_path: String::new(),
+            input_size: 640,
+            conf_threshold,
+            iou_threshold: 0.45,
+            labels_path: None,
+            enable_tracking,
+            tracker: TrackerConfig::default(), // high 0.5, low 0.1
+        }
+    }
+
+    #[test]
+    fn tracking_decodes_down_to_the_low_track_threshold() {
+        assert_eq!(options(0.25, true).decode_threshold(), 0.1);
+        assert_eq!(options(0.25, false).decode_threshold(), 0.25);
+    }
+
+    #[test]
+    fn conf_threshold_still_limits_which_boxes_start_tracks() {
+        assert_eq!(options(0.7, true).tracker_config().high_thresh, 0.7);
+        assert_eq!(options(0.25, true).tracker_config().high_thresh, 0.5);
+    }
 
     #[test]
     fn letterbox_preserves_aspect_and_pads() {

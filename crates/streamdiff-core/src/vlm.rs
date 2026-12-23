@@ -140,7 +140,10 @@ impl Runner for OpenaiVlmRunner {
 
     fn run_frame(&mut self, run_id: &str, frame: &Frame) -> Result<RunnerOutput> {
         if frame.index % self.opts.sample_every_n_frames != 0 {
-            return Ok(RunnerOutput::default());
+            return Ok(RunnerOutput {
+                skipped: true,
+                ..Default::default()
+            });
         }
 
         let (text, ttft_ms, total_ms, tokens_out) = self.call_endpoint(frame)?;
@@ -161,6 +164,7 @@ impl Runner for OpenaiVlmRunner {
         };
 
         Ok(RunnerOutput {
+            skipped: false,
             detections: Vec::new(),
             vlm_events: vec![event],
         })
@@ -436,6 +440,7 @@ mod tests {
         frame1.index = 1;
         let skipped = runner.run_frame("run-1", &frame1).unwrap();
         assert!(skipped.vlm_events.is_empty());
+        assert!(skipped.skipped);
 
         server.join().unwrap();
     }

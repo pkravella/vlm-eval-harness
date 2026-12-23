@@ -46,6 +46,9 @@ enum Commands {
         /// Tumbling window size (e.g. 500ms, 1s, 5s)
         #[arg(long, default_value = "1s")]
         window: String,
+        /// VLM JSON field to leave out of vlm_event_agreement, e.g. free text (repeatable, dotted path)
+        #[arg(long = "ignore-vlm-field", value_name = "FIELD")]
+        ignore_vlm_fields: Vec<String>,
         #[arg(long, value_enum, default_value_t = OutputFormat::Table)]
         format: OutputFormat,
     },
@@ -57,6 +60,9 @@ enum Commands {
         rules: PathBuf,
         #[arg(long, default_value = "1s")]
         window: String,
+        /// VLM JSON field to leave out of vlm_event_agreement, e.g. free text (repeatable, dotted path)
+        #[arg(long = "ignore-vlm-field", value_name = "FIELD")]
+        ignore_vlm_fields: Vec<String>,
         #[arg(long, value_enum, default_value_t = OutputFormat::Table)]
         format: OutputFormat,
     },
@@ -125,12 +131,13 @@ fn real_main() -> Result<ExitCode> {
             let summary = run_eval(&cfg, &out)?;
             if summary.warmup_frames > 0 {
                 println!(
-                    "Run {} complete -> {}\n  warmup: {} frames (excluded from metrics)\n  frames: {} total, {} processed, {} dropped, {} deadline misses\n  latency: p50={:.2}ms  p95={:.2}ms\n  outputs: {} detections, {} vlm events",
+                    "Run {} complete -> {}\n  warmup: {} frames (excluded from metrics)\n  frames: {} total, {} processed, {} skipped, {} dropped, {} deadline misses\n  latency: p50={:.2}ms  p95={:.2}ms\n  outputs: {} detections, {} vlm events",
                     summary.run_id,
                     summary.output_path,
                     summary.warmup_frames,
                     summary.frames_total,
                     summary.frames_processed,
+                    summary.frames_skipped,
                     summary.frames_dropped,
                     summary.deadline_misses,
                     summary.latency_p50_ms,
@@ -140,11 +147,12 @@ fn real_main() -> Result<ExitCode> {
                 );
             } else {
                 println!(
-                    "Run {} complete -> {}\n  frames: {} total, {} processed, {} dropped, {} deadline misses\n  latency: p50={:.2}ms  p95={:.2}ms\n  outputs: {} detections, {} vlm events",
+                    "Run {} complete -> {}\n  frames: {} total, {} processed, {} skipped, {} dropped, {} deadline misses\n  latency: p50={:.2}ms  p95={:.2}ms\n  outputs: {} detections, {} vlm events",
                     summary.run_id,
                     summary.output_path,
                     summary.frames_total,
                     summary.frames_processed,
+                    summary.frames_skipped,
                     summary.frames_dropped,
                     summary.deadline_misses,
                     summary.latency_p50_ms,
@@ -159,10 +167,11 @@ fn real_main() -> Result<ExitCode> {
             baseline,
             candidate,
             window,
+            ignore_vlm_fields,
             format,
         } => {
             let window_ms = parse_duration_ms(&window)?;
-            let report = compute_diff(&baseline, &candidate, window_ms)?;
+            let report = compute_diff(&baseline, &candidate, window_ms, &ignore_vlm_fields)?;
             match format {
                 OutputFormat::Table => print_diff_table(&report),
                 OutputFormat::Json => println!("{}", serde_json::to_string_pretty(&report)?),
@@ -175,11 +184,12 @@ fn real_main() -> Result<ExitCode> {
             candidate,
             rules,
             window,
+            ignore_vlm_fields,
             format,
         } => {
             let window_ms = parse_duration_ms(&window)?;
             let gate_cfg = GateConfig::from_path(&rules)?;
-            let report = compute_diff(&baseline, &candidate, window_ms)?;
+            let report = compute_diff(&baseline, &candidate, window_ms, &ignore_vlm_fields)?;
             let result = evaluate_gate(&report, &gate_cfg.thresholds);
 
             match format {
@@ -199,14 +209,21 @@ fn real_main() -> Result<ExitCode> {
                         "RULE", "ACTUAL", "LIMIT", "STATUS"
                     );
                     for c in &result.checks {
-                        let status = if c.passed { "PASS" } else { "FAIL" };
+                        let status = match (c.passed, c.actual) {
+                            (true, _) => "PASS",
+                            (false, Some(_)) => "FAIL",
+                            (false, None) => "FAIL (no data)",
+                        };
                         println!(
-                            "{:<28} {:>10.3} {:>10.3}  {}",
-                            c.rule, c.actual, c.limit, status
+                            "{:<28} {:>10} {:>10.3}  {}",
+                            c.rule,
+                            fmt_opt(c.actual, |v| format!("{v:.3}")),
+                            c.limit,
+                            status
                         );
                     }
-                    if result.checks.is_empty() {
-                        println!("(no active rules matched available metrics)");
+                    if !result.passed && result.checks.iter().all(|c| c.passed) {
+                        println!("FAIL: the rules file sets no thresholds");
                     }
                 }
             }
@@ -253,6 +270,10 @@ fn parse_duration_ms(raw: &str) -> Result<f64> {
     Ok(v)
 }
 
+fn fmt_opt(value: Option<f64>, fmt: impl Fn(f64) -> String) -> String {
+    value.map(fmt).unwrap_or_else(|| "-".to_string())
+}
+
 fn print_diff_table(report: &DiffReport) {
     for w in &report.warnings {
         println!("warning: {w}");
@@ -285,6 +306,12 @@ fn print_diff_table(report: &DiffReport) {
             d.name, d.baseline, d.candidate, d.delta, pct
         );
     }
+    if !report.vlm_field_agreement.is_empty() {
+        println!("\nVLM agreement by field:");
+        for f in &report.vlm_field_agreement {
+            println!("{:<22} {:>6.1}%  ({} events)", f.field, f.agreement * 100.0, f.compared);
+        }
+    }
     if !report.worst_windows.is_empty() {
         println!("\nWorst windows (by p95 latency delta):");
         println!(
@@ -293,12 +320,12 @@ fn print_diff_table(report: &DiffReport) {
         );
         for w in report.worst_windows.iter().take(5) {
             println!(
-                "{:>6.2} - {:<8.2} {:>12.2} {:>12.2} {:>+12.2}",
+                "{:>6.2} - {:<8.2} {:>12} {:>12} {:>12}",
                 w.window_start_ms / 1000.0,
                 w.window_end_ms / 1000.0,
-                w.baseline_p95_ms,
-                w.candidate_p95_ms,
-                w.delta_p95_ms
+                fmt_opt(w.baseline_p95_ms, |v| format!("{v:.2}")),
+                fmt_opt(w.candidate_p95_ms, |v| format!("{v:.2}")),
+                fmt_opt(w.delta_p95_ms, |v| format!("{v:+.2}"))
             );
         }
     }
@@ -335,18 +362,26 @@ fn print_diff_markdown(report: &DiffReport) {
             d.name, d.baseline, d.candidate, d.delta, pct
         );
     }
+    if !report.vlm_field_agreement.is_empty() {
+        println!("\n#### VLM Agreement By Field\n");
+        println!("| Field | Agreement | Events |");
+        println!("|---|---:|---:|");
+        for f in &report.vlm_field_agreement {
+            println!("| `{}` | {:.1}% | {} |", f.field, f.agreement * 100.0, f.compared);
+        }
+    }
     if !report.worst_windows.is_empty() {
         println!("\n#### Worst Windows (p95 latency)\n");
         println!("| Window (s) | Base p95 (ms) | Cand p95 (ms) | Delta (ms) |");
         println!("|---|---:|---:|---:|");
         for w in report.worst_windows.iter().take(5) {
             println!(
-                "| {:.2}–{:.2} | {:.2} | {:.2} | {:+.2} |",
+                "| {:.2}–{:.2} | {} | {} | {} |",
                 w.window_start_ms / 1000.0,
                 w.window_end_ms / 1000.0,
-                w.baseline_p95_ms,
-                w.candidate_p95_ms,
-                w.delta_p95_ms
+                fmt_opt(w.baseline_p95_ms, |v| format!("{v:.2}")),
+                fmt_opt(w.candidate_p95_ms, |v| format!("{v:.2}")),
+                fmt_opt(w.delta_p95_ms, |v| format!("{v:+.2}"))
             );
         }
     }

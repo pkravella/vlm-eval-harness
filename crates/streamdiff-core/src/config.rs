@@ -114,6 +114,7 @@ impl EvalConfig {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct GateThresholds {
     pub latency_p95_pct_increase: Option<f64>,
     pub drop_rate_max: Option<f64>,
@@ -121,6 +122,9 @@ pub struct GateThresholds {
     pub track_frag_rate_increase: Option<f64>,
     pub vlm_ttft_p95_ms_max: Option<f64>,
     pub vlm_event_agreement_min: Option<f64>,
+    /// By default the gate fails when the two runs used different videos.
+    #[serde(default)]
+    pub allow_video_mismatch: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
