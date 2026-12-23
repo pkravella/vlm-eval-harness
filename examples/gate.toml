@@ -1,10 +1,13 @@
 # CI regression gate thresholds for `streamdiff gate`
-# Omit any field you don't want to enforce.
+# Omit any field you don't want to enforce. A rule with no data in the runs fails,
+# and so does comparing runs of different videos.
 
 [thresholds]
 latency_p95_pct_increase = 15.0
 drop_rate_max = 0.05
 deadline_miss_rate_max = 0.10
+# det_agreement_min = 0.90         # share of detected objects both runs found; limit with --det-class
 # track_frag_rate_increase = 0.05
 # vlm_ttft_p95_ms_max = 800.0
-# vlm_event_agreement_min = 0.85
+# vlm_event_agreement_min = 0.85   # pass --ignore-vlm-field for free-text fields
+# allow_video_mismatch = true

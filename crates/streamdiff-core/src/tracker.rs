@@ -49,17 +49,16 @@ impl BoxState {
         }
     }
 
-    fn to_xyxy(self) -> [f32; 4] {
-        let hw = (self.w * 0.5).max(0.0);
-        let hh = (self.h * 0.5).max(0.0);
-        [self.cx - hw, self.cy - hh, self.cx + hw, self.cy + hh]
-    }
-
-    fn predict(&mut self) {
-        self.cx += self.vx;
-        self.cy += self.vy;
-        self.w = (self.w + self.vw).max(1.0);
-        self.h = (self.h + self.vh).max(1.0);
+    /// Box extrapolated `dt` frames past the last measurement.
+    ///
+    /// The state itself always holds the last measured box, so `update` derives velocity from
+    /// real motion rather than from the prediction error.
+    fn predict_xyxy(self, dt: f32) -> [f32; 4] {
+        let cx = self.cx + self.vx * dt;
+        let cy = self.cy + self.vy * dt;
+        let hw = (self.w + self.vw * dt).max(1.0) * 0.5;
+        let hh = (self.h + self.vh * dt).max(1.0) * 0.5;
+        [cx - hw, cy - hh, cx + hw, cy + hh]
     }
 
     fn update(&mut self, x1: f32, y1: f32, x2: f32, y2: f32, dt: f32, alpha: f32) {
@@ -111,10 +110,6 @@ impl ByteTracker {
     }
 
     pub fn update(&mut self, frame_idx: u64, mut dets: Vec<Detection>) -> Vec<Detection> {
-        for track in &mut self.tracks {
-            track.state.predict();
-        }
-
         let mut high_indices = Vec::new();
         let mut low_indices = Vec::new();
         for (i, d) in dets.iter().enumerate() {
@@ -135,6 +130,7 @@ impl ByteTracker {
             &all_track_ids,
             &dets,
             &high_indices,
+            frame_idx,
             self.cfg.match_iou_thresh,
         );
         for (t_idx, d_idx) in stage1 {
@@ -161,6 +157,7 @@ impl ByteTracker {
             &unmatched_active,
             &dets,
             &low_indices,
+            frame_idx,
             self.cfg.match_iou_thresh,
         );
         for (t_idx, d_idx) in stage2 {
@@ -221,11 +218,13 @@ fn greedy_iou_match(
     track_indices: &[usize],
     dets: &[Detection],
     det_indices: &[usize],
+    frame_idx: u64,
     min_iou: f32,
 ) -> Vec<(usize, usize)> {
     let mut pairs = Vec::new();
     for &ti in track_indices {
-        let t_box = tracks[ti].state.to_xyxy();
+        let dt = frame_idx.saturating_sub(tracks[ti].last_frame) as f32;
+        let t_box = tracks[ti].state.predict_xyxy(dt);
         let t_cls = tracks[ti].class_id;
         for &di in det_indices {
             if dets[di].class_id != t_cls {
@@ -239,19 +238,30 @@ fn greedy_iou_match(
         }
     }
 
-    pairs.sort_by(|a, b| b.0.total_cmp(&a.0));
+    best_pairs(pairs, tracks.len(), dets.len())
+        .into_iter()
+        .map(|(_, ti, di)| (ti, di))
+        .collect()
+}
 
-    let mut used_t = vec![false; tracks.len()];
-    let mut used_d = vec![false; dets.len()];
-    let mut matches = Vec::new();
-    for (_, ti, di) in pairs {
-        if !used_t[ti] && !used_d[di] {
-            used_t[ti] = true;
-            used_d[di] = true;
-            matches.push((ti, di));
+/// Greedily picks `(iou, a, b)` pairs, highest IoU first, using each `a` and `b` at most once.
+pub(crate) fn best_pairs(
+    mut pairs: Vec<(f32, usize, usize)>,
+    a_len: usize,
+    b_len: usize,
+) -> Vec<(f32, usize, usize)> {
+    pairs.sort_by(|a, b| b.0.total_cmp(&a.0));
+    let mut used_a = vec![false; a_len];
+    let mut used_b = vec![false; b_len];
+    pairs.retain(|&(_, a, b)| {
+        let free = !used_a[a] && !used_b[b];
+        if free {
+            used_a[a] = true;
+            used_b[b] = true;
         }
-    }
-    matches
+        free
+    });
+    pairs
 }
 
 pub fn box_iou(a: [f32; 4], b: [f32; 4]) -> f32 {
@@ -327,5 +337,33 @@ mod tests {
         );
         assert_eq!(f0.len(), 2);
         assert_ne!(f0[0].track_id, f0[1].track_id);
+    }
+
+    /// Feeds ten frames of a 40px box moving 20px per frame.
+    fn track_moving_box() -> ByteTracker {
+        let mut tracker = ByteTracker::new(TrackerConfig::default());
+        for i in 0..10u64 {
+            let x = i as f32 * 20.0;
+            let out = tracker.update(i, vec![mk_det(i, 0, 0.9, x, 10.0, x + 40.0, 50.0)]);
+            assert_eq!(out[0].track_id, Some(1));
+        }
+        tracker
+    }
+
+    #[test]
+    fn keeps_id_of_a_moving_object_through_occlusion() {
+        let mut tracker = track_moving_box();
+        for i in 10..13 {
+            tracker.update(i, vec![]);
+        }
+        let out = tracker.update(13, vec![mk_det(13, 0, 0.9, 260.0, 10.0, 300.0, 50.0)]);
+        assert_eq!(out[0].track_id, Some(1));
+    }
+
+    #[test]
+    fn keeps_id_of_a_moving_object_across_dropped_frames() {
+        let mut tracker = track_moving_box();
+        let out = tracker.update(13, vec![mk_det(13, 0, 0.9, 260.0, 10.0, 300.0, 50.0)]);
+        assert_eq!(out[0].track_id, Some(1));
     }
 }

@@ -21,7 +21,8 @@ pub struct FrameEvent {
     pub stream_ts_ms: f64,
     pub start_ts_ms: f64,
     pub end_ts_ms: f64,
-    pub latency_ms: f64,
+    /// `None` when the runner skipped the frame (no inference, so nothing to time).
+    pub latency_ms: Option<f64>,
     pub dropped: bool,
     pub deadline_missed: bool,
 }

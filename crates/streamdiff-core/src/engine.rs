@@ -1,6 +1,6 @@
 use crate::clock::{ClockController, FrameAction};
 use crate::config::EvalConfig;
-use crate::runner::build_runner;
+use crate::runner::{Runner, build_runner};
 use crate::schema::{FrameEvent, RunMeta, WindowMetric};
 use crate::store::StoreWriter;
 use crate::video::{FfmpegVideoSource, VideoSource};
@@ -18,6 +18,8 @@ pub struct RunSummary {
     pub warmup_frames: u64,
     pub frames_total: u64,
     pub frames_processed: u64,
+    /// Frames the runner chose not to run inference on (e.g. VLM frame sampling).
+    pub frames_skipped: u64,
     pub frames_dropped: u64,
     pub deadline_misses: u64,
     pub latency_p50_ms: f64,
@@ -33,6 +35,7 @@ struct WindowAcc {
     vlm_totals: Vec<f64>,
     total: u64,
     dropped: u64,
+    skipped: u64,
     missed: u64,
     detections: u64,
     vlm_events: u64,
@@ -42,6 +45,15 @@ pub fn run_eval(cfg: &EvalConfig, out_path: &Path) -> Result<RunSummary> {
     let mut source =
         FfmpegVideoSource::open(&cfg.video_uri, cfg.target_width, cfg.target_height)?;
     let mut runner = build_runner(&cfg.runner)?;
+    run_loop(cfg, &mut source, runner.as_mut(), out_path)
+}
+
+pub(crate) fn run_loop(
+    cfg: &EvalConfig,
+    source: &mut dyn VideoSource,
+    runner: &mut dyn Runner,
+    out_path: &Path,
+) -> Result<RunSummary> {
     let store = StoreWriter::open(out_path)?;
 
     let run_id = Uuid::new_v4().to_string();
@@ -67,6 +79,7 @@ pub fn run_eval(cfg: &EvalConfig, out_path: &Path) -> Result<RunSummary> {
     let mut warmup_done = 0u64;
     let mut frames_total = 0u64;
     let mut frames_processed = 0u64;
+    let mut frames_skipped = 0u64;
     let mut frames_dropped = 0u64;
     let mut deadline_misses = 0u64;
     let mut detections_total = 0u64;
@@ -110,7 +123,7 @@ pub fn run_eval(cfg: &EvalConfig, out_path: &Path) -> Result<RunSummary> {
                     stream_ts_ms: frame.stream_ts_ms,
                     start_ts_ms: observed_ts_ms,
                     end_ts_ms: observed_ts_ms,
-                    latency_ms: (observed_ts_ms - clock_ts_ms).max(0.0),
+                    latency_ms: Some((observed_ts_ms - clock_ts_ms).max(0.0)),
                     dropped: true,
                     deadline_missed: true,
                 })?;
@@ -119,14 +132,20 @@ pub fn run_eval(cfg: &EvalConfig, out_path: &Path) -> Result<RunSummary> {
                 let output = runner.run_frame(&run_id, &frame)?;
                 let (end_ts_ms, latency_ms, deadline_missed) =
                     clock.finish_frame(clock_ts_ms, start_ts_ms);
+                let deadline_missed = deadline_missed && !output.skipped;
 
-                frames_processed += 1;
+                if output.skipped {
+                    frames_skipped += 1;
+                    acc.skipped += 1;
+                } else {
+                    frames_processed += 1;
+                    all_latencies.push(latency_ms);
+                    acc.latencies.push(latency_ms);
+                }
                 if deadline_missed {
                     deadline_misses += 1;
                     acc.missed += 1;
                 }
-                all_latencies.push(latency_ms);
-                acc.latencies.push(latency_ms);
 
                 let det_count = output.detections.len() as u64;
                 let vlm_count = output.vlm_events.len() as u64;
@@ -145,7 +164,7 @@ pub fn run_eval(cfg: &EvalConfig, out_path: &Path) -> Result<RunSummary> {
                     stream_ts_ms: frame.stream_ts_ms,
                     start_ts_ms,
                     end_ts_ms,
-                    latency_ms,
+                    latency_ms: (!output.skipped).then_some(latency_ms),
                     dropped: false,
                     deadline_missed,
                 })?;
@@ -160,18 +179,28 @@ pub fn run_eval(cfg: &EvalConfig, out_path: &Path) -> Result<RunSummary> {
         let start_ms = win_idx as f64 * cfg.window_ms;
         let end_ms = start_ms + cfg.window_ms;
         let denom = acc.total.max(1) as f64;
-        let p95 = percentile(&acc.latencies, 0.95);
-        let avg = if acc.latencies.is_empty() {
-            0.0
-        } else {
-            acc.latencies.iter().sum::<f64>() / acc.latencies.len() as f64
-        };
+        let timed = (acc.total - acc.skipped).max(1) as f64;
+
+        if !acc.latencies.is_empty() {
+            let avg = acc.latencies.iter().sum::<f64>() / acc.latencies.len() as f64;
+            for (name, val) in [
+                ("latency_avg_ms", avg),
+                ("latency_p95_ms", percentile(&acc.latencies, 0.95)),
+            ] {
+                window_metrics.push(WindowMetric {
+                    run_id: run_id.clone(),
+                    window_start_ms: start_ms,
+                    window_end_ms: end_ms,
+                    metric_name: name.to_string(),
+                    metric_value: val,
+                    meta_json: None,
+                });
+            }
+        }
 
         for (name, val) in [
-            ("latency_avg_ms", avg),
-            ("latency_p95_ms", p95),
             ("drop_rate", acc.dropped as f64 / denom),
-            ("deadline_miss_rate", acc.missed as f64 / denom),
+            ("deadline_miss_rate", acc.missed as f64 / timed),
             ("detections_per_frame", acc.detections as f64 / denom),
         ] {
             window_metrics.push(WindowMetric {
@@ -211,6 +240,7 @@ pub fn run_eval(cfg: &EvalConfig, out_path: &Path) -> Result<RunSummary> {
         warmup_frames: warmup_done,
         frames_total,
         frames_processed,
+        frames_skipped,
         frames_dropped,
         deadline_misses,
         latency_p50_ms: percentile(&all_latencies, 0.50),
@@ -238,7 +268,98 @@ pub fn percentile(values: &[f64], p: f64) -> f64 {
 
 #[cfg(test)]
 mod tests {
-    use super::percentile;
+    use super::*;
+    use crate::config::{ClockMode, ModelConfig, RunnerConfig};
+    use crate::diff::compute_diff;
+    use crate::runner::RunnerOutput;
+    use crate::video::{Frame, VideoMeta};
+    use std::time::Duration;
+
+    struct FakeSource {
+        meta: VideoMeta,
+        next: u64,
+        frames: u64,
+    }
+
+    impl VideoSource for FakeSource {
+        fn meta(&self) -> &VideoMeta {
+            &self.meta
+        }
+
+        fn next_frame(&mut self) -> Result<Option<Frame>> {
+            if self.next == self.frames {
+                return Ok(None);
+            }
+            let index = self.next;
+            self.next += 1;
+            Ok(Some(Frame {
+                index,
+                stream_ts_ms: index as f64 * 100.0,
+                width: 1,
+                height: 1,
+                rgb: vec![0; 3],
+            }))
+        }
+    }
+
+    /// Does 20ms of work on every tenth frame and skips the rest.
+    struct SamplingRunner;
+
+    impl Runner for SamplingRunner {
+        fn runtime_name(&self) -> &'static str {
+            "sampling"
+        }
+
+        fn run_frame(&mut self, _run_id: &str, frame: &Frame) -> Result<RunnerOutput> {
+            let skipped = frame.index % 10 != 0;
+            if !skipped {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Ok(RunnerOutput {
+                skipped,
+                ..Default::default()
+            })
+        }
+    }
+
+    #[test]
+    fn sampled_out_frames_do_not_dilute_latency_or_deadline_misses() {
+        let cfg = EvalConfig {
+            video_uri: "fake".to_string(),
+            clock_mode: ClockMode::Deterministic,
+            deadline_ms: 5.0,
+            max_frames: None,
+            warmup_frames: 0,
+            window_ms: 1000.0,
+            target_width: None,
+            target_height: None,
+            model: ModelConfig {
+                name: "m".to_string(),
+                version: "v".to_string(),
+            },
+            runner: RunnerConfig::StdioJsonl { command: vec![] },
+        };
+        let mut source = FakeSource {
+            meta: VideoMeta {
+                width: 1,
+                height: 1,
+                fps: 10.0,
+                sha256: "video".to_string(),
+            },
+            next: 0,
+            frames: 30,
+        };
+        let path = std::env::temp_dir().join(format!("streamdiff-{}.duckdb", Uuid::new_v4()));
+        let summary = run_loop(&cfg, &mut source, &mut SamplingRunner, &path).unwrap();
+        let report = compute_diff(&path, &path, 1000.0, &[], &[]).unwrap();
+        std::fs::remove_file(&path).unwrap();
+
+        assert_eq!(summary.frames_total, 30);
+        assert!(summary.latency_p50_ms >= 20.0, "{}", summary.latency_p50_ms);
+        let metric = |name: &str| report.deltas.iter().find(|d| d.name == name).unwrap().baseline;
+        assert!(metric("latency_p50_ms") >= 20.0);
+        assert_eq!(metric("deadline_miss_rate"), 1.0);
+    }
 
     #[test]
     fn percentile_handles_empty_and_sorted() {

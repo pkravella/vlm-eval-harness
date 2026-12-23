@@ -10,6 +10,8 @@ use std::time::Duration;
 
 #[derive(Debug, Default)]
 pub struct RunnerOutput {
+    /// True when the runner deliberately did no inference on this frame (e.g. frame sampling).
+    pub skipped: bool,
     pub detections: Vec<Detection>,
     pub vlm_events: Vec<VlmEvent>,
 }
@@ -123,6 +125,7 @@ impl Runner for StubRunner {
         }
 
         Ok(RunnerOutput {
+            skipped: false,
             detections,
             vlm_events: Vec::new(),
         })

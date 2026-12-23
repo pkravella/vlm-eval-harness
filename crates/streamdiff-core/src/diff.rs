@@ -1,9 +1,11 @@
 use crate::config::GateThresholds;
+use crate::detection_diff::{DetectedBox, DetectionAgreement, FrameDetections, compare_detections};
 use crate::tracker::box_iou;
 use anyhow::{Context, Result};
-use duckdb::Connection;
+use duckdb::{Connection, params};
 use serde::Serialize;
-use std::collections::BTreeMap;
+use serde_json::Value;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 #[derive(Debug, Clone, Serialize)]
@@ -19,8 +21,8 @@ pub struct RunStats {
     pub frames_dropped: u64,
     pub drop_rate: f64,
     pub deadline_miss_rate: f64,
-    pub latency_p50_ms: f64,
-    pub latency_p95_ms: f64,
+    pub latency_p50_ms: Option<f64>,
+    pub latency_p95_ms: Option<f64>,
     pub detections_total: u64,
     pub unique_tracks: u64,
     pub track_frag_rate: Option<f64>,
@@ -46,9 +48,10 @@ pub struct MetricDelta {
 pub struct WindowDelta {
     pub window_start_ms: f64,
     pub window_end_ms: f64,
-    pub baseline_p95_ms: f64,
-    pub candidate_p95_ms: f64,
-    pub delta_p95_ms: f64,
+    /// `None` when no frame in the window has a latency (all skipped or dropped).
+    pub baseline_p95_ms: Option<f64>,
+    pub candidate_p95_ms: Option<f64>,
+    pub delta_p95_ms: Option<f64>,
     pub baseline_drop_rate: f64,
     pub candidate_drop_rate: f64,
 }
@@ -58,17 +61,30 @@ pub struct DiffReport {
     pub warnings: Vec<String>,
     pub baseline: RunStats,
     pub candidate: RunStats,
+    pub detection_agreement: DetectionAgreement,
+    /// Class names `detection_agreement` is limited to; empty means all.
+    pub det_classes: Vec<String>,
     pub vlm_event_agreement: Option<f64>,
     pub vlm_aligned_events: u64,
+    pub vlm_field_agreement: Vec<FieldAgreement>,
     pub deltas: Vec<MetricDelta>,
     pub worst_windows: Vec<WindowDelta>,
+}
+
+/// Agreement on one JSON field across all aligned VLM events, e.g. `zone.id`.
+#[derive(Debug, Clone, Serialize)]
+pub struct FieldAgreement {
+    pub field: String,
+    pub agreement: f64,
+    pub compared: u64,
 }
 
 #[derive(Debug, Clone, Serialize)]
 pub struct GateCheck {
     pub rule: String,
     pub limit: f64,
-    pub actual: f64,
+    /// `None` when the runs have no data for this rule, which fails the check.
+    pub actual: Option<f64>,
     pub passed: bool,
 }
 
@@ -78,7 +94,15 @@ pub struct GateResult {
     pub checks: Vec<GateCheck>,
 }
 
-pub fn compute_diff(baseline_db: &Path, candidate_db: &Path, window_ms: f64) -> Result<DiffReport> {
+/// `ignore_vlm_fields` leaves JSON fields out of VLM agreement. `det_classes` limits detection
+/// agreement to those class names; empty means all classes.
+pub fn compute_diff(
+    baseline_db: &Path,
+    candidate_db: &Path,
+    window_ms: f64,
+    ignore_vlm_fields: &[String],
+    det_classes: &[String],
+) -> Result<DiffReport> {
     let base_conn = open_ro(baseline_db)?;
     let cand_conn = open_ro(candidate_db)?;
 
@@ -106,24 +130,67 @@ pub fn compute_diff(baseline_db: &Path, candidate_db: &Path, window_ms: f64) -> 
         ));
     }
 
-    let (vlm_event_agreement, vlm_aligned_events) = compute_vlm_agreement(
+    let vlm = compute_vlm_agreement(
         &base_conn,
         &baseline.run_id,
         &cand_conn,
         &candidate.run_id,
+        ignore_vlm_fields,
     )?;
+    if vlm.aligned < baseline.vlm_events_total.max(candidate.vlm_events_total) {
+        warnings.push(format!(
+            "only {} VLM events line up by frame (baseline={} candidate={}); agreement covers just those",
+            vlm.aligned, baseline.vlm_events_total, candidate.vlm_events_total
+        ));
+    }
 
-    let mut deltas = vec![
-        metric_delta(
-            "latency_p50_ms",
-            baseline.latency_p50_ms,
-            candidate.latency_p50_ms,
-        ),
-        metric_delta(
-            "latency_p95_ms",
-            baseline.latency_p95_ms,
-            candidate.latency_p95_ms,
-        ),
+    let mut base_dets = load_frame_detections(&base_conn, &baseline.run_id)?;
+    let mut cand_dets = load_frame_detections(&cand_conn, &candidate.run_id)?;
+    if baseline.detections_total > 0 || candidate.detections_total > 0 {
+        let compared = base_dets.keys().filter(|k| cand_dets.contains_key(k)).count();
+        if compared < base_dets.len().max(cand_dets.len()) {
+            warnings.push(format!(
+                "only {compared} frames were processed by both runs (baseline={} candidate={}); det_agreement covers just those",
+                base_dets.len(),
+                cand_dets.len()
+            ));
+        }
+        let base_classes = class_names(&base_dets);
+        let cand_classes = class_names(&cand_dets);
+        if !base_classes.is_empty()
+            && !cand_classes.is_empty()
+            && base_classes.is_disjoint(&cand_classes)
+        {
+            warnings.push(
+                "the runs have no class names in common, so no detections can match; check labels_path"
+                    .to_string(),
+            );
+        }
+        for class in det_classes {
+            if !base_classes.contains(class.as_str()) && !cand_classes.contains(class.as_str()) {
+                warnings.push(format!("neither run detected class '{class}'"));
+            }
+        }
+    }
+    if !det_classes.is_empty() {
+        // Keep emptied frames: both runs still processed them.
+        for frame in base_dets.values_mut().chain(cand_dets.values_mut()) {
+            frame.boxes.retain(|b| det_classes.contains(&b.class_name));
+        }
+    }
+    let detection_agreement = compare_detections(&base_dets, &cand_dets);
+
+    let mut deltas = Vec::new();
+    for (name, base, cand) in [
+        ("latency_p50_ms", baseline.latency_p50_ms, candidate.latency_p50_ms),
+        ("latency_p95_ms", baseline.latency_p95_ms, candidate.latency_p95_ms),
+    ] {
+        match (base, cand) {
+            (Some(b), Some(c)) => deltas.push(metric_delta(name, b, c)),
+            _ => warnings.push(format!("{name} is missing: a run has no timed frames")),
+        }
+    }
+    deltas.extend([
         metric_delta("drop_rate", baseline.drop_rate, candidate.drop_rate),
         metric_delta(
             "deadline_miss_rate",
@@ -140,9 +207,12 @@ pub fn compute_diff(baseline_db: &Path, candidate_db: &Path, window_ms: f64) -> 
             baseline.vlm_events_total as f64,
             candidate.vlm_events_total as f64,
         ),
-    ];
+    ]);
 
     if baseline.detections_total > 0 || candidate.detections_total > 0 {
+        if let Some(agree) = detection_agreement.agreement {
+            deltas.push(metric_delta("det_agreement", 1.0, agree));
+        }
         deltas.push(metric_delta(
             "det_flicker_rate",
             baseline.det_flicker_rate.unwrap_or(0.0),
@@ -188,13 +258,13 @@ pub fn compute_diff(baseline_db: &Path, candidate_db: &Path, window_ms: f64) -> 
             baseline.vlm_total_p95_ms.unwrap_or(0.0),
             candidate.vlm_total_p95_ms.unwrap_or(0.0),
         ));
-        if let Some(agree) = vlm_event_agreement {
+        if let Some(agree) = vlm.agreement {
             deltas.push(metric_delta("vlm_event_agreement", 1.0, agree));
         }
     }
 
-    let base_win = load_window_stats(&base_conn, window_ms)?;
-    let cand_win = load_window_stats(&cand_conn, window_ms)?;
+    let base_win = load_window_stats(&base_conn, &baseline.run_id, window_ms)?;
+    let cand_win = load_window_stats(&cand_conn, &candidate.run_id, window_ms)?;
     let mut keys: Vec<i64> = base_win
         .keys()
         .chain(cand_win.keys())
@@ -205,105 +275,126 @@ pub fn compute_diff(baseline_db: &Path, candidate_db: &Path, window_ms: f64) -> 
 
     let mut worst_windows = Vec::new();
     for k in keys {
-        let (b_p95, b_drop) = base_win.get(&k).copied().unwrap_or((0.0, 0.0));
-        let (c_p95, c_drop) = cand_win.get(&k).copied().unwrap_or((0.0, 0.0));
+        let (b_p95, b_drop) = base_win.get(&k).copied().unwrap_or((None, 0.0));
+        let (c_p95, c_drop) = cand_win.get(&k).copied().unwrap_or((None, 0.0));
+        if b_p95.is_none() && c_p95.is_none() {
+            continue;
+        }
         worst_windows.push(WindowDelta {
             window_start_ms: k as f64 * window_ms,
             window_end_ms: (k as f64 + 1.0) * window_ms,
             baseline_p95_ms: b_p95,
             candidate_p95_ms: c_p95,
-            delta_p95_ms: c_p95 - b_p95,
+            delta_p95_ms: b_p95.zip(c_p95).map(|(b, c)| c - b),
             baseline_drop_rate: b_drop,
             candidate_drop_rate: c_drop,
         });
     }
-    worst_windows.sort_by(|a, b| b.delta_p95_ms.total_cmp(&a.delta_p95_ms));
+    // A window where only the candidate has no latency (e.g. it dropped every frame) ranks worst.
+    let badness = |w: &WindowDelta| match (w.delta_p95_ms, w.candidate_p95_ms) {
+        (Some(delta), _) => delta,
+        (None, None) => f64::INFINITY,
+        (None, Some(_)) => f64::NEG_INFINITY,
+    };
+    worst_windows.sort_by(|a, b| badness(b).total_cmp(&badness(a)));
     worst_windows.truncate(10);
 
     Ok(DiffReport {
         warnings,
         baseline,
         candidate,
-        vlm_event_agreement,
-        vlm_aligned_events,
+        detection_agreement,
+        det_classes: det_classes.to_vec(),
+        vlm_event_agreement: vlm.agreement,
+        vlm_aligned_events: vlm.aligned,
+        vlm_field_agreement: vlm.fields,
         deltas,
         worst_windows,
     })
 }
 
+/// Fails closed: a rule whose metric is missing fails, and so does a gate with no rules.
 pub fn evaluate_gate(report: &DiffReport, thresholds: &GateThresholds) -> GateResult {
-    let mut checks = Vec::new();
+    let base = &report.baseline;
+    let cand = &report.candidate;
+    let has_deadline_data = cand.latency_p95_ms.is_some() || cand.frames_dropped > 0;
 
-    if let Some(limit) = thresholds.latency_p95_pct_increase {
-        let pct = if report.baseline.latency_p95_ms > 0.0 {
-            ((report.candidate.latency_p95_ms - report.baseline.latency_p95_ms)
-                / report.baseline.latency_p95_ms)
-                * 100.0
-        } else {
-            0.0
-        };
-        checks.push(GateCheck {
-            rule: "latency_p95_pct_increase".to_string(),
-            limit,
-            actual: pct,
-            passed: pct <= limit,
-        });
-    }
-
-    if let Some(limit) = thresholds.drop_rate_max {
-        checks.push(GateCheck {
-            rule: "drop_rate_max".to_string(),
-            limit,
-            actual: report.candidate.drop_rate,
-            passed: report.candidate.drop_rate <= limit,
-        });
-    }
-
-    if let Some(limit) = thresholds.deadline_miss_rate_max {
-        checks.push(GateCheck {
-            rule: "deadline_miss_rate_max".to_string(),
-            limit,
-            actual: report.candidate.deadline_miss_rate,
-            passed: report.candidate.deadline_miss_rate <= limit,
-        });
-    }
-
-    if let Some(limit) = thresholds.track_frag_rate_increase
-        && let (Some(base_frag), Some(cand_frag)) =
-            (report.baseline.track_frag_rate, report.candidate.track_frag_rate)
-    {
-        let increase = cand_frag - base_frag;
-        checks.push(GateCheck {
-            rule: "track_frag_rate_increase".to_string(),
-            limit,
-            actual: increase,
-            passed: increase <= limit,
-        });
-    }
-
-    if let Some(limit) = thresholds.vlm_ttft_p95_ms_max
-        && let Some(actual) = report.candidate.vlm_ttft_p95_ms
-    {
-        checks.push(GateCheck {
-            rule: "vlm_ttft_p95_ms_max".to_string(),
+    let at_most = |rule: &str, limit: Option<f64>, actual: Option<f64>| {
+        limit.map(|limit| GateCheck {
+            rule: rule.to_string(),
             limit,
             actual,
-            passed: actual <= limit,
-        });
-    }
+            passed: actual.is_some_and(|a| a <= limit),
+        })
+    };
 
-    if let Some(limit) = thresholds.vlm_event_agreement_min
-        && let Some(actual) = report.vlm_event_agreement
-    {
-        checks.push(GateCheck {
-            rule: "vlm_event_agreement_min".to_string(),
+    let at_least = |rule: &str, limit: Option<f64>, actual: Option<f64>| {
+        limit.map(|limit| GateCheck {
+            rule: rule.to_string(),
             limit,
             actual,
-            passed: actual >= limit,
+            passed: actual.is_some_and(|a| a >= limit),
+        })
+    };
+
+    let mut checks: Vec<GateCheck> = [
+        at_most(
+            "latency_p95_pct_increase",
+            thresholds.latency_p95_pct_increase,
+            base.latency_p95_ms
+                .filter(|b| *b > 0.0)
+                .zip(cand.latency_p95_ms)
+                .map(|(b, c)| (c - b) / b * 100.0),
+        ),
+        at_most(
+            "drop_rate_max",
+            thresholds.drop_rate_max,
+            (cand.frames_total > 0).then_some(cand.drop_rate),
+        ),
+        at_most(
+            "deadline_miss_rate_max",
+            thresholds.deadline_miss_rate_max,
+            has_deadline_data.then_some(cand.deadline_miss_rate),
+        ),
+        at_most(
+            "track_frag_rate_increase",
+            thresholds.track_frag_rate_increase,
+            base.track_frag_rate
+                .zip(cand.track_frag_rate)
+                .map(|(b, c)| c - b),
+        ),
+        at_most(
+            "vlm_ttft_p95_ms_max",
+            thresholds.vlm_ttft_p95_ms_max,
+            cand.vlm_ttft_p95_ms,
+        ),
+        at_least(
+            "vlm_event_agreement_min",
+            thresholds.vlm_event_agreement_min,
+            report.vlm_event_agreement,
+        ),
+        at_least(
+            "det_agreement_min",
+            thresholds.det_agreement_min,
+            report.detection_agreement.agreement,
+        ),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+
+    let has_rules = !checks.is_empty();
+    if !thresholds.allow_video_mismatch {
+        let same = base.video_sha256 == cand.video_sha256;
+        checks.push(GateCheck {
+            rule: "same_video".to_string(),
+            limit: 1.0,
+            actual: Some(if same { 1.0 } else { 0.0 }),
+            passed: same,
         });
     }
 
-    let passed = checks.iter().all(|c| c.passed);
+    let passed = has_rules && checks.iter().all(|c| c.passed);
     GateResult { passed, checks }
 }
 
@@ -337,17 +428,34 @@ fn load_run_stats(conn: &Connection) -> Result<RunStats> {
         },
     )?;
 
-    let (frames_total, frames_dropped, missed_total, p50, p95): (i64, i64, i64, f64, f64) = conn
-        .query_row(
+    // Skipped frames have a NULL latency, so COUNT(latency_ms) is the frames that were due.
+    let (frames_total, frames_due, frames_dropped, missed_total, p50, p95): (
+        i64,
+        i64,
+        i64,
+        i64,
+        Option<f64>,
+        Option<f64>,
+    ) = conn.query_row(
             "SELECT
                 COUNT(*),
+                COUNT(latency_ms),
                 COALESCE(SUM(CASE WHEN dropped THEN 1 ELSE 0 END), 0),
                 COALESCE(SUM(CASE WHEN deadline_missed THEN 1 ELSE 0 END), 0),
-                COALESCE(quantile_cont(latency_ms, 0.50) FILTER (WHERE NOT dropped), 0.0),
-                COALESCE(quantile_cont(latency_ms, 0.95) FILTER (WHERE NOT dropped), 0.0)
+                quantile_cont(latency_ms, 0.50) FILTER (WHERE NOT dropped),
+                quantile_cont(latency_ms, 0.95) FILTER (WHERE NOT dropped)
              FROM frame_events WHERE run_id = ?1",
             [&run_id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                ))
+            },
         )?;
 
     let detections_total: i64 = conn.query_row(
@@ -386,7 +494,7 @@ fn load_run_stats(conn: &Connection) -> Result<RunStats> {
         frames_total: frames_total as u64,
         frames_dropped: frames_dropped as u64,
         drop_rate: frames_dropped as f64 / denom,
-        deadline_miss_rate: missed_total as f64 / denom,
+        deadline_miss_rate: missed_total as f64 / frames_due.max(1) as f64,
         latency_p50_ms: p50,
         latency_p95_ms: p95,
         detections_total: detections_total as u64,
@@ -402,19 +510,25 @@ fn load_run_stats(conn: &Connection) -> Result<RunStats> {
     })
 }
 
-fn load_window_stats(conn: &Connection, window_ms: f64) -> Result<BTreeMap<i64, (f64, f64)>> {
+/// Per-window `(latency p95, drop rate)` for one run.
+fn load_window_stats(
+    conn: &Connection,
+    run_id: &str,
+    window_ms: f64,
+) -> Result<BTreeMap<i64, (Option<f64>, f64)>> {
     let win = if window_ms > 0.0 { window_ms } else { 1000.0 };
     let mut stmt = conn.prepare(
         "SELECT
             CAST(FLOOR(stream_ts_ms / ?1) AS BIGINT) AS win_idx,
-            COALESCE(quantile_cont(latency_ms, 0.95) FILTER (WHERE NOT dropped), 0.0),
+            quantile_cont(latency_ms, 0.95) FILTER (WHERE NOT dropped),
             AVG(CASE WHEN dropped THEN 1.0 ELSE 0.0 END)
          FROM frame_events
+         WHERE run_id = ?2
          GROUP BY win_idx
          ORDER BY win_idx",
     )?;
-    let rows = stmt.query_map([win], |r| {
-        Ok((r.get::<_, i64>(0)?, (r.get::<_, f64>(1)?, r.get::<_, f64>(2)?)))
+    let rows = stmt.query_map(params![win, run_id], |r| {
+        Ok((r.get::<_, i64>(0)?, (r.get(1)?, r.get(2)?)))
     })?;
 
     let mut out = BTreeMap::new();
@@ -465,39 +579,152 @@ fn load_vlm_event_map(
     Ok(map)
 }
 
+struct VlmAgreement {
+    agreement: Option<f64>,
+    aligned: u64,
+    fields: Vec<FieldAgreement>,
+}
+
+/// Scores each pair of events on the same frame by the share of JSON fields that match, then
+/// averages over events. Plain-text events score 1 or 0 on the whole text.
 fn compute_vlm_agreement(
     base_conn: &Connection,
     base_run_id: &str,
     cand_conn: &Connection,
     cand_run_id: &str,
-) -> Result<(Option<f64>, u64)> {
+    ignore_fields: &[String],
+) -> Result<VlmAgreement> {
     let base_map = load_vlm_event_map(base_conn, base_run_id)?;
     let cand_map = load_vlm_event_map(cand_conn, cand_run_id)?;
-    if base_map.is_empty() || cand_map.is_empty() {
-        return Ok((None, 0));
-    }
 
     let mut aligned = 0u64;
-    let mut matches = 0u64;
+    let mut scores: Vec<f64> = Vec::new();
+    let mut field_counts: BTreeMap<String, (u64, u64)> = BTreeMap::new();
     for (frame_idx, (b_json, b_text)) in &base_map {
         let Some((c_json, c_text)) = cand_map.get(frame_idx) else {
             continue;
         };
         aligned += 1;
-        let same = match (b_json, c_json) {
-            (Some(bj), Some(cj)) => bj == cj,
-            _ => b_text.trim() == c_text.trim(),
-        };
-        if same {
-            matches += 1;
+        if b_json.is_none() && c_json.is_none() {
+            scores.push((b_text.trim() == c_text.trim()) as u8 as f64);
+            continue;
+        }
+
+        // If only one side is JSON, the other has no fields and every field mismatches.
+        let b_fields = json_fields(b_json.as_deref(), ignore_fields)?;
+        let c_fields = json_fields(c_json.as_deref(), ignore_fields)?;
+        let names: BTreeSet<&String> = b_fields.keys().chain(c_fields.keys()).collect();
+        let mut matched = 0u64;
+        for name in &names {
+            let same = match (b_fields.get(*name), c_fields.get(*name)) {
+                (Some(b), Some(c)) => json_eq(b, c),
+                _ => false,
+            };
+            let counts = field_counts.entry(name.to_string()).or_default();
+            counts.0 += same as u64;
+            counts.1 += 1;
+            matched += same as u64;
+        }
+        if !names.is_empty() {
+            scores.push(matched as f64 / names.len() as f64);
         }
     }
 
-    if aligned == 0 {
-        Ok((None, 0))
-    } else {
-        Ok((Some(matches as f64 / aligned as f64), aligned))
+    Ok(VlmAgreement {
+        agreement: (!scores.is_empty()).then(|| scores.iter().sum::<f64>() / scores.len() as f64),
+        aligned,
+        fields: field_counts
+            .into_iter()
+            .map(|(field, (matched, compared))| FieldAgreement {
+                field,
+                agreement: matched as f64 / compared as f64,
+                compared,
+            })
+            .collect(),
+    })
+}
+
+/// Flattens JSON into dotted leaf paths. Arrays count as a single field.
+fn json_fields(json: Option<&str>, ignore: &[String]) -> Result<BTreeMap<String, Value>> {
+    fn walk(path: String, value: Value, ignore: &[String], out: &mut BTreeMap<String, Value>) {
+        if ignore.contains(&path) {
+            return;
+        }
+        match value {
+            Value::Object(map) if !map.is_empty() => {
+                for (key, child) in map {
+                    let child_path = if path.is_empty() {
+                        key
+                    } else {
+                        format!("{path}.{key}")
+                    };
+                    walk(child_path, child, ignore, out);
+                }
+            }
+            leaf => {
+                let name = if path.is_empty() { "(root)".to_string() } else { path };
+                out.insert(name, leaf);
+            }
+        }
     }
+
+    let mut out = BTreeMap::new();
+    if let Some(raw) = json {
+        let value = serde_json::from_str(raw).context("invalid structured_json in run file")?;
+        walk(String::new(), value, ignore, &mut out);
+    }
+    Ok(out)
+}
+
+/// JSON equality that treats `1` and `1.0` as the same number.
+fn json_eq(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::Number(x), Value::Number(y)) => x == y || x.as_f64() == y.as_f64(),
+        (Value::Array(x), Value::Array(y)) => {
+            x.len() == y.len() && x.iter().zip(y).all(|(x, y)| json_eq(x, y))
+        }
+        (Value::Object(x), Value::Object(y)) => {
+            x.len() == y.len()
+                && x.iter()
+                    .all(|(k, v)| y.get(k).is_some_and(|other| json_eq(v, other)))
+        }
+        _ => a == b,
+    }
+}
+
+/// Detections by frame, with an empty entry for processed frames where nothing was found.
+fn load_frame_detections(
+    conn: &Connection,
+    run_id: &str,
+) -> Result<BTreeMap<i64, FrameDetections>> {
+    let mut stmt = conn.prepare(
+        "SELECT f.frame_idx, f.stream_ts_ms, d.class_name, d.x1, d.y1, d.x2, d.y2
+         FROM frame_events f
+         LEFT JOIN detections d
+           ON f.run_id = d.run_id AND f.frame_idx = d.frame_idx
+         WHERE f.run_id = ?1 AND NOT f.dropped AND f.latency_ms IS NOT NULL
+         ORDER BY f.frame_idx, d.score DESC, d.x1, d.y1",
+    )?;
+    let mut rows = stmt.query([run_id])?;
+    let mut out: BTreeMap<i64, FrameDetections> = BTreeMap::new();
+    while let Some(r) = rows.next()? {
+        let frame = out.entry(r.get(0)?).or_default();
+        frame.stream_ts_ms = r.get(1)?;
+        if let Some(class_name) = r.get::<_, Option<String>>(2)? {
+            frame.boxes.push(DetectedBox {
+                class_name,
+                xyxy: [r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?],
+            });
+        }
+    }
+    Ok(out)
+}
+
+fn class_names(frames: &BTreeMap<i64, FrameDetections>) -> BTreeSet<&str> {
+    frames
+        .values()
+        .flat_map(|f| f.boxes.iter().map(|b| b.class_name.as_str()))
+        .collect()
 }
 
 struct DetectionStabilityStats {
@@ -507,6 +734,9 @@ struct DetectionStabilityStats {
     det_flicker_rate: Option<f64>,
     box_iou_jitter: Option<f64>,
 }
+
+/// `(track_id, frame_idx, box)`
+type TrackPoint = (i64, i64, [f32; 4]);
 
 fn load_detection_stability_stats(
     conn: &Connection,
@@ -567,21 +797,26 @@ fn load_detection_stability_stats(
     })?;
 
     let mut track_counts: BTreeMap<i64, u64> = BTreeMap::new();
-    let mut prev_by_track: Option<(i64, i64, [f32; 4])> = None;
+    // Jitter is how far each box lands from where the previous two frames say it should be, so
+    // steady motion scores 0.
+    let mut prev: Option<TrackPoint> = None;
+    let mut prev2: Option<TrackPoint> = None;
     let mut jitter_sum = 0.0_f64;
     let mut jitter_n = 0u64;
 
     for row in rows {
         let (tid, fidx, bbox) = row?;
         *track_counts.entry(tid).or_insert(0) += 1;
-        if let Some((prev_tid, prev_fidx, prev_bbox)) = prev_by_track
-            && prev_tid == tid
-            && fidx == prev_fidx + 1
+        if let (Some((tid1, fidx1, box1)), Some((tid2, fidx2, box2))) = (prev, prev2)
+            && (tid1, tid2) == (tid, tid)
+            && (fidx1, fidx2) == (fidx - 1, fidx - 2)
         {
-            jitter_sum += (1.0 - box_iou(prev_bbox, bbox)) as f64;
+            let expected = std::array::from_fn(|i| 2.0 * box1[i] - box2[i]);
+            jitter_sum += (1.0 - box_iou(expected, bbox)) as f64;
             jitter_n += 1;
         }
-        prev_by_track = Some((tid, fidx, bbox));
+        prev2 = prev;
+        prev = Some((tid, fidx, bbox));
     }
 
     let unique_tracks = track_counts.len() as u64;
@@ -609,4 +844,278 @@ fn load_detection_stability_stats(
 
 fn short_hash(s: &str) -> &str {
     &s[..s.len().min(12)]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::schema::{Detection, FrameEvent, RunMeta, VlmEvent};
+    use crate::store::StoreWriter;
+    use std::path::PathBuf;
+    use uuid::Uuid;
+
+    struct TempDb(PathBuf);
+
+    impl TempDb {
+        fn new() -> Self {
+            Self(std::env::temp_dir().join(format!("streamdiff-{}.duckdb", Uuid::new_v4())))
+        }
+
+        /// Appends a run of 10 frames at `latency_ms`, plus one VLM event per text.
+        fn add_run(&self, created_at: &str, video: &str, latency_ms: f64, vlm_texts: &[&str]) {
+            let store = StoreWriter::open(&self.0).unwrap();
+            store
+                .write_run(RunMeta {
+                    run_id: created_at.to_string(),
+                    model_name: "m".to_string(),
+                    model_version: "v".to_string(),
+                    runtime: "test".to_string(),
+                    clock_mode: "deterministic".to_string(),
+                    video_uri: "v.mp4".to_string(),
+                    video_sha256: video.to_string(),
+                    hardware_info: "hw".to_string(),
+                    config_json: "{}".to_string(),
+                    created_at: created_at.to_string(),
+                })
+                .unwrap();
+            for i in 0..10 {
+                store
+                    .write_frame(FrameEvent {
+                        run_id: created_at.to_string(),
+                        frame_idx: i,
+                        stream_ts_ms: i as f64 * 33.0,
+                        start_ts_ms: 0.0,
+                        end_ts_ms: latency_ms,
+                        latency_ms: latency_ms.into(),
+                        dropped: false,
+                        deadline_missed: false,
+                    })
+                    .unwrap();
+            }
+            let events = vlm_texts
+                .iter()
+                .enumerate()
+                .map(|(i, text)| VlmEvent {
+                    run_id: created_at.to_string(),
+                    event_id: i.to_string(),
+                    frame_start_idx: i as u64,
+                    frame_end_idx: i as u64,
+                    stream_ts_ms: 0.0,
+                    ttft_ms: 1.0,
+                    total_ms: 2.0,
+                    event_type: "alert".to_string(),
+                    text: text.to_string(),
+                    structured_json: crate::vlm::extract_structured_json(text),
+                    tokens_out: None,
+                })
+                .collect();
+            store.write_vlm_events(events).unwrap();
+            store.finish().unwrap();
+        }
+    }
+
+    impl TempDb {
+        /// A run of ten frames with one tracked `class_name` box per given x position.
+        fn with_boxes(class_name: &str, xs: &[f32]) -> Self {
+            let db = Self::new();
+            db.add_run("1", "video", 10.0, &[]);
+            db.add_boxes(class_name, xs);
+            db
+        }
+
+        fn add_boxes(&self, class_name: &str, xs: &[f32]) {
+            let store = StoreWriter::open(&self.0).unwrap();
+            let dets = xs
+                .iter()
+                .enumerate()
+                .map(|(i, &x)| Detection {
+                    run_id: "1".to_string(),
+                    frame_idx: i as u64,
+                    stream_ts_ms: i as f64 * 33.0,
+                    track_id: Some(1),
+                    class_id: 0,
+                    class_name: class_name.to_string(),
+                    score: 0.9,
+                    x1: x,
+                    y1: 0.0,
+                    x2: x + 40.0,
+                    y2: 40.0,
+                })
+                .collect();
+            store.write_detections(dets).unwrap();
+            store.finish().unwrap();
+        }
+    }
+
+    fn jitter(xs: &[f32]) -> f64 {
+        let db = TempDb::with_boxes("person", xs);
+        let report = compute_diff(&db.0, &db.0, 1000.0, &[], &[]).unwrap();
+        report.baseline.box_iou_jitter.unwrap()
+    }
+
+    #[test]
+    fn steady_motion_is_not_jitter() {
+        assert!(jitter(&[0.0, 10.0, 20.0, 30.0, 40.0]) < 1e-6);
+    }
+
+    #[test]
+    fn a_wobbling_box_is_jitter() {
+        assert!(jitter(&[0.0, 10.0, 0.0, 10.0, 0.0]) > 0.2);
+    }
+
+    #[test]
+    fn detection_agreement_reaches_the_report_and_the_gate() {
+        let person = TempDb::with_boxes("person", &[0.0, 0.0]);
+        let chair = TempDb::with_boxes("chair", &[0.0, 0.0]);
+        let rules = "det_agreement_min = 0.9";
+
+        let same = compute_diff(&person.0, &person.0, 1000.0, &[], &[]).unwrap();
+        assert!(gate(&same, rules));
+
+        let swapped = compute_diff(&person.0, &chair.0, 1000.0, &[], &[]).unwrap();
+        assert!(!gate(&swapped, rules));
+        let delta = swapped.deltas.iter().find(|d| d.name == "det_agreement");
+        assert_eq!(delta.map(|d| d.candidate), Some(0.0));
+        assert!(swapped.warnings.iter().any(|w| w.contains("class names")));
+    }
+
+    #[test]
+    fn detection_agreement_gate_fails_without_detections() {
+        assert!(!gate(&diff_runs("video", &[], &[], &[]), "det_agreement_min = 0.9"));
+    }
+
+    fn diff_classes(base: &TempDb, cand: &TempDb, classes: &[&str]) -> DiffReport {
+        let classes: Vec<String> = classes.iter().map(|c| c.to_string()).collect();
+        compute_diff(&base.0, &cand.0, 1000.0, &[], &classes).unwrap()
+    }
+
+    #[test]
+    fn det_class_filter_limits_agreement_worst_frames_and_gate() {
+        // Both runs see the same person; the candidate also sees a kite in every frame.
+        let base = TempDb::with_boxes("person", &[0.0, 0.0]);
+        let cand = TempDb::with_boxes("person", &[0.0, 0.0]);
+        cand.add_boxes("kite", &[100.0, 100.0]);
+        let rules = "det_agreement_min = 0.9";
+
+        let all = diff_classes(&base, &cand, &[]);
+        assert_eq!(all.detection_agreement.agreement, Some(0.5));
+        assert!(!gate(&all, rules));
+
+        let people = diff_classes(&base, &cand, &["person"]);
+        assert_eq!(people.detection_agreement.agreement, Some(1.0));
+        assert_eq!(people.detection_agreement.classes.len(), 1);
+        assert!(people.detection_agreement.worst_frames.is_empty());
+        assert_eq!(people.detection_agreement.frames_compared, 10);
+        assert!(gate(&people, rules));
+    }
+
+    #[test]
+    fn det_class_that_neither_run_found_warns_and_fails_the_gate() {
+        let db = TempDb::with_boxes("person", &[0.0]);
+        let report = diff_classes(&db, &db, &["persn"]);
+        assert!(report.warnings.iter().any(|w| w.contains("persn")));
+        assert!(!gate(&report, "det_agreement_min = 0.9"));
+    }
+
+    impl Drop for TempDb {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    fn diff_runs(video_b: &str, base: &[&str], cand: &[&str], ignore: &[&str]) -> DiffReport {
+        let (a, b) = (TempDb::new(), TempDb::new());
+        a.add_run("1", "video", 10.0, base);
+        b.add_run("1", video_b, 10.0, cand);
+        let ignore: Vec<String> = ignore.iter().map(|s| s.to_string()).collect();
+        compute_diff(&a.0, &b.0, 1000.0, &ignore, &[]).unwrap()
+    }
+
+    #[test]
+    fn windows_only_use_the_latest_run_in_a_reused_file() {
+        let (a, b) = (TempDb::new(), TempDb::new());
+        a.add_run("1", "video", 10.0, &[]);
+        b.add_run("1", "video", 500.0, &[]);
+        b.add_run("2", "video", 10.0, &[]);
+        let report = compute_diff(&a.0, &b.0, 1000.0, &[], &[]).unwrap();
+        assert_eq!(report.worst_windows.len(), 1);
+        assert_eq!(report.worst_windows[0].delta_p95_ms, Some(0.0));
+    }
+
+    #[test]
+    fn vlm_agreement_is_scored_per_field() {
+        let report = diff_runs(
+            "video",
+            &[r#"{"hazard": true, "count": 1, "zone": {"id": 4}, "summary": "a"}"#],
+            &[r#"{"hazard": true, "count": 1.0, "zone": {"id": 5}, "summary": "b"}"#],
+            &[],
+        );
+        assert_eq!(report.vlm_event_agreement, Some(0.5));
+    }
+
+    #[test]
+    fn ignored_vlm_fields_do_not_count() {
+        let report = diff_runs(
+            "video",
+            &[r#"{"hazard": true, "summary": "a"}"#],
+            &[r#"{"hazard": true, "summary": "b"}"#],
+            &["summary"],
+        );
+        assert_eq!(report.vlm_event_agreement, Some(1.0));
+    }
+
+    #[test]
+    fn vlm_field_missing_on_one_side_is_a_mismatch() {
+        let report = diff_runs(
+            "video",
+            &[r#"{"hazard": true, "person": true}"#, r#"{"hazard": true}"#],
+            &[r#"{"hazard": true}"#, "not json"],
+            &[],
+        );
+        assert_eq!(report.vlm_event_agreement, Some(0.25));
+    }
+
+    #[test]
+    fn plain_text_vlm_output_still_compares_as_text() {
+        let report = diff_runs("video", &["clear", "fire"], &[" clear ", "smoke"], &[]);
+        assert_eq!(report.vlm_event_agreement, Some(0.5));
+    }
+
+    fn gate(report: &DiffReport, toml_rules: &str) -> bool {
+        evaluate_gate(report, &toml::from_str(toml_rules).unwrap()).passed
+    }
+
+    #[test]
+    fn gate_fails_when_a_configured_metric_is_missing() {
+        let report = diff_runs("video", &["clear"], &[], &[]);
+        assert!(!gate(&report, "vlm_ttft_p95_ms_max = 800.0"));
+        assert!(!gate(&report, "vlm_event_agreement_min = 0.8"));
+        assert!(!gate(&report, "track_frag_rate_increase = 0.1"));
+    }
+
+    #[test]
+    fn gate_fails_when_no_rules_are_configured() {
+        assert!(!gate(&diff_runs("video", &[], &[], &[]), ""));
+    }
+
+    #[test]
+    fn gate_fails_on_video_mismatch_unless_allowed() {
+        let report = diff_runs("other", &[], &[], &[]);
+        assert!(!gate(&report, "drop_rate_max = 0.1"));
+        assert!(gate(&report, "drop_rate_max = 0.1\nallow_video_mismatch = true"));
+    }
+
+    #[test]
+    fn gate_passes_when_every_rule_is_met() {
+        let report = diff_runs("video", &["clear"], &["clear"], &[]);
+        assert!(gate(
+            &report,
+            "latency_p95_pct_increase = 15.0\nvlm_event_agreement_min = 0.8"
+        ));
+    }
+
+    #[test]
+    fn misspelled_gate_rules_are_rejected() {
+        assert!(toml::from_str::<GateThresholds>("drop_rate_maximum = 0.1").is_err());
+    }
 }
