@@ -4,7 +4,7 @@ Bug reports, new metrics, new runners and docs fixes are all welcome. For anythi
 
 ## Setup
 
-You need stable Rust (1.92 or newer), a C++ compiler, and `ffmpeg` and `ffprobe` on your `PATH`.
+You need stable Rust (1.92 or newer), a C++ compiler, and `ffmpeg` 6.0 or newer and `ffprobe` on your `PATH`.
 
 ```bash
 cargo test --workspace

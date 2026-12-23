@@ -29,7 +29,7 @@ Next up:
 ## Requirements
 
 - Rust 1.92 or newer, and a C++ compiler (DuckDB is built from source, so the first build is slow)
-- `ffmpeg` and `ffprobe` on `PATH`
+- `ffmpeg` 5.1 or newer and `ffprobe` on `PATH`
 
 ## Quickstart
 
@@ -66,6 +66,7 @@ cargo run -- query candidate.duckdb "SELECT COUNT(*), AVG(latency_ms) FROM frame
 - `box_iou_jitter` measures how far each tracked box lands from where its last two frames predict, so steady motion doesn't count.
 - By default `diff` and `gate` use the latest run in each file. Runs made with `--repeat` or `--append` count as one set.
 - The gate fails if a rule has no data to check, if no rules are set, or if the runs used different videos (override with `allow_video_mismatch = true`).
+- Frames keep the video's own timing, counted from the first frame, and rotated videos are decoded upright. A video that ffmpeg reports errors on stops the run. If a recording was cut partway or is slightly damaged, re-encode it first: `ffmpeg -i in.ts fixed.mp4`.
 - Frames a VLM runner samples out have a NULL `latency_ms` and don't count towards latency or deadline misses.
 
 ### Comparing latency
