@@ -3,6 +3,9 @@ name = "streamdiff-cli"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+description = "Command line for streamdiff, a regression-testing tool for video models"
 
 [[bin]]
 name = "streamdiff"

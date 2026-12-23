@@ -1,6 +1,13 @@
 # streamdiff
 
-Streaming regression and model-vs-model diffing harness for video perception (detection/tracking via ONNX Runtime and streaming VLMs via OpenAI-compatible HTTP endpoints).
+[![CI](https://github.com/pkravella/vlm-eval-harness/actions/workflows/ci.yml/badge.svg)](https://github.com/pkravella/vlm-eval-harness/actions/workflows/ci.yml)
+[![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
+
+Regression testing for video models. Run a baseline and a candidate over the same video, compare them, and fail CI if the candidate got worse.
+
+It works with object detectors (YOLO through ONNX Runtime) and vision-language models (any OpenAI-compatible server, such as vLLM, llama.cpp or Ollama). It looks at how a model behaves on a stream: latency, dropped frames, flicker, track stability and time to first token. Each run is saved as a DuckDB file you can query with SQL.
+
+This is early-stage software, so config, metrics and file formats may still change.
 
 ## Status
 
@@ -20,7 +27,7 @@ Next up:
 
 ## Requirements
 
-- Rust (stable)
+- Rust 1.92 or newer, and a C++ compiler (DuckDB is built from source, so the first build is slow)
 - `ffmpeg` and `ffprobe` on `PATH`
 
 ## Quickstart
@@ -55,3 +62,18 @@ cargo run -- query candidate.duckdb "SELECT COUNT(*), AVG(latency_ms) FROM frame
 - `box_iou_jitter` measures how far each tracked box lands from where its last two frames predict, so steady motion doesn't count.
 - The gate fails if a rule has no data to check, if no rules are set, or if the runs used different videos (override with `allow_video_mismatch = true`).
 - Frames a VLM runner samples out have a NULL `latency_ms` and don't count towards latency or deadline misses.
+
+## Try it with a real model
+
+- **YOLO:** export an ONNX model and point [`examples/yolo_eval.toml`](examples/yolo_eval.toml) at it. Build with `--features coreml`, `cuda` or `tensorrt` for hardware acceleration.
+- **VLM:** start an OpenAI-compatible server and set its address in [`examples/vlm_eval.toml`](examples/vlm_eval.toml).
+
+Frames go to whatever `endpoint` you configure, so check it before using private video.
+
+## Contributing
+
+Issues and pull requests are welcome. See [CONTRIBUTING.md](CONTRIBUTING.md).
+
+## License
+
+[Apache-2.0](LICENSE). Model weights aren't included and have their own licenses. Ultralytics YOLO weights, for example, are AGPL-3.0.
