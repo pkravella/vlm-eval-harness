@@ -12,6 +12,8 @@ pub struct RunMeta {
     pub hardware_info: String,
     pub config_json: String,
     pub created_at: String,
+    /// Shared by repeated runs of one setup, which are compared together.
+    pub group_id: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -1,8 +1,10 @@
 use crate::config::GateThresholds;
 use crate::detection_diff::{DetectedBox, DetectionAgreement, FrameDetections, compare_detections};
+use crate::noise::{self, Noise};
 use crate::tracker::box_iou;
-use anyhow::{Context, Result};
-use duckdb::{Connection, params};
+use anyhow::{Context, Result, bail};
+use duckdb::types::Value as SqlValue;
+use duckdb::{Connection, params_from_iter};
 use serde::Serialize;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -11,9 +13,36 @@ use std::path::Path;
 /// Runs whose cached share of prompt tokens differs by more than this can't be timed fairly.
 const MAX_CACHE_SHARE_GAP: f64 = 0.1;
 
+/// One value per repeated run, latest first.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct PerRunLatency {
+    pub latency_p50_ms: Vec<f64>,
+    pub latency_p95_ms: Vec<f64>,
+    pub vlm_ttft_p50_ms: Vec<f64>,
+    pub vlm_ttft_p95_ms: Vec<f64>,
+    pub vlm_total_p95_ms: Vec<f64>,
+}
+
+impl PerRunLatency {
+    fn get(&self, metric: &str) -> Option<&[f64]> {
+        Some(match metric {
+            "latency_p50_ms" => &self.latency_p50_ms,
+            "latency_p95_ms" => &self.latency_p95_ms,
+            "vlm_ttft_p50_ms" => &self.vlm_ttft_p50_ms,
+            "vlm_ttft_p95_ms" => &self.vlm_ttft_p95_ms,
+            "vlm_total_p95_ms" => &self.vlm_total_p95_ms,
+            _ => return None,
+        })
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct RunStats {
+    /// The latest run. Detections and VLM answers are compared using this one.
     pub run_id: String,
+    /// How many repeated runs the latency, drop and error figures cover.
+    pub runs: usize,
+    pub per_run: PerRunLatency,
     pub model_name: String,
     pub model_version: String,
     pub runtime: String,
@@ -21,6 +50,7 @@ pub struct RunStats {
     pub video_sha256: String,
     pub hardware_info: String,
     pub frames_total: u64,
+    /// Summed over repeated runs.
     pub frames_dropped: u64,
     pub drop_rate: f64,
     pub deadline_miss_rate: f64,
@@ -39,6 +69,8 @@ pub struct RunStats {
     /// Share of prompt tokens the server took from its cache. `None` if it didn't report them.
     pub vlm_cached_token_share: Option<f64>,
     pub frames_failed: u64,
+    /// Frames the runner attempted: not dropped or skipped.
+    pub frames_tried: u64,
     /// Failed frames as a share of the frames the runner tried.
     pub error_rate: f64,
     pub first_error: Option<String>,
@@ -53,6 +85,8 @@ pub struct MetricDelta {
     pub candidate: f64,
     pub delta: f64,
     pub pct_change: Option<f64>,
+    /// Only for latency metrics with enough repeated runs on both sides.
+    pub noise: Option<Noise>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -97,6 +131,8 @@ pub struct GateCheck {
     /// `None` when the runs have no data for this rule, which fails the check.
     pub actual: Option<f64>,
     pub passed: bool,
+    /// Over the limit, but passed because the runs vary too much to call it a real change.
+    pub within_noise: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -117,8 +153,10 @@ pub fn compute_diff(
     let base_conn = open_ro(baseline_db)?;
     let cand_conn = open_ro(candidate_db)?;
 
-    let baseline = load_run_stats(&base_conn)?;
-    let candidate = load_run_stats(&cand_conn)?;
+    let base_runs = latest_group(&base_conn)?;
+    let cand_runs = latest_group(&cand_conn)?;
+    let baseline = load_group_stats(&base_conn, &base_runs)?;
+    let candidate = load_group_stats(&cand_conn, &cand_runs)?;
 
     let mut warnings = Vec::new();
     if baseline.video_sha256 != candidate.video_sha256 {
@@ -303,8 +341,14 @@ pub fn compute_diff(
         }
     }
 
-    let base_win = load_window_stats(&base_conn, &baseline.run_id, window_ms)?;
-    let cand_win = load_window_stats(&cand_conn, &candidate.run_id, window_ms)?;
+    for d in &mut deltas {
+        if let (Some(b), Some(c)) = (baseline.per_run.get(&d.name), candidate.per_run.get(&d.name)) {
+            d.noise = noise::compare(b, c);
+        }
+    }
+
+    let base_win = load_window_stats(&base_conn, &base_runs, window_ms)?;
+    let cand_win = load_window_stats(&cand_conn, &cand_runs, window_ms)?;
     let mut keys: Vec<i64> = base_win
         .keys()
         .chain(cand_win.keys())
@@ -365,6 +409,7 @@ pub fn evaluate_gate(report: &DiffReport, thresholds: &GateThresholds) -> GateRe
             limit,
             actual,
             passed: actual.is_some_and(|a| a <= limit),
+            within_noise: false,
         })
     };
 
@@ -374,6 +419,7 @@ pub fn evaluate_gate(report: &DiffReport, thresholds: &GateThresholds) -> GateRe
             limit,
             actual,
             passed: actual.is_some_and(|a| a >= limit),
+            within_noise: false,
         })
     };
 
@@ -381,6 +427,8 @@ pub fn evaluate_gate(report: &DiffReport, thresholds: &GateThresholds) -> GateRe
     let error_limit = thresholds
         .error_rate_max
         .or((cand.frames_failed > 0).then_some(0.0));
+    // An increase over the limit only fails if it's also bigger than the variation between runs.
+    let latency_noise = noise::compare(&base.per_run.latency_p95_ms, &cand.per_run.latency_p95_ms);
     let has_rules = [
         thresholds.latency_p95_pct_increase,
         thresholds.drop_rate_max,
@@ -458,12 +506,24 @@ pub fn evaluate_gate(report: &DiffReport, thresholds: &GateThresholds) -> GateRe
     .flatten()
     .collect();
 
+    for check in &mut checks {
+        if check.rule == "latency_p95_pct_increase"
+            && !check.passed
+            && check.actual.is_some()
+            && latency_noise.is_some_and(|n| n.within_noise)
+        {
+            check.passed = true;
+            check.within_noise = true;
+        }
+    }
+
     let complete = base.complete != Some(false) && cand.complete != Some(false);
     checks.push(GateCheck {
         rule: "complete_runs".to_string(),
         limit: 1.0,
         actual: Some(if complete { 1.0 } else { 0.0 }),
         passed: complete,
+        within_noise: false,
     });
     if !thresholds.allow_video_mismatch {
         let same = base.video_sha256 == cand.video_sha256;
@@ -472,6 +532,7 @@ pub fn evaluate_gate(report: &DiffReport, thresholds: &GateThresholds) -> GateRe
             limit: 1.0,
             actual: Some(if same { 1.0 } else { 0.0 }),
             passed: same,
+            within_noise: false,
         });
     }
 
@@ -483,7 +544,77 @@ fn open_ro(path: &Path) -> Result<Connection> {
     Connection::open(path).with_context(|| format!("failed to open duckdb file {}", path.display()))
 }
 
-fn load_run_stats(conn: &Connection) -> Result<RunStats> {
+/// Ids of the latest run and any repeats of it, latest first.
+fn latest_group(conn: &Connection) -> Result<Vec<String>> {
+    // Files from older versions have no groups, so every run is on its own.
+    let group = if has_column(conn, "runs", "group_id")? {
+        "COALESCE(group_id, run_id)"
+    } else {
+        "run_id"
+    };
+    let ids = conn
+        .prepare(&format!(
+            "SELECT run_id FROM runs
+             WHERE {group} = (SELECT {group} FROM runs ORDER BY created_at DESC LIMIT 1)
+             ORDER BY created_at DESC"
+        ))?
+        .query_map([], |r| r.get(0))?
+        .collect::<Result<Vec<String>, _>>()?;
+    if ids.is_empty() {
+        bail!("the run file has no runs in it");
+    }
+    Ok(ids)
+}
+
+/// Stats of the latest run, with latency, drops and errors combined over all of `run_ids`.
+fn load_group_stats(conn: &Connection, run_ids: &[String]) -> Result<RunStats> {
+    let runs = run_ids
+        .iter()
+        .map(|id| load_run_stats(conn, id))
+        .collect::<Result<Vec<_>>>()?;
+    let average =
+        |value: fn(&RunStats) -> f64| runs.iter().map(value).sum::<f64>() / runs.len() as f64;
+    let each = |value: fn(&RunStats) -> Option<f64>| runs.iter().filter_map(value).collect::<Vec<_>>();
+    // Missing from any run means missing, rather than an average that hides the gap.
+    let combine = |values: &[f64]| noise::mean(values).filter(|_| values.len() == runs.len());
+
+    let per_run = PerRunLatency {
+        latency_p50_ms: each(|r| r.latency_p50_ms),
+        latency_p95_ms: each(|r| r.latency_p95_ms),
+        vlm_ttft_p50_ms: each(|r| r.vlm_ttft_p50_ms),
+        vlm_ttft_p95_ms: each(|r| r.vlm_ttft_p95_ms),
+        vlm_total_p95_ms: each(|r| r.vlm_total_p95_ms),
+    };
+    let cached = each(|r| r.vlm_cached_token_share);
+    let frames_tried: u64 = runs.iter().map(|r| r.frames_tried).sum();
+    let frames_failed: u64 = runs.iter().map(|r| r.frames_failed).sum();
+    Ok(RunStats {
+        runs: runs.len(),
+        frames_dropped: runs.iter().map(|r| r.frames_dropped).sum(),
+        drop_rate: average(|r| r.drop_rate),
+        deadline_miss_rate: average(|r| r.deadline_miss_rate),
+        latency_p50_ms: combine(&per_run.latency_p50_ms),
+        latency_p95_ms: combine(&per_run.latency_p95_ms),
+        vlm_ttft_p50_ms: combine(&per_run.vlm_ttft_p50_ms),
+        vlm_ttft_p95_ms: combine(&per_run.vlm_ttft_p95_ms),
+        vlm_total_p95_ms: combine(&per_run.vlm_total_p95_ms),
+        vlm_cached_token_share: (!cached.is_empty())
+            .then(|| cached.iter().sum::<f64>() / cached.len() as f64),
+        frames_failed,
+        frames_tried,
+        error_rate: frames_failed as f64 / frames_tried.max(1) as f64,
+        first_error: runs.iter().rev().find_map(|r| r.first_error.clone()),
+        complete: if runs.iter().any(|r| r.complete == Some(false)) {
+            Some(false)
+        } else {
+            runs[0].complete
+        },
+        per_run,
+        ..runs[0].clone()
+    })
+}
+
+fn load_run_stats(conn: &Connection, run_id: &str) -> Result<RunStats> {
     let (run_id, model_name, model_version, runtime, clock_mode, video_sha256, hardware_info): (
         String,
         String,
@@ -494,8 +625,8 @@ fn load_run_stats(conn: &Connection) -> Result<RunStats> {
         String,
     ) = conn.query_row(
         "SELECT run_id, model_name, model_version, runtime, clock_mode, video_sha256, hardware_info
-         FROM runs ORDER BY created_at DESC LIMIT 1",
-        [],
+         FROM runs WHERE run_id = ?1",
+        [run_id],
         |r| {
             Ok((
                 r.get(0)?,
@@ -597,6 +728,8 @@ fn load_run_stats(conn: &Connection) -> Result<RunStats> {
     let denom = frames_total.max(1) as f64;
     Ok(RunStats {
         run_id,
+        runs: 1,
+        per_run: PerRunLatency::default(),
         model_name,
         model_version,
         runtime,
@@ -621,6 +754,7 @@ fn load_run_stats(conn: &Connection) -> Result<RunStats> {
         vlm_total_p95_ms,
         vlm_cached_token_share,
         frames_failed: frames_failed as u64,
+        frames_tried: frames_tried as u64,
         error_rate: frames_failed as f64 / frames_tried.max(1) as f64,
         first_error,
         complete,
@@ -636,24 +770,27 @@ fn has_column(conn: &Connection, table: &str, column: &str) -> Result<bool> {
     )?)
 }
 
-/// Per-window `(latency p95, drop rate)` for one run.
+/// Per-window `(latency p95, drop rate)` over all of `run_ids`.
 fn load_window_stats(
     conn: &Connection,
-    run_id: &str,
+    run_ids: &[String],
     window_ms: f64,
 ) -> Result<BTreeMap<i64, (Option<f64>, f64)>> {
     let win = if window_ms > 0.0 { window_ms } else { 1000.0 };
-    let mut stmt = conn.prepare(
+    let mut stmt = conn.prepare(&format!(
         "SELECT
-            CAST(FLOOR(stream_ts_ms / ?1) AS BIGINT) AS win_idx,
+            CAST(FLOOR(stream_ts_ms / ?) AS BIGINT) AS win_idx,
             quantile_cont(latency_ms, 0.95) FILTER (WHERE NOT dropped),
             AVG(CASE WHEN dropped THEN 1.0 ELSE 0.0 END)
          FROM frame_events
-         WHERE run_id = ?2
+         WHERE run_id IN ({})
          GROUP BY win_idx
          ORDER BY win_idx",
-    )?;
-    let rows = stmt.query_map(params![win, run_id], |r| {
+        vec!["?"; run_ids.len()].join(", ")
+    ))?;
+    let args = std::iter::once(SqlValue::Double(win))
+        .chain(run_ids.iter().cloned().map(SqlValue::Text));
+    let rows = stmt.query_map(params_from_iter(args), |r| {
         Ok((r.get::<_, i64>(0)?, (r.get(1)?, r.get(2)?)))
     })?;
 
@@ -678,6 +815,7 @@ fn metric_delta(name: &str, baseline: f64, candidate: f64) -> MetricDelta {
         candidate,
         delta,
         pct_change,
+        noise: None,
     }
 }
 
@@ -989,6 +1127,17 @@ mod tests {
 
         /// Appends a run of 10 frames at `latency_ms`, plus one VLM event per text.
         fn add_run(&self, created_at: &str, video: &str, latency_ms: f64, vlm_texts: &[&str]) {
+            self.add_repeat(created_at, created_at, video, latency_ms, vlm_texts);
+        }
+
+        fn add_repeat(
+            &self,
+            group_id: &str,
+            created_at: &str,
+            video: &str,
+            latency_ms: f64,
+            vlm_texts: &[&str],
+        ) {
             let store = StoreWriter::open(&self.0).unwrap();
             store
                 .write_run(RunMeta {
@@ -1002,6 +1151,7 @@ mod tests {
                     hardware_info: "hw".to_string(),
                     config_json: "{}".to_string(),
                     created_at: created_at.to_string(),
+                    group_id: group_id.to_string(),
                 })
                 .unwrap();
             for i in 0..10 {
@@ -1264,7 +1414,7 @@ mod tests {
             CREATE TABLE r (run_id TEXT PRIMARY KEY, model_name TEXT, model_version TEXT,
                 runtime TEXT, clock_mode TEXT, video_uri TEXT, video_sha256 TEXT,
                 hardware_info TEXT, config_json TEXT, created_at TEXT);
-            INSERT INTO r SELECT * EXCLUDE (status) FROM runs;
+            INSERT INTO r SELECT * EXCLUDE (status, group_id) FROM runs;
             DROP TABLE runs;
             ALTER TABLE r RENAME TO runs;
             ALTER TABLE vlm_events DROP COLUMN tokens_in;
@@ -1290,6 +1440,101 @@ mod tests {
             .collect::<Result<_, _>>()
             .unwrap();
         assert_eq!(status, [None, Some("complete".to_string())]);
+    }
+
+    /// One run per latency, all in the same group.
+    fn repeated(latencies: &[f64]) -> TempDb {
+        let db = TempDb::new();
+        for (i, ms) in latencies.iter().enumerate() {
+            db.add_repeat("g", &i.to_string(), "video", *ms, &["x"]);
+        }
+        db
+    }
+
+    fn diff_repeated(base: &[f64], cand: &[f64]) -> DiffReport {
+        compute_diff(&repeated(base).0, &repeated(cand).0, 1000.0, &[], &[]).unwrap()
+    }
+
+    fn latency_check(report: &DiffReport) -> GateCheck {
+        let rules = toml::from_str("latency_p95_pct_increase = 15.0").unwrap();
+        evaluate_gate(report, &rules).checks.remove(0)
+    }
+
+    #[test]
+    fn repeated_runs_are_averaged() {
+        let report = diff_repeated(&[10.0, 40.0], &[20.0]);
+        assert_eq!((report.baseline.runs, report.candidate.runs), (2, 1));
+        assert_eq!(report.baseline.per_run.latency_p95_ms, [40.0, 10.0]);
+        assert!((report.baseline.latency_p95_ms.unwrap() - 20.0).abs() < 1e-9);
+        assert_eq!(report.baseline.frames_total, 10);
+        assert!(report.deltas.iter().all(|d| d.noise.is_none()));
+    }
+
+    #[test]
+    fn only_the_latest_group_in_a_file_is_used() {
+        let db = repeated(&[500.0, 500.0, 500.0]);
+        db.add_repeat("h", "8", "video", 10.0, &[]);
+        db.add_repeat("h", "9", "video", 10.0, &[]);
+        let report = compute_diff(&db.0, &db.0, 1000.0, &[], &[]).unwrap();
+        assert_eq!(report.baseline.runs, 2);
+        assert!((report.baseline.latency_p95_ms.unwrap() - 10.0).abs() < 1e-9);
+        assert_eq!(report.worst_windows[0].baseline_p95_ms, Some(10.0));
+    }
+
+    #[test]
+    fn latency_over_the_limit_passes_only_if_it_is_within_noise() {
+        // Both are about 20% slower on average.
+        let check = latency_check(&diff_repeated(&[100.0, 150.0, 100.0], &[120.0, 180.0, 120.0]));
+        assert!(check.passed && check.within_noise && check.actual.unwrap() > 15.0, "{check:?}");
+        let check = latency_check(&diff_repeated(&[100.0, 101.0, 102.0], &[120.0, 121.0, 122.0]));
+        assert!(!check.passed && !check.within_noise, "{check:?}");
+    }
+
+    #[test]
+    fn two_runs_are_too_few_to_excuse_a_slowdown() {
+        let check = latency_check(&diff_repeated(&[100.0, 150.0], &[120.0, 180.0]));
+        assert!(!check.passed && !check.within_noise, "{check:?}");
+    }
+
+    #[test]
+    fn a_change_under_the_limit_is_not_marked_as_noise() {
+        let check = latency_check(&diff_repeated(&[100.0, 101.0, 102.0], &[100.0, 101.0, 102.0]));
+        assert!(check.passed && !check.within_noise, "{check:?}");
+    }
+
+    #[test]
+    fn problems_in_any_repeated_run_count() {
+        for (sql, rule) in [
+            ("UPDATE runs SET status = 'running' WHERE run_id = '0'", "complete_runs"),
+            (
+                "UPDATE frame_events SET latency_ms = NULL WHERE run_id = '0' AND frame_idx = 3;
+                 INSERT INTO frame_errors VALUES ('0', 3, 99.0, 'boom')",
+                "error_rate_max",
+            ),
+        ] {
+            let db = repeated(&[10.0, 10.0]);
+            Connection::open(&db.0).unwrap().execute_batch(sql).unwrap();
+            let report = compute_diff(&db.0, &db.0, 1000.0, &[], &[]).unwrap();
+            assert_eq!(failed_check(&report, "drop_rate_max = 0.1"), [rule]);
+        }
+    }
+
+    #[test]
+    fn drops_are_averaged_and_failures_are_pooled() {
+        let db = repeated(&[10.0, 10.0]);
+        Connection::open(&db.0)
+            .unwrap()
+            .execute_batch(
+                "UPDATE frame_events SET dropped = true, deadline_missed = true
+                 WHERE run_id = '0' AND frame_idx < 4;
+                 UPDATE frame_events SET latency_ms = NULL WHERE run_id = '1' AND frame_idx = 3;
+                 INSERT INTO frame_errors VALUES ('1', 3, 99.0, 'boom')",
+            )
+            .unwrap();
+        let run = compute_diff(&db.0, &db.0, 1000.0, &[], &[]).unwrap().candidate;
+        assert_eq!(run.drop_rate, 0.2);
+        assert!((run.deadline_miss_rate - 0.2).abs() < 1e-9);
+        assert_eq!((run.frames_failed, run.error_rate), (1, 1.0 / 16.0));
     }
 
     fn cached(tokens: i64) -> String {

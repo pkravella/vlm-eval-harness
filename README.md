@@ -63,8 +63,31 @@ cargo run -- query candidate.duckdb "SELECT COUNT(*), AVG(latency_ms) FROM frame
 
 - `det_agreement` matches objects on each frame by class name and box overlap (IoU >= 0.5). It's the share of all objects either run found that both found. "Missed" means only the baseline found it, "extra" means only the candidate did. `--det-class` limits this score, its breakdown and the worst frames, but not other metrics such as `detections_total`.
 - `box_iou_jitter` measures how far each tracked box lands from where its last two frames predict, so steady motion doesn't count.
+- By default `diff` and `gate` use the latest run in each file. Runs made with `--repeat` or `--append` count as one set.
 - The gate fails if a rule has no data to check, if no rules are set, or if the runs used different videos (override with `allow_video_mismatch = true`).
 - Frames a VLM runner samples out have a NULL `latency_ms` and don't count towards latency or deadline misses.
+
+### Comparing latency
+
+The same setup can easily vary by 20% between runs, so one run of each isn't enough to judge a small change. Record several:
+
+```bash
+cargo run --release -- run --config baseline.toml --out baseline.duckdb --repeat 5
+cargo run --release -- run --config candidate.toml --out candidate.duckdb --repeat 5
+```
+
+- With at least 3 runs per side, `diff` shows how much latency varies by chance, and `latency_p95_pct_increase` only fails if the increase is over your limit and beyond that noise. If it's over the limit but within noise, the gate passes and says so. A very noisy setup can hide a real slowdown, so use more runs if you see that often.
+- A laptop that warms up partway slows whichever side ran last. Alternating evens that out:
+
+```bash
+for i in 1 2 3 4 5; do
+  cargo run --release -- run --config baseline.toml --out baseline.duckdb --append
+  cargo run --release -- run --config candidate.toml --out candidate.duckdb --append
+done
+```
+
+- `--append` needs the same config, video and hardware as the runs already in the file. It can't tell if the model file itself changed, so start a new file if it did.
+- Latency, drop and deadline figures are averages over the runs. Detections and VLM answers come from the latest run. For a VLM server that caches prompts, also see below.
 
 ### VLM runs
 

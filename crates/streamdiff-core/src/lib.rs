@@ -3,6 +3,7 @@ pub mod config;
 pub mod detection_diff;
 pub mod diff;
 pub mod engine;
+pub mod noise;
 pub mod runner;
 pub mod schema;
 pub mod stdio;
@@ -13,8 +14,9 @@ pub mod vlm;
 pub mod yolo;
 
 pub use config::{ClockMode, EvalConfig, GateConfig, GateThresholds, ModelConfig, RunnerConfig};
+pub use noise::{MIN_RUNS, Noise};
 pub use detection_diff::{ClassAgreement, DetectionAgreement, FrameDisagreement};
-pub use diff::{DiffReport, GateResult, MetricDelta, WindowDelta, compute_diff, evaluate_gate};
+pub use diff::{DiffReport, GateResult, MetricDelta, RunStats, WindowDelta, compute_diff, evaluate_gate};
 pub use engine::{RunSummary, run_eval};
 pub use schema::{Detection, FrameError, FrameEvent, RunMeta, VlmEvent, WindowMetric};
 pub use store::{QueryTable, run_query};

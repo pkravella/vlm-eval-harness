@@ -3,7 +3,7 @@
 # and so does comparing runs of different videos or a run that didn't finish.
 
 [thresholds]
-latency_p95_pct_increase = 15.0
+latency_p95_pct_increase = 15.0     # with 3+ runs per side, only fails if it's also beyond noise
 drop_rate_max = 0.05
 deadline_miss_rate_max = 0.10
 # det_agreement_min = 0.90         # share of detected objects both runs found; limit with --det-class

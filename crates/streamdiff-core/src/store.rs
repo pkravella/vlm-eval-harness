@@ -19,6 +19,7 @@ CREATE TABLE IF NOT EXISTS runs (
     hardware_info   TEXT,
     config_json     TEXT,
     created_at      TEXT,
+    group_id        TEXT, -- shared by repeated runs of one setup
     status          TEXT -- 'running' until the run finishes, then 'complete'
 );
 
@@ -80,6 +81,7 @@ CREATE TABLE IF NOT EXISTS window_metrics (
 );
 
 -- Files written by older versions lack these columns.
+ALTER TABLE runs ADD COLUMN IF NOT EXISTS group_id TEXT;
 ALTER TABLE runs ADD COLUMN IF NOT EXISTS status TEXT;
 ALTER TABLE vlm_events ADD COLUMN IF NOT EXISTS tokens_in BIGINT;
 ALTER TABLE vlm_events ADD COLUMN IF NOT EXISTS cached_tokens BIGINT;
@@ -211,8 +213,8 @@ fn writer_loop(mut conn: Connection, rx: crossbeam_channel::Receiver<StoreMsg>) 
             StoreMsg::Run(r) => {
                 run_id = Some(r.run_id.clone());
                 conn.execute(
-                    "INSERT OR REPLACE INTO runs (run_id, model_name, model_version, runtime, clock_mode, video_uri, video_sha256, hardware_info, config_json, created_at, status)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 'running')",
+                    "INSERT OR REPLACE INTO runs (run_id, model_name, model_version, runtime, clock_mode, video_uri, video_sha256, hardware_info, config_json, created_at, group_id, status)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 'running')",
                     params![
                         r.run_id,
                         r.model_name,
@@ -224,6 +226,7 @@ fn writer_loop(mut conn: Connection, rx: crossbeam_channel::Receiver<StoreMsg>) 
                         r.hardware_info,
                         r.config_json,
                         r.created_at,
+                        r.group_id,
                     ],
                 )?;
             }
@@ -353,6 +356,40 @@ fn flush_batches(
 
     tx.commit()?;
     Ok(())
+}
+
+/// The setup of the latest run in a file, to check that another run can join its group.
+pub struct LatestRun {
+    pub group_id: String,
+    pub config_json: String,
+    pub video_sha256: String,
+    pub hardware_info: String,
+}
+
+/// `None` if the file doesn't exist or has no runs.
+pub fn latest_run(path: &Path) -> Result<Option<LatestRun>> {
+    if !path.exists() {
+        return Ok(None);
+    }
+    let conn = Connection::open(path)
+        .with_context(|| format!("failed to open duckdb file {}", path.display()))?;
+    // Also adds the columns that files from older versions lack.
+    conn.execute_batch(SCHEMA_SQL)
+        .context("failed to initialize duckdb schema")?;
+    let mut stmt = conn.prepare(
+        "SELECT COALESCE(group_id, run_id), config_json, video_sha256, hardware_info
+         FROM runs ORDER BY created_at DESC LIMIT 1",
+    )?;
+    let mut rows = stmt.query([])?;
+    Ok(match rows.next()? {
+        Some(r) => Some(LatestRun {
+            group_id: r.get(0)?,
+            config_json: r.get(1)?,
+            video_sha256: r.get(2)?,
+            hardware_info: r.get(3)?,
+        }),
+        None => None,
+    })
 }
 
 #[derive(Debug, Clone, Serialize)]
