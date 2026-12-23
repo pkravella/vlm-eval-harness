@@ -1,15 +1,18 @@
 use crate::clock::{ClockController, FrameAction};
 use crate::config::EvalConfig;
 use crate::runner::{Runner, build_runner};
-use crate::schema::{FrameEvent, RunMeta, WindowMetric};
+use crate::schema::{FrameError, FrameEvent, RunMeta, WindowMetric};
 use crate::store::StoreWriter;
 use crate::video::{FfmpegVideoSource, VideoSource};
-use anyhow::Result;
+use anyhow::{Result, bail};
 use chrono::Utc;
 use serde::Serialize;
 use std::collections::BTreeMap;
 use std::path::Path;
 use uuid::Uuid;
+
+/// A run gives up after this many failed frames in a row, since the server is probably down.
+const MAX_CONSECUTIVE_FAILURES: u64 = 5;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct RunSummary {
@@ -21,6 +24,9 @@ pub struct RunSummary {
     /// Frames the runner chose not to run inference on (e.g. VLM frame sampling).
     pub frames_skipped: u64,
     pub frames_dropped: u64,
+    /// Frames that failed, e.g. because the VLM request timed out.
+    pub frames_failed: u64,
+    pub first_error: Option<String>,
     pub deadline_misses: u64,
     pub latency_p50_ms: f64,
     pub latency_p95_ms: f64,
@@ -36,6 +42,7 @@ struct WindowAcc {
     total: u64,
     dropped: u64,
     skipped: u64,
+    failed: u64,
     missed: u64,
     detections: u64,
     vlm_events: u64,
@@ -81,6 +88,9 @@ pub(crate) fn run_loop(
     let mut frames_processed = 0u64;
     let mut frames_skipped = 0u64;
     let mut frames_dropped = 0u64;
+    let mut frames_failed = 0u64;
+    let mut consecutive_failures = 0u64;
+    let mut first_error: Option<String> = None;
     let mut deadline_misses = 0u64;
     let mut detections_total = 0u64;
     let mut vlm_events_total = 0u64;
@@ -89,7 +99,9 @@ pub(crate) fn run_loop(
         if warmup_done < cfg.warmup_frames {
             // Execute through the runner to warm weights, kernels, and connections
             // without recording timing or outputs.
-            let _ = runner.run_frame(&run_id, &frame)?;
+            if let Some(err) = runner.run_frame(&run_id, &frame)?.error {
+                bail!("warmup failed: {err}");
+            }
             warmup_done += 1;
             continue;
         }
@@ -132,12 +144,19 @@ pub(crate) fn run_loop(
                 let output = runner.run_frame(&run_id, &frame)?;
                 let (end_ts_ms, latency_ms, deadline_missed) =
                     clock.finish_frame(clock_ts_ms, start_ts_ms);
-                let deadline_missed = deadline_missed && !output.skipped;
+                // Skipped and failed frames have no result to time.
+                let timed = !output.skipped && output.error.is_none();
+                let deadline_missed = deadline_missed && timed;
 
                 if output.skipped {
                     frames_skipped += 1;
                     acc.skipped += 1;
+                } else if output.error.is_some() {
+                    frames_failed += 1;
+                    consecutive_failures += 1;
+                    acc.failed += 1;
                 } else {
+                    consecutive_failures = 0;
                     frames_processed += 1;
                     all_latencies.push(latency_ms);
                     acc.latencies.push(latency_ms);
@@ -164,14 +183,32 @@ pub(crate) fn run_loop(
                     stream_ts_ms: frame.stream_ts_ms,
                     start_ts_ms,
                     end_ts_ms,
-                    latency_ms: (!output.skipped).then_some(latency_ms),
+                    latency_ms: timed.then_some(latency_ms),
                     dropped: false,
                     deadline_missed,
                 })?;
                 store.write_detections(output.detections)?;
                 store.write_vlm_events(output.vlm_events)?;
+                if let Some(message) = output.error {
+                    store.write_frame_error(FrameError {
+                        run_id: run_id.clone(),
+                        frame_idx: frame.index,
+                        stream_ts_ms: frame.stream_ts_ms,
+                        message: message.clone(),
+                    })?;
+                    if consecutive_failures >= MAX_CONSECUTIVE_FAILURES {
+                        bail!("stopped after {consecutive_failures} frames in a row failed: {message}");
+                    }
+                    first_error.get_or_insert(message);
+                }
             }
         }
+    }
+
+    if frames_processed == 0
+        && let Some(err) = &first_error
+    {
+        bail!("every frame failed: {err}");
     }
 
     let mut window_metrics = Vec::with_capacity(windows.len() * 5);
@@ -179,7 +216,7 @@ pub(crate) fn run_loop(
         let start_ms = win_idx as f64 * cfg.window_ms;
         let end_ms = start_ms + cfg.window_ms;
         let denom = acc.total.max(1) as f64;
-        let timed = (acc.total - acc.skipped).max(1) as f64;
+        let timed = (acc.total - acc.skipped - acc.failed).max(1) as f64;
 
         if !acc.latencies.is_empty() {
             let avg = acc.latencies.iter().sum::<f64>() / acc.latencies.len() as f64;
@@ -242,6 +279,8 @@ pub(crate) fn run_loop(
         frames_processed,
         frames_skipped,
         frames_dropped,
+        frames_failed,
+        first_error,
         deadline_misses,
         latency_p50_ms: percentile(&all_latencies, 0.50),
         latency_p95_ms: percentile(&all_latencies, 0.95),
@@ -270,7 +309,7 @@ pub fn percentile(values: &[f64], p: f64) -> f64 {
 mod tests {
     use super::*;
     use crate::config::{ClockMode, ModelConfig, RunnerConfig};
-    use crate::diff::compute_diff;
+    use crate::diff::{DiffReport, compute_diff};
     use crate::runner::RunnerOutput;
     use crate::video::{Frame, VideoMeta};
     use std::time::Duration;
@@ -322,9 +361,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn sampled_out_frames_do_not_dilute_latency_or_deadline_misses() {
-        let cfg = EvalConfig {
+    fn test_config() -> EvalConfig {
+        EvalConfig {
             video_uri: "fake".to_string(),
             clock_mode: ClockMode::Deterministic,
             deadline_ms: 5.0,
@@ -338,7 +376,11 @@ mod tests {
                 version: "v".to_string(),
             },
             runner: RunnerConfig::StdioJsonl { command: vec![] },
-        };
+        }
+    }
+
+    /// Runs `runner` over 30 fake frames, then diffs the file against itself.
+    fn run_fake(cfg: &EvalConfig, runner: &mut dyn Runner) -> (Result<RunSummary>, DiffReport) {
         let mut source = FakeSource {
             meta: VideoMeta {
                 width: 1,
@@ -350,15 +392,85 @@ mod tests {
             frames: 30,
         };
         let path = std::env::temp_dir().join(format!("streamdiff-{}.duckdb", Uuid::new_v4()));
-        let summary = run_loop(&cfg, &mut source, &mut SamplingRunner, &path).unwrap();
+        let summary = run_loop(cfg, &mut source, runner, &path);
         let report = compute_diff(&path, &path, 1000.0, &[], &[]).unwrap();
         std::fs::remove_file(&path).unwrap();
+        (summary, report)
+    }
+
+    #[test]
+    fn sampled_out_frames_do_not_dilute_latency_or_deadline_misses() {
+        let (summary, report) = run_fake(&test_config(), &mut SamplingRunner);
+        let summary = summary.unwrap();
 
         assert_eq!(summary.frames_total, 30);
         assert!(summary.latency_p50_ms >= 20.0, "{}", summary.latency_p50_ms);
         let metric = |name: &str| report.deltas.iter().find(|d| d.name == name).unwrap().baseline;
         assert!(metric("latency_p50_ms") >= 20.0);
         assert_eq!(metric("deadline_miss_rate"), 1.0);
+    }
+
+    /// Reports an error on the listed frames and does 2ms of work on the others.
+    struct FailingRunner(Vec<u64>);
+
+    impl Runner for FailingRunner {
+        fn runtime_name(&self) -> &'static str {
+            "failing"
+        }
+
+        fn run_frame(&mut self, _run_id: &str, frame: &Frame) -> Result<RunnerOutput> {
+            let failed = self.0.contains(&frame.index);
+            if !failed {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            Ok(RunnerOutput {
+                error: failed.then(|| format!("boom {}", frame.index)),
+                ..Default::default()
+            })
+        }
+    }
+
+    #[test]
+    fn a_failed_frame_is_recorded_and_the_run_continues() {
+        let (summary, report) = run_fake(&test_config(), &mut FailingRunner(vec![3, 9, 10]));
+        let summary = summary.unwrap();
+        assert_eq!((summary.frames_total, summary.frames_processed), (30, 27));
+        assert_eq!(summary.frames_failed, 3);
+        assert_eq!(summary.first_error.as_deref(), Some("boom 3"));
+
+        let run = &report.baseline;
+        assert_eq!(run.frames_failed, 3);
+        assert_eq!(run.error_rate, 0.1);
+        assert_eq!(run.first_error.as_deref(), Some("boom 3"));
+        assert_eq!(run.complete, Some(true));
+        // A request that fails instantly must not make the run look faster.
+        assert!(run.latency_p50_ms.unwrap() >= 2.0);
+    }
+
+    #[test]
+    fn a_run_stops_after_repeated_failures_and_is_marked_incomplete() {
+        let (summary, report) = run_fake(&test_config(), &mut FailingRunner((10..30).collect()));
+        let err = summary.unwrap_err().to_string();
+        assert!(err.contains("5 frames in a row") && err.contains("boom 14"), "{err}");
+        assert_eq!(report.baseline.complete, Some(false));
+        assert_eq!(report.baseline.frames_failed, 5);
+    }
+
+    #[test]
+    fn a_run_where_every_frame_fails_is_an_error() {
+        let mut cfg = test_config();
+        cfg.max_frames = Some(3);
+        let (summary, report) = run_fake(&cfg, &mut FailingRunner((0..30).collect()));
+        assert!(summary.unwrap_err().to_string().contains("boom"));
+        assert_eq!(report.baseline.complete, Some(false));
+    }
+
+    #[test]
+    fn a_failure_during_warmup_is_an_error() {
+        let mut cfg = test_config();
+        cfg.warmup_frames = 1;
+        let (summary, _) = run_fake(&cfg, &mut FailingRunner(vec![0]));
+        assert!(summary.unwrap_err().to_string().contains("boom 0"));
     }
 
     #[test]

@@ -55,6 +55,19 @@ pub struct VlmEvent {
     pub text: String,
     pub structured_json: Option<String>,
     pub tokens_out: Option<i64>,
+    /// Prompt tokens, including the image. `None` if the server didn't report usage.
+    pub tokens_in: Option<i64>,
+    /// How many of `tokens_in` the server reused from its prompt cache.
+    pub cached_tokens: Option<i64>,
+}
+
+/// A frame the runner tried to process and couldn't, e.g. because the VLM request timed out.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FrameError {
+    pub run_id: String,
+    pub frame_idx: u64,
+    pub stream_ts_ms: f64,
+    pub message: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

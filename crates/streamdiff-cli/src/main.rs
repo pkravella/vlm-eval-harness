@@ -167,6 +167,9 @@ fn real_main() -> Result<ExitCode> {
                     summary.vlm_events_total,
                 );
             }
+            if let Some(err) = &summary.first_error {
+                eprintln!("warning: failed frames: {}, first error: {err}", summary.frames_failed);
+            }
             Ok(ExitCode::SUCCESS)
         }
         Commands::Diff {

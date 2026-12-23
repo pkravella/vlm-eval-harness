@@ -77,6 +77,12 @@ pub enum RunnerConfig {
         event_type: String,
         #[serde(default)]
         json_mode: bool,
+        /// Ask for token counts when streaming. Turn off if the server rejects `stream_options`.
+        #[serde(default = "default_true")]
+        report_usage: bool,
+        /// Start every prompt with a unique tag so the server can't reuse cached image work.
+        #[serde(default)]
+        avoid_prompt_cache: bool,
     },
     StdioJsonl {
         command: Vec<String>,
@@ -123,6 +129,8 @@ pub struct GateThresholds {
     pub vlm_ttft_p95_ms_max: Option<f64>,
     pub vlm_event_agreement_min: Option<f64>,
     pub det_agreement_min: Option<f64>,
+    /// Largest share of candidate frames that may fail. Defaults to 0 when any frame failed.
+    pub error_rate_max: Option<f64>,
     /// By default the gate fails when the two runs used different videos.
     #[serde(default)]
     pub allow_video_mismatch: bool,

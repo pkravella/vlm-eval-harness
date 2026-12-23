@@ -1,4 +1,4 @@
-use crate::schema::{Detection, FrameEvent, RunMeta, VlmEvent, WindowMetric};
+use crate::schema::{Detection, FrameError, FrameEvent, RunMeta, VlmEvent, WindowMetric};
 use anyhow::{Context, Result};
 use crossbeam_channel::{Sender, bounded};
 use duckdb::types::ValueRef;
@@ -18,7 +18,8 @@ CREATE TABLE IF NOT EXISTS runs (
     video_sha256    TEXT,
     hardware_info   TEXT,
     config_json     TEXT,
-    created_at      TEXT
+    created_at      TEXT,
+    status          TEXT -- 'running' until the run finishes, then 'complete'
 );
 
 CREATE TABLE IF NOT EXISTS frame_events (
@@ -57,7 +58,16 @@ CREATE TABLE IF NOT EXISTS vlm_events (
     event_type      TEXT,
     text            TEXT,
     structured_json TEXT,
-    tokens_out      BIGINT
+    tokens_out      BIGINT,
+    tokens_in       BIGINT,
+    cached_tokens   BIGINT
+);
+
+CREATE TABLE IF NOT EXISTS frame_errors (
+    run_id          TEXT,
+    frame_idx       BIGINT,
+    stream_ts_ms    DOUBLE,
+    message         TEXT
 );
 
 CREATE TABLE IF NOT EXISTS window_metrics (
@@ -68,6 +78,11 @@ CREATE TABLE IF NOT EXISTS window_metrics (
     metric_value    DOUBLE,
     meta_json       TEXT
 );
+
+-- Files written by older versions lack these columns.
+ALTER TABLE runs ADD COLUMN IF NOT EXISTS status TEXT;
+ALTER TABLE vlm_events ADD COLUMN IF NOT EXISTS tokens_in BIGINT;
+ALTER TABLE vlm_events ADD COLUMN IF NOT EXISTS cached_tokens BIGINT;
 "#;
 
 enum StoreMsg {
@@ -76,6 +91,9 @@ enum StoreMsg {
     Detections(Vec<Detection>),
     VlmEvents(Vec<VlmEvent>),
     WindowMetrics(Vec<WindowMetric>),
+    FrameError(FrameError),
+    /// Mark the run complete once everything is written.
+    Complete,
     FlushAndClose,
 }
 
@@ -141,8 +159,15 @@ impl StoreWriter {
         self.send(StoreMsg::WindowMetrics(metrics))
     }
 
+    pub fn write_frame_error(&self, err: FrameError) -> Result<()> {
+        self.send(StoreMsg::FrameError(err))
+    }
+
+    /// Writes everything out and marks the run complete. Dropping the writer instead leaves the
+    /// run marked as unfinished.
     pub fn finish(mut self) -> Result<()> {
         if let Some(tx) = self.tx.take() {
+            let _ = tx.send(StoreMsg::Complete);
             let _ = tx.send(StoreMsg::FlushAndClose);
         }
         if let Some(handle) = self.handle.take() {
@@ -178,13 +203,16 @@ fn writer_loop(mut conn: Connection, rx: crossbeam_channel::Receiver<StoreMsg>) 
     let mut dets: Vec<Detection> = Vec::with_capacity(256);
     let mut vlms: Vec<VlmEvent> = Vec::with_capacity(32);
     let mut metrics: Vec<WindowMetric> = Vec::with_capacity(64);
+    let mut run_id: Option<String> = None;
+    let mut complete = false;
 
     while let Ok(msg) = rx.recv() {
         match msg {
             StoreMsg::Run(r) => {
+                run_id = Some(r.run_id.clone());
                 conn.execute(
-                    "INSERT OR REPLACE INTO runs (run_id, model_name, model_version, runtime, clock_mode, video_uri, video_sha256, hardware_info, config_json, created_at)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                    "INSERT OR REPLACE INTO runs (run_id, model_name, model_version, runtime, clock_mode, video_uri, video_sha256, hardware_info, config_json, created_at, status)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 'running')",
                     params![
                         r.run_id,
                         r.model_name,
@@ -208,11 +236,23 @@ fn writer_loop(mut conn: Connection, rx: crossbeam_channel::Receiver<StoreMsg>) 
             StoreMsg::Detections(mut d) => dets.append(&mut d),
             StoreMsg::VlmEvents(mut v) => vlms.append(&mut v),
             StoreMsg::WindowMetrics(mut m) => metrics.append(&mut m),
+            // Rare, so these skip the batching.
+            StoreMsg::FrameError(e) => {
+                conn.execute(
+                    "INSERT INTO frame_errors (run_id, frame_idx, stream_ts_ms, message)
+                     VALUES (?1, ?2, ?3, ?4)",
+                    params![e.run_id, e.frame_idx as i64, e.stream_ts_ms, e.message],
+                )?;
+            }
+            StoreMsg::Complete => complete = true,
             StoreMsg::FlushAndClose => break,
         }
     }
 
     flush_batches(&mut conn, &mut frames, &mut dets, &mut vlms, &mut metrics)?;
+    if complete && let Some(run_id) = run_id {
+        conn.execute("UPDATE runs SET status = 'complete' WHERE run_id = ?1", [run_id])?;
+    }
     Ok(())
 }
 
@@ -272,8 +312,8 @@ fn flush_batches(
 
     if !vlms.is_empty() {
         let mut stmt = tx.prepare(
-            "INSERT INTO vlm_events (run_id, event_id, frame_start_idx, frame_end_idx, stream_ts_ms, ttft_ms, total_ms, event_type, text, structured_json, tokens_out)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            "INSERT INTO vlm_events (run_id, event_id, frame_start_idx, frame_end_idx, stream_ts_ms, ttft_ms, total_ms, event_type, text, structured_json, tokens_out, tokens_in, cached_tokens)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
         )?;
         for v in vlms.drain(..) {
             stmt.execute(params![
@@ -288,6 +328,8 @@ fn flush_batches(
                 v.text,
                 v.structured_json,
                 v.tokens_out,
+                v.tokens_in,
+                v.cached_tokens,
             ])?;
         }
     }

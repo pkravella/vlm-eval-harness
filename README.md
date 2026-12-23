@@ -1,6 +1,6 @@
 # streamdiff
 
-[![CI](https://github.com/pkravella/vlm-eval-harness/actions/workflows/ci.yml/badge.svg)](https://github.com/pkravella/vlm-eval-harness/actions/workflows/ci.yml)
+[![CI](https://github.com/pkravella/vlm-eval-harness/actions/workflows/ci.yml/badge.svg?branch=main&event=push)](https://github.com/pkravella/vlm-eval-harness/actions/workflows/ci.yml)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 
 Regression testing for video models. Run a baseline and a candidate over the same video, compare them, and fail CI if the candidate got worse.
@@ -14,7 +14,7 @@ This is early-stage software, so config, metrics and file formats may still chan
 Implemented:
 - FFmpeg video file ingest (`ffprobe` metadata + raw RGB24 decoding behind a `VideoSource` trait)
 - Deterministic and real-time clock controllers (with frame dropping, deadline tracking, and `warmup_frames`)
-- Background DuckDB writer thread with normalized `runs`, `frame_events`, `detections`, `vlm_events`, and `window_metrics` tables
+- Background DuckDB writer thread with normalized `runs`, `frame_events`, `detections`, `vlm_events`, `frame_errors`, and `window_metrics` tables
 - YOLO ONNX runner (`onnx_yolo`) via `ort` with aspect-preserving letterboxing, `[1, 4+C, N]` and end-to-end `[1, N, 6]` decoding, class-aware NMS, optional `labels_path`, and a built-in ByteTrack-style two-stage IoU tracker (`coreml` / `cuda` / `tensorrt` Cargo feature flags)
 - OpenAI-compatible local VLM runner (`openai_vlm`): JPEG base64 frame encoding, SSE streaming for true TTFT measurement, non-streaming fallback, canonical JSON extraction (including ` ```json ` fences), and optional bearer token via `api_key_env`
 - CLI: `run`, `diff` (table / JSON / Markdown for PR comments, incl. frame-by-frame `det_agreement` with a per-class breakdown, detection flicker, track fragmentation, box IoU jitter, `vlm_ttft_p50/p95`, `vlm_total_p95`, and frame-aligned `vlm_event_agreement` scored per JSON field), `gate`, `query`
@@ -65,6 +65,13 @@ cargo run -- query candidate.duckdb "SELECT COUNT(*), AVG(latency_ms) FROM frame
 - `box_iou_jitter` measures how far each tracked box lands from where its last two frames predict, so steady motion doesn't count.
 - The gate fails if a rule has no data to check, if no rules are set, or if the runs used different videos (override with `allow_video_mismatch = true`).
 - Frames a VLM runner samples out have a NULL `latency_ms` and don't count towards latency or deadline misses.
+
+### VLM runs
+
+- **Failed requests:** a timeout or server error is saved in `frame_errors` and the run continues. It stops if warmup fails, 5 frames in a row fail, or every frame fails. Failed frames don't count towards latency. The gate allows none unless you set `error_rate_max`.
+- **Unfinished runs:** `diff` warns about a run that stopped early, and `gate` fails.
+- **Prompt caching:** servers such as Ollama reuse work for images they've already seen, so running the same video twice can look several times faster. If the server reports cached tokens, `diff` warns when the two runs used the cache differently, and `gate` fails if you set a latency rule. Not every server reports them.
+- **Avoiding the cache:** restart the server before each run, or set `avoid_prompt_cache = true` for both runs. The second option adds a unique tag to each prompt, which can change the model's answers.
 
 ## Try it with a real model
 

@@ -14,6 +14,8 @@ pub struct RunnerOutput {
     pub skipped: bool,
     pub detections: Vec<Detection>,
     pub vlm_events: Vec<VlmEvent>,
+    /// Set when this frame failed in a way that shouldn't end the run, e.g. a VLM timeout.
+    pub error: Option<String>,
 }
 
 pub trait Runner {
@@ -69,6 +71,8 @@ pub fn build_runner(cfg: &RunnerConfig) -> Result<Box<dyn Runner>> {
             timeout_secs,
             event_type,
             json_mode,
+            report_usage,
+            avoid_prompt_cache,
         } => Ok(Box::new(OpenaiVlmRunner::new(OpenaiVlmOptions {
             endpoint: endpoint.clone(),
             model: model.clone(),
@@ -82,6 +86,8 @@ pub fn build_runner(cfg: &RunnerConfig) -> Result<Box<dyn Runner>> {
             timeout_secs: *timeout_secs,
             event_type: event_type.clone(),
             json_mode: *json_mode,
+            report_usage: *report_usage,
+            avoid_prompt_cache: *avoid_prompt_cache,
         })?)),
         RunnerConfig::StdioJsonl { .. } => {
             bail!("the stdio_jsonl runner is not implemented yet")
@@ -127,7 +133,7 @@ impl Runner for StubRunner {
         Ok(RunnerOutput {
             skipped: false,
             detections,
-            vlm_events: Vec::new(),
+            ..Default::default()
         })
     }
 }
