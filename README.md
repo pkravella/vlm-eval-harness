@@ -66,6 +66,8 @@ cargo run -- query candidate.duckdb "SELECT COUNT(*), AVG(latency_ms) FROM frame
 - `box_iou_jitter` measures how far each tracked box lands from where its last two frames predict, so steady motion doesn't count.
 - By default `diff` and `gate` use the latest run in each file. Runs made with `--repeat` or `--append` count as one set.
 - The gate fails if a rule has no data to check, if no rules are set, or if the runs used different videos (override with `allow_video_mismatch = true`).
+- It also fails if the runs covered different frames, for example because `max_frames`, `warmup_frames` or the sampling rate changed (override with `allow_frame_mismatch = true`). Dropped and failed frames don't count here, since they have their own rules.
+- Rates and scores in gate rules are shares from 0 to 1, so 5% is `0.05`. Only `latency_p95_pct_increase` is a percentage. Limits outside that range and misspelled settings are errors.
 - Frames keep the video's own timing, counted from the first frame, and rotated videos are decoded upright. A video that ffmpeg reports errors on stops the run. If a recording was cut partway or is slightly damaged, re-encode it first: `ffmpeg -i in.ts fixed.mp4`.
 - Frames a VLM runner samples out have a NULL `latency_ms` and don't count towards latency or deadline misses.
 
@@ -78,7 +80,7 @@ cargo run --release -- run --config baseline.toml --out baseline.duckdb --repeat
 cargo run --release -- run --config candidate.toml --out candidate.duckdb --repeat 5
 ```
 
-- With at least 3 runs per side, `diff` shows how much latency varies by chance, and `latency_p95_pct_increase` only fails if the increase is over your limit and beyond that noise. If it's over the limit but within noise, the gate passes and says so. A very noisy setup can hide a real slowdown, so use more runs if you see that often.
+- With at least 3 runs per side, `diff` shows how much latency varies by chance, and `latency_p95_pct_increase` only fails if the increase is over your limit and beyond that noise. If it's over the limit but within noise, the gate passes and says so, unless it's more than twice the limit. A noisy setup can still hide a smaller slowdown, so use more runs if you see that often.
 - A laptop that warms up partway slows whichever side ran last. Alternating evens that out:
 
 ```bash
@@ -110,7 +112,7 @@ cargo run -- diff baseline.duckdb candidate.duckdb --labels gt.txt
 
 ### VLM runs
 
-- **Failed requests:** a timeout or server error is saved in `frame_errors` and the run continues. It stops if warmup fails, 5 frames in a row fail, or every frame fails. Failed frames don't count towards latency. The gate allows none unless you set `error_rate_max`.
+- **Failed requests:** a timeout, server error, empty reply or reply cut off by `max_tokens` is saved in `frame_errors` and the run continues. It stops if warmup fails, 5 frames in a row fail, or every frame fails. Failed frames don't count towards latency. The gate allows none unless you set `error_rate_max`.
 - **Unfinished runs:** `diff` warns about a run that stopped early, and `gate` fails.
 - **Prompt caching:** servers such as Ollama reuse work for images they've already seen, so running the same video twice can look several times faster. If the server reports cached tokens, `diff` warns when the two runs used the cache differently, and `gate` fails if you set a latency rule. Not every server reports them.
 - **Avoiding the cache:** restart the server before each run, or set `avoid_prompt_cache = true` for both runs. The second option adds a unique tag to each prompt, which can change the model's answers.

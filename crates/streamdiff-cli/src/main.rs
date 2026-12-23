@@ -255,6 +255,7 @@ fn real_main() -> Result<ExitCode> {
                         let status = match (c.passed, c.actual) {
                             (true, _) if c.within_noise => "PASS (within noise)",
                             (true, _) => "PASS",
+                            (false, _) if c.within_noise => "FAIL (within noise)",
                             (false, Some(_)) => "FAIL",
                             (false, None) => "FAIL (no data)",
                         };
@@ -266,9 +267,10 @@ fn real_main() -> Result<ExitCode> {
                             status
                         );
                     }
-                    if result.checks.iter().any(|c| c.within_noise) {
+                    if let Some(c) = result.checks.iter().find(|c| c.within_noise) {
                         println!(
-                            "\nLatency is over the limit, but it varies too much between runs to call that a real change. More runs would help."
+                            "\nLatency is over the limit, but it varies too much between runs to call that a real change.{} More runs would help.",
+                            if c.passed { "" } else { " It fails because it's more than twice the limit." }
                         );
                     }
                     if report.baseline.runs.min(report.candidate.runs) < MIN_RUNS
