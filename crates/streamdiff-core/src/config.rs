@@ -85,7 +85,11 @@ pub enum RunnerConfig {
         avoid_prompt_cache: bool,
     },
     StdioJsonl {
+        /// Program and arguments, started once per run.
         command: Vec<String>,
+        /// Longest wait for a reply. The first one includes the time to load the model.
+        #[serde(default = "default_timeout_secs")]
+        timeout_secs: u64,
     },
 }
 

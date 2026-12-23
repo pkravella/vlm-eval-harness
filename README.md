@@ -5,7 +5,7 @@
 
 Regression testing for video models. Run a baseline and a candidate over the same video, compare them, and fail CI if the candidate got worse.
 
-It works with object detectors (YOLO through ONNX Runtime) and vision-language models (any OpenAI-compatible server, such as vLLM, llama.cpp or Ollama). It looks at how a model behaves on a stream: latency, dropped frames, flicker, track stability and time to first token. Each run is saved as a DuckDB file you can query with SQL.
+It works with object detectors (YOLO through ONNX Runtime), vision-language models (any OpenAI-compatible server, such as vLLM, llama.cpp or Ollama), and your own model in any language. It looks at how a model behaves on a stream: latency, dropped frames, flicker, track stability and time to first token. Each run is saved as a DuckDB file you can query with SQL.
 
 This is early-stage software, so config, metrics and file formats may still change.
 
@@ -18,10 +18,10 @@ Implemented:
 - YOLO ONNX runner (`onnx_yolo`) via `ort` with aspect-preserving letterboxing, `[1, 4+C, N]` and end-to-end `[1, N, 6]` decoding, class-aware NMS, optional `labels_path`, and a built-in ByteTrack-style two-stage IoU tracker (`coreml` / `cuda` / `tensorrt` Cargo feature flags)
 - OpenAI-compatible local VLM runner (`openai_vlm`): JPEG base64 frame encoding, SSE streaming for true TTFT measurement, non-streaming fallback, canonical JSON extraction (including ` ```json ` fences), and optional bearer token via `api_key_env`
 - CLI: `run`, `diff` (table / JSON / Markdown for PR comments, incl. frame-by-frame `det_agreement` with a per-class breakdown, detection flicker, track fragmentation, box IoU jitter, `vlm_ttft_p50/p95`, `vlm_total_p95`, and frame-aligned `vlm_event_agreement` scored per JSON field), `gate`, `query`
+- Custom model runner (`stdio_jsonl`): connect any program, such as a PyTorch script, through stdin and stdout
 - `stub` runner for zero-dependency smoke tests and CI checks
 
 Next up:
-- Generic JSONL/stdio replay adapter
 - RTSP live tests + Mac/Ubuntu performance benchmarks (CPU vs CoreML vs CUDA)
 - Sample GitHub Action workflow posting `streamdiff diff --format markdown` on PRs
 
@@ -77,6 +77,34 @@ cargo run -- query candidate.duckdb "SELECT COUNT(*), AVG(latency_ms) FROM frame
 
 - **YOLO:** export an ONNX model and point [`examples/yolo_eval.toml`](examples/yolo_eval.toml) at it. Build with `--features coreml`, `cuda` or `tensorrt` for hardware acceleration.
 - **VLM:** start an OpenAI-compatible server and set its address in [`examples/vlm_eval.toml`](examples/vlm_eval.toml).
+
+## Use your own model
+
+Start from [`examples/custom_model.py`](examples/custom_model.py), put your model in it, and set `command` in [`examples/custom_eval.toml`](examples/custom_eval.toml):
+
+```bash
+cargo run -- run --config examples/custom_eval.toml --video sample.mp4 --out custom.duckdb
+```
+
+streamdiff starts your program once. For each frame it writes one line of JSON to the program's stdin, followed by `bytes` bytes of raw RGB pixels:
+
+```json
+{"frame_idx": 0, "stream_ts_ms": 0.0, "width": 640, "height": 360, "format": "rgb24", "bytes": 691200}
+```
+
+The program writes one line of JSON to stdout for each frame, in order:
+
+```json
+{"frame_idx": 0, "detections": [{"class_name": "person", "box": [10, 20, 110, 220], "score": 0.9, "track_id": 1}]}
+```
+
+- `box` is `[x1, y1, x2, y2]` in pixels. `score`, `class_id` and `track_id` are optional, but the tracking metrics need `track_id`.
+- For a VLM, send `text` instead of or as well as `detections`, plus `ttft_ms` and `tokens_out` if you have them. JSON inside `text` is compared field by field.
+- `"skipped": true` means the model didn't run on that frame. `"error": "..."` records a failed frame and continues.
+- Print logs to stderr. Anything else on stdout stops the run, and so does a crash or a reply that takes longer than `timeout_secs`.
+- Latency includes sending the frame to your program. Input closes when the run ends, and the program then has 2 seconds to exit.
+
+The command in a config file runs on your machine, so only use configs you trust.
 
 Frames go to whatever `endpoint` you configure, so check it before using private video.
 

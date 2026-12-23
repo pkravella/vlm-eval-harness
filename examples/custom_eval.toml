@@ -1,0 +1,17 @@
+# Example config for running your own model through any program.
+# See "Use your own model" in the README for the message format.
+
+video_uri = "sample.mp4"
+clock_mode = "deterministic" # "deterministic" | "realtime"
+deadline_ms = 100.0
+warmup_frames = 1            # the first reply includes model loading, so don't time it
+window_ms = 1000.0
+
+[model]
+name = "custom"
+version = "baseline"
+
+[runner]
+type = "stdio_jsonl"
+command = ["python3", "examples/custom_model.py"] # relative to where you run streamdiff
+timeout_secs = 60                                 # longest wait for a reply, including model loading
