@@ -1,5 +1,6 @@
 use crate::config::GateThresholds;
 use crate::detection_diff::{DetectedBox, DetectionAgreement, FrameDetections, compare_detections};
+use crate::labels::{Accuracy, FrameSizes, Labels};
 use crate::noise::{self, Noise};
 use crate::tracker::box_iou;
 use anyhow::{Context, Result, bail};
@@ -109,11 +110,22 @@ pub struct DiffReport {
     pub detection_agreement: DetectionAgreement,
     /// Class names `detection_agreement` is limited to; empty means all.
     pub det_classes: Vec<String>,
+    /// Set by `add_labels`.
+    pub accuracy: Option<AccuracyReport>,
     pub vlm_event_agreement: Option<f64>,
     pub vlm_aligned_events: u64,
     pub vlm_field_agreement: Vec<FieldAgreement>,
     pub deltas: Vec<MetricDelta>,
     pub worst_windows: Vec<WindowDelta>,
+}
+
+/// Both runs scored against labels, on the labeled frames that both processed.
+#[derive(Debug, Clone, Serialize)]
+pub struct AccuracyReport {
+    pub frames_labeled: u64,
+    pub frames_scored: u64,
+    pub baseline: Accuracy,
+    pub candidate: Accuracy,
 }
 
 /// Agreement on one JSON field across all aligned VLM events, e.g. `zone.id`.
@@ -221,6 +233,21 @@ pub fn compute_diff(
     let mut base_dets = load_frame_detections(&base_conn, &baseline.run_id)?;
     let mut cand_dets = load_frame_detections(&cand_conn, &candidate.run_id)?;
     if baseline.detections_total > 0 || candidate.detections_total > 0 {
+        let base_size = FrameSize::load(&base_conn, &baseline.run_id)?;
+        let cand_size = FrameSize::load(&cand_conn, &candidate.run_id)?;
+        if base_size != cand_size {
+            // Compare in original video pixels, since the models saw frames of different sizes.
+            match (base_size.to_source(), cand_size.to_source()) {
+                (Some(b), Some(c)) => {
+                    scale_boxes(&mut base_dets, b);
+                    scale_boxes(&mut cand_dets, c);
+                }
+                _ => warnings.push(
+                    "the runs may have used different frame sizes, and an older file doesn't say; det_agreement may be too low, so record it again with this version"
+                        .to_string(),
+                ),
+            }
+        }
         let compared = base_dets.keys().filter(|k| cand_dets.contains_key(k)).count();
         if compared < base_dets.len().max(cand_dets.len()) {
             warnings.push(format!(
@@ -389,12 +416,146 @@ pub fn compute_diff(
         candidate,
         detection_agreement,
         det_classes: det_classes.to_vec(),
+        accuracy: None,
         vlm_event_agreement: vlm.agreement,
         vlm_aligned_events: vlm.aligned,
         vlm_field_agreement: vlm.fields,
         deltas,
         worst_windows,
     })
+}
+
+impl DiffReport {
+    /// Scores both runs against `labels`. Uses the same files and class filter as the diff.
+    pub fn add_labels(
+        &mut self,
+        baseline_db: &Path,
+        candidate_db: &Path,
+        labels: &Labels,
+    ) -> Result<()> {
+        let mut labels = labels.clone();
+        if !self.det_classes.is_empty() {
+            labels.classes.retain(|c| self.det_classes.contains(c));
+        }
+
+        let base_conn = open_ro(baseline_db)?;
+        let cand_conn = open_ro(candidate_db)?;
+        let base_sizes = FrameSize::load(&base_conn, &self.baseline.run_id)?.for_labels()?;
+        let cand_sizes = FrameSize::load(&cand_conn, &self.candidate.run_id)?.for_labels()?;
+        let mut base_dets = load_frame_detections(&base_conn, &self.baseline.run_id)?;
+        let mut cand_dets = load_frame_detections(&cand_conn, &self.candidate.run_id)?;
+        // Score both runs on the same frames.
+        base_dets.retain(|idx, _| cand_dets.contains_key(idx));
+        cand_dets.retain(|idx, _| base_dets.contains_key(idx));
+
+        let frames_labeled = labels.frames.len() as u64;
+        let baseline = labels.score(&base_dets, base_sizes);
+        let candidate = labels.score(&cand_dets, cand_sizes);
+        let frames_scored = baseline.matches.frames_compared;
+        if frames_scored == 0 {
+            self.warnings.push(
+                "no labeled frames were processed by both runs, so there's no recall or precision; check --labels-start"
+                    .to_string(),
+            );
+        }
+        let detected: BTreeSet<&str> = class_names(&base_dets)
+            .union(&class_names(&cand_dets))
+            .copied()
+            .collect();
+        for c in &baseline.classes {
+            if c.labeled > 0 && !detected.contains(c.class_name.as_str()) {
+                self.warnings.push(format!(
+                    "neither run found any '{0}', which the labels have; if the model calls it something else, pass --label-class {0}=NAME",
+                    c.class_name
+                ));
+            }
+        }
+
+        for (name, base, cand) in [
+            ("recall", baseline.recall, candidate.recall),
+            ("precision", baseline.precision, candidate.precision),
+        ] {
+            if let (Some(b), Some(c)) = (base, cand) {
+                self.deltas.push(metric_delta(name, b, c));
+            }
+        }
+        self.accuracy = Some(AccuracyReport {
+            frames_labeled,
+            frames_scored,
+            baseline,
+            candidate,
+        });
+        Ok(())
+    }
+}
+
+/// What a run file says about the size of the frames its detections refer to.
+#[derive(PartialEq)]
+enum FrameSize {
+    Known(FrameSizes),
+    /// An older file whose frames weren't resized, so boxes are in original video pixels.
+    Original,
+    /// An older file whose frames were resized to these targets, from an unknown size.
+    Resized(Value, Value),
+}
+
+impl FrameSize {
+    fn load(conn: &Connection, run_id: &str) -> Result<Self> {
+        if has_column(conn, "runs", "frame_width")? {
+            let sizes: [Option<u32>; 4] = conn.query_row(
+                "SELECT source_width, source_height, frame_width, frame_height
+                 FROM runs WHERE run_id = ?1",
+                [run_id],
+                |r| Ok([r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?]),
+            )?;
+            if let [Some(sw), Some(sh), Some(fw), Some(fh)] = sizes {
+                return Ok(Self::Known(FrameSizes {
+                    source: (sw as f32, sh as f32),
+                    frame: (fw as f32, fh as f32),
+                }));
+            }
+        }
+        let config: String = conn.query_row(
+            "SELECT config_json FROM runs WHERE run_id = ?1",
+            [run_id],
+            |r| r.get(0),
+        )?;
+        let mut config: Value =
+            serde_json::from_str(&config).context("invalid config_json in run file")?;
+        let (width, height) = (config["target_width"].take(), config["target_height"].take());
+        Ok(if width.is_null() && height.is_null() {
+            Self::Original
+        } else {
+            Self::Resized(width, height)
+        })
+    }
+
+    /// Factors that turn box coordinates into original video pixels, if that's known.
+    fn to_source(&self) -> Option<(f32, f32)> {
+        match self {
+            Self::Known(s) => Some((s.source.0 / s.frame.0, s.source.1 / s.frame.1)),
+            Self::Original => Some((1.0, 1.0)),
+            Self::Resized(..) => None,
+        }
+    }
+
+    /// For lining up labels; `None` means boxes are already in original video pixels.
+    fn for_labels(self) -> Result<Option<FrameSizes>> {
+        match self {
+            Self::Known(sizes) => Ok(Some(sizes)),
+            Self::Original => Ok(None),
+            Self::Resized(..) => bail!(
+                "this run resized its frames but doesn't say what the original size was, so labels can't be lined up; record it again with this version"
+            ),
+        }
+    }
+}
+
+fn scale_boxes(frames: &mut BTreeMap<i64, FrameDetections>, (sx, sy): (f32, f32)) {
+    for b in frames.values_mut().flat_map(|f| &mut f.boxes) {
+        let [x1, y1, x2, y2] = b.xyxy;
+        b.xyxy = [x1 * sx, y1 * sy, x2 * sx, y2 * sy];
+    }
 }
 
 /// Fails closed: a rule whose metric is missing fails, and so does a gate with no rules.
@@ -438,9 +599,20 @@ pub fn evaluate_gate(report: &DiffReport, thresholds: &GateThresholds) -> GateRe
         thresholds.vlm_event_agreement_min,
         thresholds.det_agreement_min,
         thresholds.error_rate_max,
+        thresholds.recall_min,
+        thresholds.precision_min,
+        thresholds.recall_decrease_max,
+        thresholds.precision_decrease_max,
     ]
     .iter()
     .any(Option::is_some);
+    let (recall, precision) = match &report.accuracy {
+        Some(a) => (
+            (a.baseline.recall, a.candidate.recall),
+            (a.baseline.precision, a.candidate.precision),
+        ),
+        None => ((None, None), (None, None)),
+    };
     let has_latency_rule = thresholds.latency_p95_pct_increase.is_some()
         || thresholds.deadline_miss_rate_max.is_some()
         || thresholds.vlm_ttft_p95_ms_max.is_some();
@@ -490,6 +662,18 @@ pub fn evaluate_gate(report: &DiffReport, thresholds: &GateThresholds) -> GateRe
             "det_agreement_min",
             thresholds.det_agreement_min,
             report.detection_agreement.agreement,
+        ),
+        at_least("recall_min", thresholds.recall_min, recall.1),
+        at_least("precision_min", thresholds.precision_min, precision.1),
+        at_most(
+            "recall_decrease_max",
+            thresholds.recall_decrease_max,
+            recall.0.zip(recall.1).map(|(b, c)| b - c),
+        ),
+        at_most(
+            "precision_decrease_max",
+            thresholds.precision_decrease_max,
+            precision.0.zip(precision.1).map(|(b, c)| b - c),
         ),
         at_most(
             "error_rate_max",
@@ -1148,6 +1332,10 @@ mod tests {
                     clock_mode: "deterministic".to_string(),
                     video_uri: "v.mp4".to_string(),
                     video_sha256: video.to_string(),
+                    source_width: 200,
+                    source_height: 80,
+                    frame_width: 100,
+                    frame_height: 40,
                     hardware_info: "hw".to_string(),
                     config_json: "{}".to_string(),
                     created_at: created_at.to_string(),
@@ -1414,7 +1602,7 @@ mod tests {
             CREATE TABLE r (run_id TEXT PRIMARY KEY, model_name TEXT, model_version TEXT,
                 runtime TEXT, clock_mode TEXT, video_uri TEXT, video_sha256 TEXT,
                 hardware_info TEXT, config_json TEXT, created_at TEXT);
-            INSERT INTO r SELECT * EXCLUDE (status, group_id) FROM runs;
+            INSERT INTO r SELECT * EXCLUDE (status, group_id, source_width, source_height, frame_width, frame_height) FROM runs;
             DROP TABLE runs;
             ALTER TABLE r RENAME TO runs;
             ALTER TABLE vlm_events DROP COLUMN tokens_in;
@@ -1440,6 +1628,136 @@ mod tests {
             .collect::<Result<_, _>>()
             .unwrap();
         assert_eq!(status, [None, Some("complete".to_string())]);
+    }
+
+    /// Labels one person per x position from frame 0, in original pixels (twice the frame size).
+    fn person_labels(xs: &[f32]) -> Labels {
+        use crate::labels::{Ignore, LabelBox, LabelFrame};
+        let frame = |x: &f32| LabelFrame {
+            size: None,
+            boxes: vec![LabelBox {
+                class_name: "person".to_string(),
+                xyxy: [x * 2.0, 0.0, (x + 40.0) * 2.0, 80.0],
+                ignore: Ignore::No,
+            }],
+        };
+        Labels {
+            classes: BTreeSet::from(["person".to_string()]),
+            frames: xs.iter().map(frame).enumerate().map(|(i, f)| (i as i64, f)).collect(),
+        }
+    }
+
+    fn diff_labeled(base: &TempDb, cand: &TempDb, labels: &Labels) -> DiffReport {
+        let mut report = compute_diff(&base.0, &cand.0, 1000.0, &[], &[]).unwrap();
+        report.add_labels(&base.0, &cand.0, labels).unwrap();
+        report
+    }
+
+    #[test]
+    fn labels_reach_the_report_and_the_gate() {
+        let good = TempDb::with_boxes("person", &[0.0, 10.0, 20.0, 30.0]);
+        // Finds half of them and invents two more.
+        let bad = TempDb::with_boxes("person", &[0.0, 10.0, 500.0, 500.0]);
+        let report = diff_labeled(&good, &bad, &person_labels(&[0.0, 10.0, 20.0, 30.0]));
+
+        let acc = report.accuracy.as_ref().unwrap();
+        assert_eq!((acc.frames_labeled, acc.frames_scored), (4, 4));
+        assert_eq!((acc.baseline.recall, acc.baseline.precision), (Some(1.0), Some(1.0)));
+        assert_eq!((acc.candidate.recall, acc.candidate.precision), (Some(0.5), Some(0.5)));
+        for name in ["recall", "precision"] {
+            assert_eq!(report.deltas.iter().find(|d| d.name == name).unwrap().delta, -0.5);
+        }
+
+        for rule in ["recall_min", "precision_min"] {
+            assert!(gate(&report, &format!("{rule} = 0.5")));
+            assert_eq!(failed_check(&report, &format!("{rule} = 0.6")), [rule]);
+        }
+        for rule in ["recall_decrease_max", "precision_decrease_max"] {
+            assert!(gate(&report, &format!("{rule} = 0.5")));
+            assert_eq!(failed_check(&report, &format!("{rule} = 0.1")), [rule]);
+        }
+    }
+
+    #[test]
+    fn label_rules_fail_without_labels() {
+        let db = TempDb::with_boxes("person", &[0.0]);
+        let report = compute_diff(&db.0, &db.0, 1000.0, &[], &[]).unwrap();
+        for rule in ["recall_min", "precision_min", "recall_decrease_max", "precision_decrease_max"] {
+            assert_eq!(failed_check(&report, &format!("{rule} = 0.0")), [rule]);
+        }
+    }
+
+    #[test]
+    fn label_problems_warn() {
+        let db = TempDb::with_boxes("human", &[0.0, 10.0]);
+        let report = diff_labeled(&db, &db, &person_labels(&[0.0, 10.0]));
+        assert!(report.warnings.iter().any(|w| w.contains("person") && w.contains("--label-class")), "{:?}", report.warnings);
+
+        let mut late = person_labels(&[0.0]);
+        let frame = late.frames.remove(&0).unwrap();
+        late.frames.insert(500, frame);
+        let report = diff_labeled(&db, &db, &late);
+        assert!(report.warnings.iter().any(|w| w.contains("no labeled frames")), "{:?}", report.warnings);
+        assert!(!gate(&report, "recall_min = 0.0"));
+    }
+
+    #[test]
+    fn the_class_filter_applies_to_labels() {
+        let db = TempDb::with_boxes("person", &[0.0]);
+        let mut labels = person_labels(&[0.0]);
+        labels.classes.insert("car".to_string());
+        let mut car = labels.frames[&0].boxes[0].clone();
+        car.class_name = "car".to_string();
+        labels.frames.get_mut(&0).unwrap().boxes.push(car);
+        let only = ["person".to_string()];
+        let mut report = compute_diff(&db.0, &db.0, 1000.0, &[], &only).unwrap();
+        report.add_labels(&db.0, &db.0, &labels).unwrap();
+        assert_eq!(report.accuracy.unwrap().candidate.recall, Some(1.0));
+    }
+
+    #[test]
+    fn det_agreement_allows_for_different_frame_sizes() {
+        let xs = [0.0, 10.0, 20.0];
+        let agreement = |base_sql: &str, cand_sql: &str| {
+            let (a, b) = (TempDb::with_boxes("person", &xs), TempDb::with_boxes("person", &xs));
+            for (db, sql) in [(&a, base_sql), (&b, cand_sql)] {
+                Connection::open(&db.0).unwrap().execute_batch(sql).unwrap();
+            }
+            let report = compute_diff(&a.0, &b.0, 1000.0, &[], &[]).unwrap();
+            (report.detection_agreement.agreement, report.warnings)
+        };
+        // Frames are 100x40 from a 200x80 video. These hold the same objects at another size.
+        let stretched = "UPDATE runs SET frame_width = 300, frame_height = 80;
+            UPDATE detections SET x1 = x1 * 3, x2 = x2 * 3, y1 = y1 * 2, y2 = y2 * 2;";
+        let old_full_size = "UPDATE runs SET frame_width = NULL;
+            UPDATE detections SET x1 = x1 * 2, x2 = x2 * 2, y1 = y1 * 2, y2 = y2 * 2;";
+        for (base, cand) in [("", stretched), (stretched, ""), (old_full_size, stretched)] {
+            assert_eq!(agreement(base, cand), (Some(1.0), vec![]), "{base} / {cand}");
+        }
+
+        // Older files that resized frames don't say from what, so only equal settings compare.
+        let old = |w: u32| {
+            format!("UPDATE runs SET frame_width = NULL, config_json = '{{\"target_width\": {w}}}'")
+        };
+        assert_eq!(agreement(&old(100), &old(100)), (Some(1.0), vec![]));
+        for (base, cand) in [(old(100), old(50)), (old(100), String::new())] {
+            let (_, warnings) = agreement(&base, &cand);
+            assert!(warnings.iter().any(|w| w.contains("frame size")), "{warnings:?}");
+        }
+    }
+
+    #[test]
+    fn resized_runs_without_a_recorded_size_cant_be_scored() {
+        let db = TempDb::with_boxes("person", &[0.0]);
+        let sql = |s: &str| Connection::open(&db.0).unwrap().execute_batch(s).unwrap();
+        sql("UPDATE runs SET frame_width = NULL, config_json = '{\"target_width\": 100}'");
+        let mut report = compute_diff(&db.0, &db.0, 1000.0, &[], &[]).unwrap();
+        let err = report.add_labels(&db.0, &db.0, &person_labels(&[0.0])).unwrap_err();
+        assert!(err.to_string().contains("record it again"), "{err}");
+        // Without resizing, detections are already in original pixels.
+        sql("UPDATE runs SET config_json = '{\"target_width\": null}'; UPDATE detections SET x2 = 80, y2 = 80");
+        report.add_labels(&db.0, &db.0, &person_labels(&[0.0])).unwrap();
+        assert_eq!(report.accuracy.unwrap().candidate.recall, Some(1.0));
     }
 
     /// One run per latency, all in the same group.

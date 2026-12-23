@@ -1,9 +1,9 @@
 use anyhow::{Context, Result, bail};
-use clap::{Parser, Subcommand, ValueEnum};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use streamdiff_core::{
-    DiffReport, EvalConfig, GateConfig, Noise, QueryTable, RunStats, RunSummary, MIN_RUNS,
+    AccuracyReport, DiffReport, EvalConfig, GateConfig, Labels, Noise, QueryTable, RunStats, RunSummary, MIN_RUNS,
     compute_diff, evaluate_gate, run_eval,
     run_query,
 };
@@ -59,6 +59,8 @@ enum Commands {
         /// Only count this class in det_agreement, its breakdown and worst frames (repeatable)
         #[arg(long = "det-class", value_name = "CLASS")]
         det_classes: Vec<String>,
+        #[command(flatten)]
+        labels: LabelArgs,
         #[arg(long, value_enum, default_value_t = OutputFormat::Table)]
         format: OutputFormat,
     },
@@ -76,6 +78,8 @@ enum Commands {
         /// Only count this class in det_agreement, its breakdown and worst frames (repeatable)
         #[arg(long = "det-class", value_name = "CLASS")]
         det_classes: Vec<String>,
+        #[command(flatten)]
+        labels: LabelArgs,
         #[arg(long, value_enum, default_value_t = OutputFormat::Table)]
         format: OutputFormat,
     },
@@ -86,6 +90,37 @@ enum Commands {
         #[arg(long, value_enum, default_value_t = QueryFormat::Table)]
         format: QueryFormat,
     },
+}
+
+#[derive(Args)]
+struct LabelArgs {
+    /// Score both runs against labels: COCO JSON, or MOTChallenge gt.txt
+    #[arg(long, value_name = "FILE")]
+    labels: Option<PathBuf>,
+    /// Match a label class to the model's name for it, e.g. pedestrian=person (repeatable)
+    #[arg(long = "label-class", value_name = "LABEL=NAME", requires = "labels", value_parser = parse_rename)]
+    label_classes: Vec<(String, String)>,
+    /// Number the labels use for the video's first frame [default: 1 for MOT, 0 for COCO frame_id]
+    #[arg(long, value_name = "N", requires = "labels")]
+    labels_start: Option<i64>,
+}
+
+impl LabelArgs {
+    fn load(&self) -> Result<Option<Labels>> {
+        self.labels
+            .as_ref()
+            .map(|path| Labels::load(path, self.labels_start, &self.label_classes))
+            .transpose()
+    }
+}
+
+fn parse_rename(raw: &str) -> Result<(String, String), String> {
+    match raw.split_once('=') {
+        Some((from, to)) if !from.is_empty() && !to.is_empty() => {
+            Ok((from.to_string(), to.to_string()))
+        }
+        _ => Err("expected LABEL=NAME".to_string()),
+    }
 }
 
 #[derive(Copy, Clone, ValueEnum)]
@@ -165,10 +200,15 @@ fn real_main() -> Result<ExitCode> {
             window,
             ignore_vlm_fields,
             det_classes,
+            labels,
             format,
         } => {
             let window_ms = parse_duration_ms(&window)?;
-            let report = compute_diff(&baseline, &candidate, window_ms, &ignore_vlm_fields, &det_classes)?;
+            let mut report =
+                compute_diff(&baseline, &candidate, window_ms, &ignore_vlm_fields, &det_classes)?;
+            if let Some(labels) = labels.load()? {
+                report.add_labels(&baseline, &candidate, &labels)?;
+            }
             match format {
                 OutputFormat::Table => print_diff_table(&report),
                 OutputFormat::Json => println!("{}", serde_json::to_string_pretty(&report)?),
@@ -183,11 +223,16 @@ fn real_main() -> Result<ExitCode> {
             window,
             ignore_vlm_fields,
             det_classes,
+            labels,
             format,
         } => {
             let window_ms = parse_duration_ms(&window)?;
             let gate_cfg = GateConfig::from_path(&rules)?;
-            let report = compute_diff(&baseline, &candidate, window_ms, &ignore_vlm_fields, &det_classes)?;
+            let mut report =
+                compute_diff(&baseline, &candidate, window_ms, &ignore_vlm_fields, &det_classes)?;
+            if let Some(labels) = labels.load()? {
+                report.add_labels(&baseline, &candidate, &labels)?;
+            }
             let result = evaluate_gate(&report, &gate_cfg.thresholds);
 
             match format {
@@ -314,6 +359,41 @@ fn fmt_opt(value: Option<f64>, fmt: impl Fn(f64) -> String) -> String {
     value.map(fmt).unwrap_or_else(|| "-".to_string())
 }
 
+/// `(class, labeled, baseline recall, precision, candidate recall, precision)`, with a total first.
+fn accuracy_rows(acc: &AccuracyReport) -> Vec<[String; 6]> {
+    let pct = |v: Option<f64>| fmt_opt(v, |v| format!("{:.1}%", v * 100.0));
+    let (b, c) = (&acc.baseline, &acc.candidate);
+    let mut rows = vec![[
+        "all".to_string(),
+        (b.matches.matched + b.matches.missed).to_string(),
+        pct(b.recall),
+        pct(b.precision),
+        pct(c.recall),
+        pct(c.precision),
+    ]];
+    let names: std::collections::BTreeSet<&str> = b
+        .classes
+        .iter()
+        .chain(&c.classes)
+        .map(|x| x.class_name.as_str())
+        .collect();
+    for name in names {
+        let (b, c) = (
+            b.classes.iter().find(|x| x.class_name == name),
+            c.classes.iter().find(|x| x.class_name == name),
+        );
+        rows.push([
+            name.to_string(),
+            b.or(c).map_or(0, |x| x.labeled).to_string(),
+            pct(b.and_then(|x| x.recall)),
+            pct(b.and_then(|x| x.precision)),
+            pct(c.and_then(|x| x.recall)),
+            pct(c.and_then(|x| x.precision)),
+        ]);
+    }
+    rows
+}
+
 fn fmt_noise(noise: Noise) -> String {
     let side = if noise.within_noise { "within" } else { "beyond" };
     format!("{side} noise of {:.1}%", noise.margin_pct)
@@ -377,6 +457,33 @@ fn print_diff_table(report: &DiffReport) {
             "{:<22} {:>12.3} {:>12.3} {:>+12.3} {:>10}{noise}",
             d.name, d.baseline, d.candidate, d.delta, pct
         );
+    }
+    if let Some(acc) = &report.accuracy {
+        println!(
+            "\nAccuracy against labels ({}{} of {} labeled frames scored):",
+            fmt_class_filter(&report.det_classes),
+            acc.frames_scored,
+            acc.frames_labeled
+        );
+        println!(
+            "{:<22} {:>8} {:>12} {:>10} {:>12} {:>10}",
+            "CLASS", "LABELED", "BASE RECALL", "PRECISION", "CAND RECALL", "PRECISION"
+        );
+        for [name, labeled, br, bp, cr, cp] in accuracy_rows(acc) {
+            println!("{name:<22} {labeled:>8} {br:>12} {bp:>10} {cr:>12} {cp:>10}");
+        }
+        if !acc.candidate.matches.worst_frames.is_empty() {
+            println!("\nFrames where the candidate is most wrong:");
+            for f in acc.candidate.matches.worst_frames.iter().take(5) {
+                println!(
+                    "  frame {:<6} {:>8.2}s  missed: {}  wrong: {}",
+                    f.frame_idx,
+                    f.stream_ts_ms / 1000.0,
+                    fmt_classes(&f.missed),
+                    fmt_classes(&f.extra)
+                );
+            }
+        }
     }
     let det = &report.detection_agreement;
     if !det.classes.is_empty() {
@@ -474,6 +581,20 @@ fn print_diff_markdown(report: &DiffReport) {
             d.delta,
             d.noise.map(|n| format!(" ({})", fmt_noise(n))).unwrap_or_default()
         );
+    }
+    if let Some(acc) = &report.accuracy {
+        println!("\n#### Accuracy Against Labels\n");
+        println!(
+            "{}{} of {} labeled frames scored\n",
+            fmt_class_filter(&report.det_classes),
+            acc.frames_scored,
+            acc.frames_labeled
+        );
+        println!("| Class | Labeled | Base recall | Base precision | Cand recall | Cand precision |");
+        println!("|---|---:|---:|---:|---:|---:|");
+        for [name, labeled, br, bp, cr, cp] in accuracy_rows(acc) {
+            println!("| `{name}` | {labeled} | {br} | {bp} | {cr} | {cp} |");
+        }
     }
     let det = &report.detection_agreement;
     if !det.classes.is_empty() {

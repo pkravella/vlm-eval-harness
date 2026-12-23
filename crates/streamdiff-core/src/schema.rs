@@ -9,6 +9,11 @@ pub struct RunMeta {
     pub clock_mode: String,
     pub video_uri: String,
     pub video_sha256: String,
+    /// Original video size, and the size of the frames the model was given.
+    pub source_width: u32,
+    pub source_height: u32,
+    pub frame_width: u32,
+    pub frame_height: u32,
     pub hardware_info: String,
     pub config_json: String,
     pub created_at: String,

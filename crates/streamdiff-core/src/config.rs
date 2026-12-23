@@ -133,6 +133,11 @@ pub struct GateThresholds {
     pub vlm_ttft_p95_ms_max: Option<f64>,
     pub vlm_event_agreement_min: Option<f64>,
     pub det_agreement_min: Option<f64>,
+    /// These four need labels. The `decrease` rules compare with the baseline, in points out of 1.
+    pub recall_min: Option<f64>,
+    pub precision_min: Option<f64>,
+    pub recall_decrease_max: Option<f64>,
+    pub precision_decrease_max: Option<f64>,
     /// Largest share of candidate frames that may fail. Defaults to 0 when any frame failed.
     pub error_rate_max: Option<f64>,
     /// By default the gate fails when the two runs used different videos.
