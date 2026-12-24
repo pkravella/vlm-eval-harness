@@ -2,6 +2,7 @@ use crate::config::GateThresholds;
 use crate::detection_diff::{DetectedBox, DetectionAgreement, FrameDetections, compare_detections};
 use crate::labels::{Accuracy, FrameSizes, Labels};
 use crate::noise::{self, Noise};
+use crate::store::open_read_only;
 use crate::tracker::box_iou;
 use anyhow::{Context, Result, bail};
 use duckdb::types::Value as SqlValue;
@@ -168,8 +169,8 @@ pub fn compute_diff(
     ignore_vlm_fields: &[String],
     det_classes: &[String],
 ) -> Result<DiffReport> {
-    let base_conn = open_ro(baseline_db)?;
-    let cand_conn = open_ro(candidate_db)?;
+    let base_conn = open_read_only(baseline_db)?;
+    let cand_conn = open_read_only(candidate_db)?;
 
     let base_runs = latest_group(&base_conn)?;
     let cand_runs = latest_group(&cand_conn)?;
@@ -455,8 +456,8 @@ impl DiffReport {
             labels.classes.retain(|c| self.det_classes.contains(c));
         }
 
-        let base_conn = open_ro(baseline_db)?;
-        let cand_conn = open_ro(candidate_db)?;
+        let base_conn = open_read_only(baseline_db)?;
+        let cand_conn = open_read_only(candidate_db)?;
         let base_sizes = FrameSize::load(&base_conn, &self.baseline.run_id)?.for_labels()?;
         let cand_sizes = FrameSize::load(&cand_conn, &self.candidate.run_id)?.for_labels()?;
         let mut base_dets = load_frame_detections(&base_conn, &self.baseline.run_id)?;
@@ -750,10 +751,6 @@ pub fn evaluate_gate(report: &DiffReport, thresholds: &GateThresholds) -> GateRe
 
     let passed = has_rules && checks.iter().all(|c| c.passed);
     GateResult { passed, checks }
-}
-
-fn open_ro(path: &Path) -> Result<Connection> {
-    Connection::open(path).with_context(|| format!("failed to open duckdb file {}", path.display()))
 }
 
 /// Ids of the latest run and any repeats of it, latest first.
@@ -1489,6 +1486,15 @@ mod tests {
         let db = TempDb::with_boxes("person", xs);
         let report = compute_diff(&db.0, &db.0, 1000.0, &[], &[]).unwrap();
         report.baseline.box_iou_jitter.unwrap()
+    }
+
+    #[test]
+    fn a_missing_run_file_is_an_error_and_is_not_created() {
+        let (real, missing) = (TempDb::with_boxes("person", &[0.0]), TempDb::new());
+        for (a, b) in [(&real, &missing), (&missing, &real)] {
+            assert!(compute_diff(&a.0, &b.0, 1000.0, &[], &[]).is_err());
+            assert!(!missing.0.exists());
+        }
     }
 
     #[test]
