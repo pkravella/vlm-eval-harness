@@ -149,15 +149,22 @@ impl OpenaiVlmRunner {
             );
         }
 
-        if self.opts.stream {
-            parse_sse_response(resp.into_body().into_reader(), start)
+        let reply = if self.opts.stream {
+            parse_sse_response(resp.into_body().into_reader(), start)?
         } else {
             let raw = resp
                 .into_body()
                 .read_to_string()
                 .context("failed to read non-streaming VLM response")?;
             let total_ms = start.elapsed().as_secs_f64() * 1000.0;
-            parse_json_response(&raw, total_ms)
+            parse_json_response(&raw, total_ms)?
+        };
+        // Two models that both fail like this would otherwise agree with each other.
+        match reply.finish_reason.as_deref() {
+            Some("length") => bail!("the reply was cut off at the token limit; raise max_tokens"),
+            Some("content_filter") => bail!("the server's content filter stopped the reply"),
+            _ if reply.text.trim().is_empty() => bail!("the reply has no text"),
+            _ => Ok(reply),
         }
     }
 }
@@ -234,6 +241,7 @@ struct VlmReply {
     ttft_ms: f64,
     total_ms: f64,
     usage: Usage,
+    finish_reason: Option<String>,
 }
 
 #[derive(Default)]
@@ -279,6 +287,7 @@ fn parse_sse_response<R: Read>(reader: R, start: Instant) -> Result<VlmReply> {
     let mut usage = Usage::default();
     let mut chunk_count = 0i64;
     let mut finished = false;
+    let mut finish_reason = None;
 
     loop {
         line.clear();
@@ -309,11 +318,12 @@ fn parse_sse_response<R: Read>(reader: R, start: Instant) -> Result<VlmReply> {
         if let Some(reported) = Usage::from_response(&val) {
             usage = reported;
         }
-        if val
+        if let Some(reason) = val
             .pointer("/choices/0/finish_reason")
-            .is_some_and(|r| !r.is_null())
+            .filter(|r| !r.is_null())
         {
             finished = true;
+            finish_reason = reason.as_str().map(str::to_string);
         }
 
         if let Some(delta) = val
@@ -341,12 +351,16 @@ fn parse_sse_response<R: Read>(reader: R, start: Instant) -> Result<VlmReply> {
         ttft_ms: ttft_ms.unwrap_or(total_ms),
         total_ms,
         usage,
+        finish_reason,
     })
 }
 
 fn parse_json_response(raw: &str, total_ms: f64) -> Result<VlmReply> {
     let val: Value =
         serde_json::from_str(raw).with_context(|| format!("invalid VLM JSON response: {raw}"))?;
+    if val.get("error").is_some_and(|e| !e.is_null()) {
+        bail!("VLM server reported an error: {}", error_message(raw));
+    }
     let text = val
         .pointer("/choices/0/message/content")
         .and_then(|v| v.as_str())
@@ -357,6 +371,10 @@ fn parse_json_response(raw: &str, total_ms: f64) -> Result<VlmReply> {
         ttft_ms: total_ms,
         total_ms,
         usage: Usage::from_response(&val).unwrap_or_default(),
+        finish_reason: val
+            .pointer("/choices/0/finish_reason")
+            .and_then(Value::as_str)
+            .map(str::to_string),
     })
 }
 
@@ -675,6 +693,32 @@ mod tests {
             server.join().unwrap();
             let err = out.error.expect("the failure should be reported");
             assert!(err.contains(expected), "{err}");
+        }
+    }
+
+    #[test]
+    fn empty_and_cut_off_replies_are_errors() {
+        let sse = |delta: &str, reason: &str| {
+            format!("data: {{\"choices\":[{{\"delta\":{{{delta}}},\"finish_reason\":\"{reason}\"}}]}}\n\ndata: [DONE]\n\n")
+        };
+        let json = |content: &str, reason: &str| {
+            format!("{{\"choices\":[{{\"message\":{{\"content\":{content}}},\"finish_reason\":\"{reason}\"}}]}}")
+        };
+        for (stream, body, expected) in [
+            (true, sse("\"content\":\"{\\\"person\\\": tr\"", "length"), "max_tokens"),
+            (true, sse("\"reasoning_content\":\"hmm\"", "length"), "max_tokens"),
+            (true, sse("\"reasoning_content\":\"hmm\"", "stop"), "no text"),
+            (true, sse("\"content\":\" \"", "stop"), "no text"),
+            (false, json("\"a per\"", "length"), "max_tokens"),
+            (false, json("null", "stop"), "no text"),
+            (false, r#"{"error":{"message":"model not loaded"}}"#.to_string(), "model not loaded"),
+        ] {
+            let (url, server) = serve(vec![http("200 OK", &body)]);
+            let out = run_once(OpenaiVlmOptions { stream, ..test_options(url) });
+            server.join().unwrap();
+            let err = out.error.unwrap_or_else(|| panic!("accepted {body}"));
+            assert!(err.contains(expected), "{err}");
+            assert!(out.vlm_events.is_empty());
         }
     }
 

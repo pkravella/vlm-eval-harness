@@ -1,4 +1,4 @@
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::Path;
@@ -20,13 +20,14 @@ impl ClockMode {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ModelConfig {
     pub name: String,
     pub version: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum RunnerConfig {
     Stub {
         #[serde(default = "default_stub_latency_ms")]
@@ -94,6 +95,7 @@ pub enum RunnerConfig {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct EvalConfig {
     pub video_uri: String,
     #[serde(default = "default_clock_mode")]
@@ -143,9 +145,50 @@ pub struct GateThresholds {
     /// By default the gate fails when the two runs used different videos.
     #[serde(default)]
     pub allow_video_mismatch: bool,
+    /// By default the gate fails when one run covered frames that the other skipped or never read.
+    #[serde(default)]
+    pub allow_frame_mismatch: bool,
+}
+
+impl GateThresholds {
+    /// Catches limits that can't work, such as `drop_rate_max = 5`, which nothing could exceed.
+    fn validate(&self) -> Result<()> {
+        for (name, value, min) in [
+            ("drop_rate_max", self.drop_rate_max, 0.0),
+            ("deadline_miss_rate_max", self.deadline_miss_rate_max, 0.0),
+            ("error_rate_max", self.error_rate_max, 0.0),
+            ("det_agreement_min", self.det_agreement_min, 0.0),
+            ("vlm_event_agreement_min", self.vlm_event_agreement_min, 0.0),
+            ("recall_min", self.recall_min, 0.0),
+            ("precision_min", self.precision_min, 0.0),
+            // A negative decrease asks for an improvement.
+            ("recall_decrease_max", self.recall_decrease_max, -1.0),
+            ("precision_decrease_max", self.precision_decrease_max, -1.0),
+        ] {
+            if let Some(v) = value
+                && !(min..=1.0).contains(&v)
+            {
+                bail!("{name} = {v} must be between {min} and 1; for example, 5% is 0.05");
+            }
+        }
+        for (name, value) in [
+            ("latency_p95_pct_increase", self.latency_p95_pct_increase),
+            ("track_frag_rate_increase", self.track_frag_rate_increase),
+            ("vlm_ttft_p95_ms_max", self.vlm_ttft_p95_ms_max),
+        ] {
+            if value.is_some_and(|v| !v.is_finite()) {
+                bail!("{name} must be a normal number");
+            }
+        }
+        if self.vlm_ttft_p95_ms_max.is_some_and(|v| v <= 0.0) {
+            bail!("vlm_ttft_p95_ms_max must be more than 0");
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct GateConfig {
     pub thresholds: GateThresholds,
 }
@@ -154,8 +197,13 @@ impl GateConfig {
     pub fn from_path(path: &Path) -> Result<Self> {
         let raw = fs::read_to_string(path)
             .with_context(|| format!("failed to read gate file {}", path.display()))?;
-        toml::from_str(&raw)
-            .with_context(|| format!("failed to parse gate config {}", path.display()))
+        let config: Self = toml::from_str(&raw)
+            .with_context(|| format!("failed to parse gate config {}", path.display()))?;
+        config
+            .thresholds
+            .validate()
+            .with_context(|| format!("invalid gate config {}", path.display()))?;
+        Ok(config)
     }
 }
 
@@ -233,4 +281,82 @@ fn default_timeout_secs() -> u64 {
 
 fn default_event_type() -> String {
     "caption".to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn load_gate(text: &str) -> Result<GateConfig> {
+        let path = std::env::temp_dir().join(format!("streamdiff-{}.toml", uuid::Uuid::new_v4()));
+        fs::write(&path, text).unwrap();
+        let result = GateConfig::from_path(&path);
+        fs::remove_file(&path).unwrap();
+        result
+    }
+
+    #[test]
+    fn limits_that_can_never_work_are_rejected() {
+        for rule in [
+            "drop_rate_max = 5",
+            "deadline_miss_rate_max = 10",
+            "error_rate_max = 2.0",
+            "det_agreement_min = 90",
+            "vlm_event_agreement_min = -0.1",
+            "recall_min = 80",
+            "precision_min = 80",
+            "recall_decrease_max = 2",
+            "precision_decrease_max = 2",
+            "latency_p95_pct_increase = inf",
+            "track_frag_rate_increase = nan",
+            "vlm_ttft_p95_ms_max = 0",
+        ] {
+            let name = rule.split(' ').next().unwrap();
+            let err = match load_gate(&format!("[thresholds]\n{rule}\n")) {
+                Ok(_) => panic!("accepted {rule}"),
+                Err(err) => format!("{err:#}"),
+            };
+            assert!(err.contains(name), "{err}");
+        }
+    }
+
+    #[test]
+    fn usable_limits_are_accepted() {
+        // Negative changes ask for an improvement.
+        load_gate(
+            "[thresholds]\ndrop_rate_max = 0.0\nrecall_min = 1.0\nrecall_decrease_max = -0.01\nlatency_p95_pct_increase = -10",
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn gate_settings_outside_the_thresholds_table_are_rejected() {
+        assert!(load_gate("allow_video_mismatch = true\n[thresholds]\ndrop_rate_max = 0.1").is_err());
+    }
+
+    #[test]
+    fn misspelled_run_settings_are_rejected() {
+        let good = "video_uri = \"v.mp4\"\ndeadline_ms = 5.0\n[model]\nname = \"m\"\nversion = \"1\"\n[runner]\ntype = \"stub\"\nsimulated_latency_ms = 1.0\n";
+        toml::from_str::<EvalConfig>(good).unwrap();
+        for (right, wrong) in [
+            ("deadline_ms", "deadlin_ms"),
+            ("version = \"1\"", "version = \"1\"\nversoin = \"2\""),
+            ("simulated_latency_ms", "simulated_latencyms"),
+        ] {
+            let err = match toml::from_str::<EvalConfig>(&good.replace(right, wrong)) {
+                Ok(_) => panic!("accepted {wrong}"),
+                Err(err) => err.to_string(),
+            };
+            assert!(err.contains("unknown field"), "{err}");
+        }
+    }
+
+    #[test]
+    fn example_configs_load() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples");
+        for name in ["eval", "yolo_eval", "vlm_eval", "custom_eval"] {
+            EvalConfig::from_path(&dir.join(format!("{name}.toml"))).unwrap();
+        }
+        GateConfig::from_path(&dir.join("gate.toml")).unwrap();
+    }
 }

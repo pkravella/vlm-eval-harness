@@ -14,6 +14,9 @@ use std::path::Path;
 /// Runs whose cached share of prompt tokens differs by more than this can't be timed fairly.
 const MAX_CACHE_SHARE_GAP: f64 = 0.1;
 
+/// Noise never excuses a latency increase of more than this many times the limit.
+const MAX_NOISE_EXCUSE: f64 = 2.0;
+
 /// One value per repeated run, latest first.
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct PerRunLatency {
@@ -117,6 +120,8 @@ pub struct DiffReport {
     pub vlm_field_agreement: Vec<FieldAgreement>,
     pub deltas: Vec<MetricDelta>,
     pub worst_windows: Vec<WindowDelta>,
+    /// Frames that one run gave its model and the other skipped or never read.
+    pub frames_mismatched: u64,
 }
 
 /// Both runs scored against labels, on the labeled frames that both processed.
@@ -143,7 +148,8 @@ pub struct GateCheck {
     /// `None` when the runs have no data for this rule, which fails the check.
     pub actual: Option<f64>,
     pub passed: bool,
-    /// Over the limit, but passed because the runs vary too much to call it a real change.
+    /// Over the limit, but the runs vary too much to call it a real change. It still fails if
+    /// it's far over.
     pub within_noise: bool,
 }
 
@@ -214,6 +220,16 @@ pub fn compute_diff(
                 "the VLM server reused most of the prompt from its cache in both runs ({percent}), so latency is lower than it would be on new frames"
             ));
         }
+    }
+
+    let frames_mismatched = count_mismatched_frames(
+        &load_frame_use(&base_conn, &baseline.run_id)?,
+        &load_frame_use(&cand_conn, &candidate.run_id)?,
+    );
+    if frames_mismatched > 0 {
+        warnings.push(format!(
+            "the runs covered different frames: {frames_mismatched} frames were used by one run and not the other; check max_frames, warmup_frames and frame sampling"
+        ));
     }
 
     let vlm = compute_vlm_agreement(
@@ -422,6 +438,7 @@ pub fn compute_diff(
         vlm_field_agreement: vlm.fields,
         deltas,
         worst_windows,
+        frames_mismatched,
     })
 }
 
@@ -696,8 +713,8 @@ pub fn evaluate_gate(report: &DiffReport, thresholds: &GateThresholds) -> GateRe
             && check.actual.is_some()
             && latency_noise.is_some_and(|n| n.within_noise)
         {
-            check.passed = true;
             check.within_noise = true;
+            check.passed = check.actual.is_some_and(|a| a <= check.limit * MAX_NOISE_EXCUSE);
         }
     }
 
@@ -713,6 +730,17 @@ pub fn evaluate_gate(report: &DiffReport, thresholds: &GateThresholds) -> GateRe
         let same = base.video_sha256 == cand.video_sha256;
         checks.push(GateCheck {
             rule: "same_video".to_string(),
+            limit: 1.0,
+            actual: Some(if same { 1.0 } else { 0.0 }),
+            passed: same,
+            within_noise: false,
+        });
+    }
+
+    if !thresholds.allow_video_mismatch && !thresholds.allow_frame_mismatch {
+        let same = report.frames_mismatched == 0;
+        checks.push(GateCheck {
+            rule: "same_frames".to_string(),
             limit: 1.0,
             actual: Some(if same { 1.0 } else { 0.0 }),
             passed: same,
@@ -1138,6 +1166,50 @@ fn json_eq(a: &Value, b: &Value) -> bool {
         }
         _ => a == b,
     }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum FrameUse {
+    /// The model was given the frame, even if it then failed.
+    Tried,
+    /// The runner chose not to use the frame, e.g. because of sampling.
+    Skipped,
+    /// Dropped for being late, so it's unknown whether the runner would have used it.
+    Dropped,
+}
+
+fn load_frame_use(conn: &Connection, run_id: &str) -> Result<BTreeMap<i64, FrameUse>> {
+    // Files from older versions have no table of failed frames.
+    let failed = if has_column(conn, "frame_errors", "message")? {
+        "EXISTS (SELECT 1 FROM frame_errors e
+                 WHERE e.run_id = f.run_id AND e.frame_idx = f.frame_idx)"
+    } else {
+        "false"
+    };
+    let mut stmt = conn.prepare(&format!(
+        "SELECT f.frame_idx, f.dropped, f.latency_ms IS NOT NULL OR {failed}
+         FROM frame_events f WHERE f.run_id = ?1"
+    ))?;
+    let rows = stmt.query_map([run_id], |r| {
+        let frame_use = match (r.get(1)?, r.get(2)?) {
+            (true, _) => FrameUse::Dropped,
+            (false, true) => FrameUse::Tried,
+            (false, false) => FrameUse::Skipped,
+        };
+        Ok((r.get(0)?, frame_use))
+    })?;
+    Ok(rows.collect::<Result<_, _>>()?)
+}
+
+fn count_mismatched_frames(a: &BTreeMap<i64, FrameUse>, b: &BTreeMap<i64, FrameUse>) -> u64 {
+    let frames: BTreeSet<&i64> = a.keys().chain(b.keys()).collect();
+    frames
+        .into_iter()
+        .filter(|idx| match (a.get(idx), b.get(idx)) {
+            (Some(FrameUse::Dropped), Some(_)) | (Some(_), Some(FrameUse::Dropped)) => false,
+            (a, b) => a != b,
+        })
+        .count() as u64
 }
 
 /// Detections by frame, with an empty entry for processed frames where nothing was found.
@@ -1596,6 +1668,33 @@ mod tests {
         }
     }
 
+    const DROP_RULE: &str = "drop_rate_max = 0.5";
+
+    #[test]
+    fn runs_that_covered_different_frames_fail_the_gate_unless_allowed() {
+        let short = "DELETE FROM frame_events WHERE frame_idx >= 3";
+        // Sampled less often: these frames were read, but the model didn't run on them.
+        let sparse = "UPDATE frame_events SET latency_ms = NULL WHERE frame_idx % 2 = 1;
+                      DELETE FROM vlm_events WHERE frame_start_idx % 2 = 1";
+        for (sql, frames) in [(short, "7 frames"), (sparse, "5 frames")] {
+            for (base, cand) in [("", sql), (sql, "")] {
+                let report = diff_after_sql(base, cand);
+                assert!(report.warnings.iter().any(|w| w.contains(frames)), "{:?}", report.warnings);
+                assert_eq!(failed_check(&report, DROP_RULE), ["same_frames"]);
+                assert!(gate(&report, &format!("{DROP_RULE}\nallow_frame_mismatch = true")));
+            }
+        }
+    }
+
+    #[test]
+    fn dropped_and_failed_frames_are_not_a_frame_mismatch() {
+        // Their own rules cover these.
+        let dropped = "UPDATE frame_events SET dropped = true WHERE frame_idx < 4";
+        assert!(gate(&diff_after_sql("", dropped), DROP_RULE));
+        let rules = format!("{DROP_RULE}\nerror_rate_max = 0.2");
+        assert!(gate(&diff_after_sql("", ONE_FAILED_FRAME), &rules));
+    }
+
     #[test]
     fn run_files_from_older_versions_still_open() {
         let old = "
@@ -1806,6 +1905,14 @@ mod tests {
         assert!(check.passed && check.within_noise && check.actual.unwrap() > 15.0, "{check:?}");
         let check = latency_check(&diff_repeated(&[100.0, 101.0, 102.0], &[120.0, 121.0, 122.0]));
         assert!(!check.passed && !check.within_noise, "{check:?}");
+    }
+
+    #[test]
+    fn noise_does_not_excuse_more_than_twice_the_limit() {
+        // About 46% slower against a limit of 15%.
+        let report = diff_repeated(&[100.0, 102.0, 98.0], &[125.0, 130.0, 190.0]);
+        let check = latency_check(&report);
+        assert!(!check.passed && check.within_noise, "{check:?}");
     }
 
     #[test]
