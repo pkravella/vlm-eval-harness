@@ -1,8 +1,8 @@
 use crate::schema::{Detection, FrameError, FrameEvent, RunMeta, VlmEvent, WindowMetric};
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use crossbeam_channel::{Sender, bounded};
 use duckdb::types::ValueRef;
-use duckdb::{Connection, params};
+use duckdb::{AccessMode, Config, Connection, params};
 use serde::Serialize;
 use std::path::Path;
 use std::thread::{self, JoinHandle};
@@ -102,6 +102,8 @@ enum StoreMsg {
     VlmEvents(Vec<VlmEvent>),
     WindowMetrics(Vec<WindowMetric>),
     FrameError(FrameError),
+    /// Reply once everything before this is dealt with.
+    Sync(Sender<()>),
     /// Mark the run complete once everything is written.
     Complete,
     FlushAndClose,
@@ -171,6 +173,13 @@ impl StoreWriter {
 
     pub fn write_frame_error(&self, err: FrameError) -> Result<()> {
         self.send(StoreMsg::FrameError(err))
+    }
+
+    /// Waits until the writer has nothing left to do. Partly filled batches stay in memory.
+    pub fn wait_until_idle(&self) -> Result<()> {
+        let (done, idle) = bounded(1);
+        self.send(StoreMsg::Sync(done))?;
+        idle.recv().context("duckdb writer thread disconnected")
     }
 
     /// Writes everything out and marks the run complete. Dropping the writer instead leaves the
@@ -259,6 +268,9 @@ fn writer_loop(mut conn: Connection, rx: crossbeam_channel::Receiver<StoreMsg>) 
                     params![e.run_id, e.frame_idx as i64, e.stream_ts_ms, e.message],
                 )?;
             }
+            StoreMsg::Sync(done) => {
+                let _ = done.send(());
+            }
             StoreMsg::Complete => complete = true,
             StoreMsg::FlushAndClose => break,
         }
@@ -284,13 +296,12 @@ fn flush_batches(
 
     let tx = conn.transaction()?;
 
+    // Appenders are much faster than INSERT. They fill columns in order, which is safe for these
+    // two tables because no version has added columns to them.
     if !frames.is_empty() {
-        let mut stmt = tx.prepare(
-            "INSERT INTO frame_events (run_id, frame_idx, stream_ts_ms, start_ts_ms, end_ts_ms, latency_ms, dropped, deadline_missed)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-        )?;
+        let mut rows = tx.appender("frame_events")?;
         for f in frames.drain(..) {
-            stmt.execute(params![
+            rows.append_row(params![
                 f.run_id,
                 f.frame_idx as i64,
                 f.stream_ts_ms,
@@ -301,15 +312,13 @@ fn flush_batches(
                 f.deadline_missed,
             ])?;
         }
+        rows.flush()?;
     }
 
     if !dets.is_empty() {
-        let mut stmt = tx.prepare(
-            "INSERT INTO detections (run_id, frame_idx, stream_ts_ms, track_id, class_id, class_name, score, x1, y1, x2, y2)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
-        )?;
+        let mut rows = tx.appender("detections")?;
         for d in dets.drain(..) {
-            stmt.execute(params![
+            rows.append_row(params![
                 d.run_id,
                 d.frame_idx as i64,
                 d.stream_ts_ms,
@@ -323,6 +332,7 @@ fn flush_batches(
                 d.y2,
             ])?;
         }
+        rows.flush()?;
     }
 
     if !vlms.is_empty() {
@@ -410,9 +420,18 @@ pub struct QueryTable {
     pub rows: Vec<Vec<String>>,
 }
 
+/// Opens an existing run file. Plain `Connection::open` would create a missing one.
+pub(crate) fn open_read_only(path: &Path) -> Result<Connection> {
+    if !path.exists() {
+        bail!("run file not found: {}", path.display());
+    }
+    let config = Config::default().access_mode(AccessMode::ReadOnly)?;
+    Connection::open_with_flags(path, config)
+        .with_context(|| format!("failed to open duckdb file {}", path.display()))
+}
+
 pub fn run_query(db_path: &Path, sql: &str) -> Result<QueryTable> {
-    let conn = Connection::open(db_path)
-        .with_context(|| format!("failed to open duckdb file {}", db_path.display()))?;
+    let conn = open_read_only(db_path)?;
     let mut stmt = conn.prepare(sql)?;
     let mut rows_iter = stmt.query([])?;
 
@@ -460,5 +479,36 @@ fn format_value_ref(v: ValueRef<'_>) -> String {
         ValueRef::Text(bytes) => String::from_utf8_lossy(bytes).into_owned(),
         ValueRef::Blob(bytes) => format!("<blob {}B>", bytes.len()),
         other => format!("{other:?}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use uuid::Uuid;
+
+    #[test]
+    fn a_missing_file_is_an_error_and_is_not_created() {
+        let path = std::env::temp_dir().join(format!("streamdiff-{}.duckdb", Uuid::new_v4()));
+        let result = run_query(&path, "SELECT 1");
+        let created = path.exists();
+        let _ = std::fs::remove_file(&path);
+        assert!(!created);
+        let err = format!("{:#}", result.unwrap_err());
+        assert!(err.contains(path.to_str().unwrap()), "{err}");
+    }
+
+    #[test]
+    fn queries_cannot_change_a_run_file() {
+        let path = std::env::temp_dir().join(format!("streamdiff-{}.duckdb", Uuid::new_v4()));
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch("CREATE TABLE t AS SELECT 7 AS n").unwrap();
+        drop(conn);
+        let deleted = run_query(&path, "DELETE FROM t");
+        let left = run_query(&path, "SELECT n FROM t").unwrap().rows;
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(left, [["7"]]);
+        let err = format!("{:#}", deleted.unwrap_err());
+        assert!(err.contains("read-only"), "{err}");
     }
 }

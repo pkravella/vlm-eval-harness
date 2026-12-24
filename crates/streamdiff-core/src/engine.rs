@@ -1,5 +1,5 @@
 use crate::clock::{ClockController, FrameAction};
-use crate::config::EvalConfig;
+use crate::config::{ClockMode, EvalConfig};
 use crate::runner::{Runner, build_runner};
 use crate::schema::{FrameError, FrameEvent, RunMeta, WindowMetric};
 use crate::store::{StoreWriter, latest_run};
@@ -150,6 +150,10 @@ pub(crate) fn run_loop(
         let acc = windows.entry(win_idx).or_default();
         acc.total += 1;
 
+        // Saving results uses CPU that the model needs. A realtime run can't stop to wait for it.
+        if cfg.clock_mode == ClockMode::Deterministic {
+            store.wait_until_idle()?;
+        }
         match clock.begin_frame(clock_ts_ms) {
             FrameAction::Drop { observed_ts_ms } => {
                 frames_dropped += 1;
@@ -335,7 +339,7 @@ pub fn percentile(values: &[f64], p: f64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{ClockMode, ModelConfig, RunnerConfig};
+    use crate::config::{ModelConfig, RunnerConfig};
     use crate::diff::{DiffReport, compute_diff};
     use crate::runner::RunnerOutput;
     use crate::video::{Frame, VideoMeta};
@@ -535,6 +539,49 @@ mod tests {
         cfg.warmup_frames = 1;
         let (summary, _) = run_fake(&cfg, &mut FailingRunner(vec![0]));
         assert!(summary.unwrap_err().to_string().contains("boom 0"));
+    }
+
+    /// Copies the run file on frame 64, when the first batch of 64 frames should be saved.
+    struct CopyingRunner {
+        db: std::path::PathBuf,
+        copy: std::path::PathBuf,
+    }
+
+    impl Runner for CopyingRunner {
+        fn runtime_name(&self) -> &'static str {
+            "copying"
+        }
+
+        fn run_frame(&mut self, _run_id: &str, frame: &Frame) -> Result<RunnerOutput> {
+            if frame.index == 64 {
+                for ext in ["duckdb", "duckdb.wal"] {
+                    let from = self.db.with_extension(ext);
+                    if from.exists() {
+                        std::fs::copy(from, self.copy.with_extension(ext))?;
+                    }
+                }
+            }
+            Ok(RunnerOutput::default())
+        }
+    }
+
+    #[test]
+    fn earlier_results_are_saved_before_a_frame_is_timed() {
+        // Otherwise the writer competes with the model for the CPU.
+        let path = || std::env::temp_dir().join(format!("streamdiff-{}.duckdb", Uuid::new_v4()));
+        let (db, copy) = (path(), path());
+        let mut runner = CopyingRunner { db: db.clone(), copy: copy.clone() };
+        let mut source = FakeSource { frames: 65, ..fake_source() };
+        run_loop(&test_config(), &mut source, &mut runner, &db, false).unwrap();
+
+        let saved: i64 = duckdb::Connection::open(&copy)
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM frame_events", [], |r| r.get(0))
+            .unwrap();
+        for p in [db, copy.clone(), copy.with_extension("duckdb.wal")] {
+            let _ = std::fs::remove_file(p);
+        }
+        assert_eq!(saved, 64);
     }
 
     #[test]

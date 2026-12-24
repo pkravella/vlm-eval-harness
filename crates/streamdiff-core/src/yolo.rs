@@ -5,6 +5,7 @@ use crate::video::Frame;
 use anyhow::{Context, Result, bail};
 use ort::environment::Environment;
 use ort::session::Session;
+use ort::session::builder::SessionBuilder;
 use ort::value::Tensor;
 use std::fs;
 use std::path::Path;
@@ -73,10 +74,8 @@ impl OnnxYoloRunner {
             None => Vec::new(),
         };
 
-        let (env, runtime_label) = ort_env()?;
-        let mut builder =
-            Session::builder(&env).map_err(|e| anyhow::anyhow!("ort session builder: {e}"))?;
-        let session = builder
+        let (accelerator, runtime_label) = accelerator();
+        let session = session_builder(accelerator)?
             .commit_from_file(&opts.model_path)
             .map_err(|e| anyhow::anyhow!("failed to load ONNX model {}: {e}", opts.model_path))?;
 
@@ -174,50 +173,45 @@ impl Runner for OnnxYoloRunner {
 }
 
 /// ONNX Runtime allows one environment per process, so repeated runs share it.
-fn ort_env() -> Result<(Environment, &'static str)> {
-    static SHARED: Mutex<Option<(Environment, &'static str)>> = Mutex::new(None);
+fn ort_env() -> Result<Environment> {
+    static SHARED: Mutex<Option<Environment>> = Mutex::new(None);
     let mut shared = SHARED.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(env) = &*shared {
         return Ok(env.clone());
     }
-    Ok(shared.insert(init_ort_env()?).clone())
+    let env = ort::init()
+        .build()
+        .map_err(|e| anyhow::anyhow!("failed to start ONNX Runtime: {e}"))?;
+    Ok(shared.insert(env).clone())
 }
 
-fn init_ort_env() -> Result<(Environment, &'static str)> {
+/// Turns on an accelerator for a session.
+type Accelerator = fn(&mut SessionBuilder) -> ort::Result<()>;
+
+/// The accelerator this build uses, if any, and the runtime name to record.
+#[allow(unreachable_code)]
+fn accelerator() -> (Option<Accelerator>, &'static str) {
+    #[cfg(any(feature = "tensorrt", feature = "cuda", feature = "coreml"))]
+    use ort::ep::ExecutionProvider;
+
     #[cfg(feature = "tensorrt")]
-    {
-        let env = ort::init()
-            .with_execution_providers([ort::ep::TensorRT::default().build()])
-            .build()
-            .map_err(|e| anyhow::anyhow!("failed to init ort with TensorRT: {e}"))?;
-        return Ok((env, "ort-tensorrt"));
-    }
+    return (Some(|b| ort::ep::TensorRT::default().register(b)), "ort-tensorrt");
+    #[cfg(feature = "cuda")]
+    return (Some(|b| ort::ep::CUDA::default().register(b)), "ort-cuda");
+    #[cfg(feature = "coreml")]
+    return (Some(|b| ort::ep::CoreML::default().register(b)), "ort-coreml");
+    (None, "ort-cpu")
+}
 
-    #[cfg(all(feature = "cuda", not(feature = "tensorrt")))]
-    {
-        let env = ort::init()
-            .with_execution_providers([ort::ep::CUDA::default().build()])
-            .build()
-            .map_err(|e| anyhow::anyhow!("failed to init ort with CUDA: {e}"))?;
-        return Ok((env, "ort-cuda"));
+fn session_builder(accelerator: Option<Accelerator>) -> Result<SessionBuilder> {
+    let mut builder =
+        Session::builder(&ort_env()?).map_err(|e| anyhow::anyhow!("ort session builder: {e}"))?;
+    if let Some(enable) = accelerator {
+        // Falling back to the CPU would record CPU timings under the accelerator's name.
+        enable(&mut builder)
+            .map_err(|e| anyhow::anyhow!("this build's accelerator failed to load: {e}"))?;
     }
-
-    #[cfg(all(feature = "coreml", not(feature = "cuda"), not(feature = "tensorrt")))]
-    {
-        let env = ort::init()
-            .with_execution_providers([ort::ep::CoreML::default().build()])
-            .build()
-            .map_err(|e| anyhow::anyhow!("failed to init ort with CoreML: {e}"))?;
-        return Ok((env, "ort-coreml"));
-    }
-
-    #[cfg(not(any(feature = "coreml", feature = "cuda", feature = "tensorrt")))]
-    {
-        let env = ort::init()
-            .build()
-            .map_err(|e| anyhow::anyhow!("failed to init ort CPU runtime: {e}"))?;
-        Ok((env, "ort-cpu"))
-    }
+    Ok(builder)
 }
 
 fn load_labels(path: &Path) -> Result<Vec<String>> {
@@ -526,6 +520,13 @@ mod tests {
         assert_eq!(out[0].class_id, 3);
         assert!((out[0].x1 - 5.0).abs() < 1e-4);
         assert!((out[0].x2 - 55.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn an_accelerator_that_fails_to_load_is_an_error() {
+        let result = session_builder(Some(|_| Err(ort::Error::new("driver not found"))));
+        let err = result.err().expect("fell back to the CPU").to_string();
+        assert!(err.contains("driver not found"), "{err}");
     }
 
     #[test]

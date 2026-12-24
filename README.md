@@ -56,7 +56,7 @@ cargo run -- diff baseline.duckdb candidate.duckdb --ignore-vlm-field summary
 # Only compare the classes you care about (repeatable, also works with gate)
 cargo run -- diff baseline.duckdb candidate.duckdb --det-class person --det-class car
 
-# Run ad-hoc SQL against any run file
+# Run ad-hoc SQL against any run file (read-only)
 cargo run -- query candidate.duckdb "SELECT COUNT(*), AVG(latency_ms) FROM frame_events"
 ```
 
@@ -119,7 +119,7 @@ cargo run -- diff baseline.duckdb candidate.duckdb --labels gt.txt
 
 ## Try it with a real model
 
-- **YOLO:** export an ONNX model and point [`examples/yolo_eval.toml`](examples/yolo_eval.toml) at it. Build with `--features coreml`, `cuda` or `tensorrt` for hardware acceleration.
+- **YOLO:** export an ONNX model and point [`examples/yolo_eval.toml`](examples/yolo_eval.toml) at it. Build with `--features coreml`, `cuda` or `tensorrt` for hardware acceleration. The run stops if the accelerator can't load. Layers it doesn't support still run on the CPU, so check that it's actually faster for your model.
 - **VLM:** start an OpenAI-compatible server and set its address in [`examples/vlm_eval.toml`](examples/vlm_eval.toml).
 
 ## Use your own model
