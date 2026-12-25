@@ -1,6 +1,7 @@
 use crate::answers::{
     AnswerReport, Answers, Reply, TEXT_FIELD, VlmMatch, covers, flatten_json, score_answers,
 };
+use crate::average_precision::AveragePrecision;
 use crate::clips::{ClipDiff, compute_set_diff};
 use crate::config::{ClockMode, GateThresholds};
 use crate::detection_diff::{DetectedBox, DetectionAgreement, FrameDetections, compare_detections};
@@ -652,6 +653,22 @@ impl DiffReport {
                 self.deltas.push(metric_delta(name, b, c));
             }
         }
+        let (base, cand) = (&baseline.average_precision, &candidate.average_precision);
+        if base.is_some() || cand.is_some() {
+            let each =
+                |value: fn(&AveragePrecision) -> f64| (base.as_ref().map(value), cand.as_ref().map(value));
+            for (name, (b, c)) in [("map50", each(|a| a.map50)), ("map50_95", each(|a| a.map50_95))] {
+                self.deltas.push(metric_delta(name, b, c));
+            }
+            let threshold = |run: &RunStats| run.config["runner"]["conf_threshold"].as_f64();
+            if let (Some(b), Some(c)) = (threshold(&self.baseline), threshold(&self.candidate))
+                && b != c
+            {
+                self.warnings.push(format!(
+                    "conf_threshold mismatch: baseline={b} candidate={c}, so map50 and map50_95 aren't comparable; the higher one leaves out more detections"
+                ));
+            }
+        }
         let (base, cand) = (&baseline.tracking, &candidate.tracking);
         if base.is_some() || cand.is_some() {
             let each = |value: fn(&TrackAccuracy) -> f64| (base.as_ref().map(value), cand.as_ref().map(value));
@@ -829,6 +846,10 @@ pub fn evaluate_gate(report: &DiffReport, thresholds: &GateThresholds) -> GateRe
         thresholds.precision_min,
         thresholds.recall_decrease_max,
         thresholds.precision_decrease_max,
+        thresholds.map50_min,
+        thresholds.map50_decrease_max,
+        thresholds.map50_95_min,
+        thresholds.map50_95_decrease_max,
         thresholds.idf1_min,
         thresholds.idf1_decrease_max,
         thresholds.id_switches_increase_max,
@@ -850,6 +871,12 @@ pub fn evaluate_gate(report: &DiffReport, thresholds: &GateThresholds) -> GateRe
     let increase = |value: fn(&TrackAccuracy) -> f64| {
         tracking(|a| &a.baseline, value).zip(tracking(|a| &a.candidate, value)).map(|(b, c)| c - b)
     };
+    let ap = |run: fn(&AccuracyReport) -> &Accuracy, value: fn(&AveragePrecision) -> f64| {
+        report.accuracy.as_ref().and_then(|a| run(a).average_precision.as_ref()).map(value)
+    };
+    let ap_decrease = |value: fn(&AveragePrecision) -> f64| {
+        ap(|a| &a.baseline, value).zip(ap(|a| &a.candidate, value)).map(|(b, c)| b - c)
+    };
     let has_latency_rule = thresholds.latency_p95_pct_increase.is_some()
         || thresholds.deadline_miss_rate_max.is_some()
         || thresholds.vlm_ttft_p95_ms_max.is_some();
@@ -858,6 +885,10 @@ pub fn evaluate_gate(report: &DiffReport, thresholds: &GateThresholds) -> GateRe
         thresholds.precision_min,
         thresholds.recall_decrease_max,
         thresholds.precision_decrease_max,
+        thresholds.map50_min,
+        thresholds.map50_decrease_max,
+        thresholds.map50_95_min,
+        thresholds.map50_95_decrease_max,
         thresholds.idf1_min,
         thresholds.idf1_decrease_max,
         thresholds.id_switches_increase_max,
@@ -941,6 +972,14 @@ pub fn evaluate_gate(report: &DiffReport, thresholds: &GateThresholds) -> GateRe
             "precision_decrease_max",
             thresholds.precision_decrease_max,
             precision.0.zip(precision.1).map(|(b, c)| b - c),
+        ),
+        at_least("map50_min", thresholds.map50_min, ap(|a| &a.candidate, |a| a.map50)),
+        at_most("map50_decrease_max", thresholds.map50_decrease_max, ap_decrease(|a| a.map50)),
+        at_least("map50_95_min", thresholds.map50_95_min, ap(|a| &a.candidate, |a| a.map50_95)),
+        at_most(
+            "map50_95_decrease_max",
+            thresholds.map50_95_decrease_max,
+            ap_decrease(|a| a.map50_95),
         ),
         at_least("idf1_min", thresholds.idf1_min, tracking(|a| &a.candidate, |t| t.idf1)),
         at_most("idf1_decrease_max", thresholds.idf1_decrease_max, increase(|t| t.idf1).map(|d| 0.0 - d)),
@@ -1526,7 +1565,7 @@ fn load_frame_detections(
     run_id: &str,
 ) -> Result<BTreeMap<i64, FrameDetections>> {
     let mut stmt = conn.prepare(
-        "SELECT f.frame_idx, f.stream_ts_ms, d.class_name, d.x1, d.y1, d.x2, d.y2, d.track_id
+        "SELECT f.frame_idx, f.stream_ts_ms, d.class_name, d.x1, d.y1, d.x2, d.y2, d.track_id, d.score
          FROM frame_events f
          LEFT JOIN detections d
            ON f.run_id = d.run_id AND f.frame_idx = d.frame_idx
@@ -1543,6 +1582,7 @@ fn load_frame_detections(
                 class_name,
                 xyxy: [r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?],
                 track_id: r.get(7)?,
+                score: r.get(8)?,
             });
         }
     }
@@ -2473,6 +2513,48 @@ mod tests {
             assert!(gate(&report, &format!("{rule} = 0.5")));
             assert_eq!(failed_check(&report, &format!("{rule} = 0.1")), [rule]);
         }
+    }
+
+    #[test]
+    fn average_precision_reaches_the_report_and_the_gate() {
+        // Both find the first two people and invent the other two. Only the scores differ.
+        let xs = [0.0, 10.0, 500.0, 500.0];
+        let run = |score: &str, threshold: f64| {
+            let db = TempDb::with_boxes("person", &xs);
+            let sql = format!(
+                "UPDATE detections SET score = {score};
+                 UPDATE runs SET config_json = '{{\"runner\": {{\"conf_threshold\": {threshold}}}}}'"
+            );
+            Connection::open(&db.0).unwrap().execute_batch(&sql).unwrap();
+            db
+        };
+        let labels = person_labels(&[0.0, 10.0, 20.0, 30.0]);
+        let good = run("0.9 - frame_idx * 0.1", 0.25);
+        let bad = run("0.1 + frame_idx * 0.1", 0.25);
+        let report = diff_labeled(&good, &bad, &labels);
+        let acc = report.accuracy.as_ref().unwrap();
+        assert_eq!(acc.baseline.recall, acc.candidate.recall);
+        // Half the objects are found, so 51 of 101 recall levels count.
+        let half = 51.0 / 101.0;
+        let [b, c] = [&acc.baseline, &acc.candidate].map(|a| a.average_precision.as_ref().unwrap().map50);
+        assert!((b - half).abs() < 1e-9 && (c - half / 2.0).abs() < 1e-9, "{b} {c}");
+        assert!(!report.warnings.iter().any(|w| w.contains("conf_threshold")));
+        for (rule, pass, fail) in [
+            ("map50_min", 0.25, 0.26),
+            ("map50_decrease_max", 0.26, 0.25),
+            ("map50_95_min", 0.25, 0.26),
+            ("map50_95_decrease_max", 0.26, 0.25),
+        ] {
+            assert!(gate(&report, &format!("{rule} = {pass}")), "{rule}");
+            assert_eq!(failed_check(&report, &format!("{rule} = {fail}")), [rule]);
+        }
+
+        // A custom model that doesn't report scores has 1.0 everywhere.
+        let report = diff_labeled(&good, &run("1.0", 0.5), &labels);
+        for rule in ["map50_min = 0.0", "map50_decrease_max = 1.0", "map50_95_min = 0.0", "map50_95_decrease_max = 1.0"] {
+            assert_eq!(failed_check(&report, rule), [rule.split(' ').next().unwrap()]);
+        }
+        assert!(report.warnings.iter().any(|w| w.contains("conf_threshold mismatch")), "{:?}", report.warnings);
     }
 
     #[test]

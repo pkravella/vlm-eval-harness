@@ -278,7 +278,8 @@ fn nothing_to_check(rule: &str, diff: &DiffReport) -> bool {
         "track_frag_rate_increase" => {
             compared && diff.baseline.unique_tracks == 0 && diff.candidate.unique_tracks == 0
         }
-        "recall_min" | "recall_decrease_max" | "id_switches_increase_max" => no_labeled_objects,
+        "recall_min" | "recall_decrease_max" | "id_switches_increase_max" | "map50_min"
+        | "map50_decrease_max" | "map50_95_min" | "map50_95_decrease_max" => no_labeled_objects,
         // If only the candidate found something here, it's wrong, so that has to fail.
         "precision_min" | "precision_decrease_max" | "idf1_min" | "idf1_decrease_max" => {
             no_labeled_objects
@@ -630,6 +631,27 @@ mod tests {
             let failed: Vec<_> = failures(&result).into_iter().flat_map(|(_, rules)| rules).collect();
             assert_eq!(failed, expected);
         }
+    }
+
+    #[test]
+    fn average_precision_rules_skip_a_clip_without_labeled_objects() {
+        const RULES: &str = "map50_min = 0.9\nmap50_decrease_max = 0.0\nmap50_95_min = 0.9";
+        let runs = || [run("busy", Some(0.0)), run("empty", None)];
+        let (dir, _) = compare(&["busy", "empty"], &runs(), &runs());
+        let (a, b) = (dir.0.join("a"), dir.0.join("b"));
+        let passes = |objects: Option<f32>| {
+            let mut set = diff(&dir).unwrap();
+            let all = [("busy", Some(0.0)), ("empty", objects)].map(|(n, x)| (n.to_string(), labels(x, 0)));
+            set.add_labels(&a, &b, &all.into()).unwrap();
+            gate(&set, RULES).passed
+        };
+        assert!(!passes(None), "every score is the same, so no clip has data");
+        for db in [&a, &b] {
+            let sql = "UPDATE detections SET score = 0.9 - frame_idx * 0.1";
+            Connection::open(db).unwrap().execute_batch(sql).unwrap();
+        }
+        assert!(passes(None));
+        assert!(!passes(Some(0.0)), "both runs missed what's there");
     }
 
     #[test]

@@ -1,5 +1,8 @@
 //! Scores detections against labeled ground truth.
 
+use crate::average_precision::{
+    ApFrame, AveragePrecision, ClassAp, ObjectKind, average_precision, share_inside,
+};
 use crate::detection_diff::{
     DetectedBox, DetectionAgreement, FrameDetections, MATCH_IOU, compare_detections, match_boxes,
 };
@@ -64,6 +67,8 @@ pub struct Accuracy {
     pub matches: DetectionAgreement,
     /// `None` unless both the run and the labels have track IDs.
     pub tracking: Option<TrackAccuracy>,
+    /// `None` if nothing is labeled or the run has no real confidence scores.
+    pub average_precision: Option<AveragePrecision>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -72,6 +77,8 @@ pub struct ClassAccuracy {
     pub labeled: u64,
     pub recall: Option<f64>,
     pub precision: Option<f64>,
+    /// `None` if the class isn't labeled in these frames.
+    pub average_precision: Option<ClassAp>,
 }
 
 impl Labels {
@@ -133,6 +140,8 @@ impl Labels {
     ) -> Accuracy {
         let mut truth = BTreeMap::new();
         let mut found = BTreeMap::new();
+        let mut ranked: BTreeMap<String, Vec<ApFrame>> =
+            self.classes.iter().map(|c| (c.clone(), Vec::new())).collect();
         for (&idx, frame) in &self.frames {
             let Some(dets) = detections.get(&idx) else {
                 continue;
@@ -157,6 +166,7 @@ impl Labels {
                             class_name: b.class_name.clone(),
                             xyxy: scaled(b),
                             track_id: b.track_id,
+                            score: 1.0,
                         });
                     }
                     Ignore::No => {}
@@ -170,6 +180,21 @@ impl Labels {
                 .filter(|b| self.classes.contains(&b.class_name))
                 .cloned()
                 .collect();
+            for (class_name, frames) in &mut ranked {
+                let labeled = objects
+                    .iter()
+                    .filter(|o| o.class_name == *class_name)
+                    .map(|o| (o.xyxy, ObjectKind::Object));
+                let unscored = ignored.iter().filter_map(|&(kind, name, area)| match kind {
+                    Ignore::Crowd => (name == class_name).then_some((area, ObjectKind::Crowd)),
+                    _ => Some((area, ObjectKind::Ignored)),
+                });
+                let detected = boxes.iter().filter(|b| b.class_name == *class_name);
+                frames.push(ApFrame {
+                    objects: labeled.chain(unscored).collect(),
+                    detections: detected.map(|b| (b.xyxy, b.score)).collect(),
+                });
+            }
             if !ignored.is_empty() {
                 // Real objects get first pick; only leftover detections can be ignored.
                 let mut keep = vec![false; boxes.len()];
@@ -195,6 +220,8 @@ impl Labels {
 
         let matches = compare_detections(&truth, &found);
         let ratio = |part: u64, rest: u64| (part + rest > 0).then(|| part as f64 / (part + rest) as f64);
+        let (average_precision, class_ap) = average_precision(&ranked).unzip();
+        let class_ap = class_ap.unwrap_or_default();
         Accuracy {
             recall: ratio(matches.matched, matches.missed),
             precision: ratio(matches.matched, matches.extra),
@@ -206,20 +233,14 @@ impl Labels {
                     labeled: c.matched + c.missed,
                     recall: ratio(c.matched, c.missed),
                     precision: ratio(c.matched, c.extra),
+                    average_precision: class_ap.get(&c.class_name).copied(),
                 })
                 .collect(),
             matches,
             tracking: score_tracks(&truth, &found),
+            average_precision,
         }
     }
-}
-
-/// Share of `inner`'s area that lies inside `outer`.
-fn share_inside(inner: [f32; 4], outer: [f32; 4]) -> f32 {
-    let w = (inner[2].min(outer[2]) - inner[0].max(outer[0])).max(0.0);
-    let h = (inner[3].min(outer[3]) - inner[1].max(outer[1])).max(0.0);
-    let area = (inner[2] - inner[0]) * (inner[3] - inner[1]);
-    if area > 0.0 { w * h / area } else { 0.0 }
 }
 
 /// `frame,id,x,y,w,h,flag[,class,visibility]`, where flag 0 means "don't score this one".
@@ -509,7 +530,7 @@ mod tests {
     fn dets(boxes: &[(&str, [f32; 4])]) -> BTreeMap<i64, FrameDetections> {
         let boxes = boxes
             .iter()
-            .map(|(name, xyxy)| DetectedBox { class_name: name.to_string(), xyxy: *xyxy, track_id: None })
+            .map(|(name, xyxy)| DetectedBox { class_name: name.to_string(), xyxy: *xyxy, track_id: None, score: 1.0 })
             .collect();
         BTreeMap::from([(0, FrameDetections { stream_ts_ms: 0.0, boxes })])
     }
@@ -567,6 +588,30 @@ mod tests {
         l.frames.get_mut(&0).unwrap().size = Some((200.0, 100.0));
         let quarter = [12.5, 0.0, 15.0, 2.5];
         assert_eq!(l.score(&dets(&[("person", quarter)]), Some(sizes)).recall, Some(1.0));
+    }
+
+    #[test]
+    fn average_precision_uses_scores_and_ignores_what_the_labels_ignore() {
+        let l = labels(&[
+            label("person", A, Ignore::No),
+            label("car", B, Ignore::Object),
+            label("person", [100.0, 0.0, 140.0, 40.0], Ignore::Crowd),
+        ]);
+        let in_crowd = [110.0, 10.0, 120.0, 20.0];
+        let far = [200.0, 0.0, 210.0, 10.0];
+        let run = |scores: [f32; 4]| {
+            let mut d = dets(&[("person", B), ("person", in_crowd), ("person", A), ("person", far)]);
+            for (b, score) in d.get_mut(&0).unwrap().boxes.iter_mut().zip(scores) {
+                b.score = score;
+            }
+            l.score(&d, None)
+        };
+        let a = run([0.9, 0.8, 0.7, 0.1]);
+        assert_eq!(a.average_precision.unwrap().map50, 1.0);
+        assert_eq!(a.classes[0].average_precision.unwrap().ap50, 1.0);
+        assert_eq!(run([0.9, 0.8, 0.1, 0.7]).average_precision.unwrap().map50, 0.5);
+        // Recall and precision can't tell those two apart, and equal scores rank nothing.
+        assert!(run([1.0; 4]).average_precision.is_none());
     }
 
     #[test]

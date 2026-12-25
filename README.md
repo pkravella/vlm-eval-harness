@@ -17,7 +17,7 @@ Implemented:
 - Background DuckDB writer thread with normalized `runs`, `frame_events`, `detections`, `vlm_events`, `frame_errors`, and `window_metrics` tables
 - YOLO ONNX runner (`onnx_yolo`) via `ort` with aspect-preserving letterboxing, `[1, 4+C, N]` and end-to-end `[1, N, 6]` decoding, class-aware NMS, optional `labels_path`, and a built-in ByteTrack-style two-stage IoU tracker (`coreml` / `cuda` / `tensorrt` Cargo feature flags)
 - OpenAI-compatible local VLM runner (`openai_vlm`): JPEG base64 frame encoding, SSE streaming for true TTFT measurement, non-streaming fallback, canonical JSON extraction (including from ` ```json ` fences or surrounding text), and optional bearer token via `api_key_env`
-- Recall and precision against MOTChallenge or COCO labels
+- Recall, precision and average precision against MOTChallenge or COCO labels
 - Tracking accuracy (IDF1 and ID switches) against labels with track IDs
 - VLM accuracy against expected answers
 - Sets of clips, compared and gated clip by clip
@@ -148,7 +148,28 @@ cargo run --release -- diff baseline.duckdb candidate.duckdb --labels gt.txt
 - If the labels and the model use different names, map them: `--label-class pedestrian=person`.
 - MOT frames count from 1 and COCO `frame_id` from 0. Use `--labels-start` if yours differ. COCO files without `frame_id` need it, and take frame numbers from file names.
 - MOT rows flagged 0, MOT distractor classes and COCO `iscrowd` areas count neither for nor against a model. An `iscrowd` area only covers detections of its own class.
-- Scores depend on the model's confidence threshold, so compare models at the thresholds you'd use in production.
+- Recall and precision depend on the model's confidence threshold, so compare models at the thresholds you'd use in production. Average precision doesn't, as long as the threshold is very low.
+
+### Average precision
+
+Recall and precision can make a model look worse only because its threshold is set differently. Average precision (AP) uses the confidence scores to rate a model over all thresholds. `--labels` reports it as:
+
+- **`map50`**: AP at IoU >= 0.5, averaged over the labeled classes.
+- **`map50_95`**: the average for IoU limits from 0.5 to 0.95, so it also rewards boxes that fit closely.
+
+Both follow COCO's definition, and the gate rules are `map50_min`, `map50_decrease_max`, `map50_95_min` and `map50_95_decrease_max`.
+
+A run only saves detections above its threshold, so AP is too low if the threshold is high. For a full AP, make a separate recording of each model with these settings:
+
+```toml
+conf_threshold = 0.001
+enable_tracking = false # the tracker throws away weak detections it can't match
+```
+
+Don't judge anything else from those runs. All the extra detections lower precision and agreement, and add to latency. `diff` shows how low each run's scores go, and warns if the two thresholds differ.
+
+- A custom model has to send a `score` with each detection. If all of a run's scores are the same, it gets no AP.
+- In a set of clips, each clip gets its own AP and `diff` averages them. That isn't the same as one AP over all the frames, which is what COCO reports for a dataset.
 
 ### Scoring tracking
 

@@ -208,6 +208,11 @@ pub struct GateThresholds {
     pub precision_min: Option<f64>,
     pub recall_decrease_max: Option<f64>,
     pub precision_decrease_max: Option<f64>,
+    /// These need labels and confidence scores.
+    pub map50_min: Option<f64>,
+    pub map50_decrease_max: Option<f64>,
+    pub map50_95_min: Option<f64>,
+    pub map50_95_decrease_max: Option<f64>,
     /// These three need labels with track IDs. The last is a number of switches per video.
     pub idf1_min: Option<f64>,
     pub idf1_decrease_max: Option<f64>,
@@ -243,11 +248,15 @@ impl GateThresholds {
             ("compared_frames_min", self.compared_frames_min, 0.0),
             ("recall_min", self.recall_min, 0.0),
             ("precision_min", self.precision_min, 0.0),
+            ("map50_min", self.map50_min, 0.0),
+            ("map50_95_min", self.map50_95_min, 0.0),
             ("idf1_min", self.idf1_min, 0.0),
             ("answer_accuracy_min", self.answer_accuracy_min, 0.0),
             // A negative decrease asks for an improvement.
             ("recall_decrease_max", self.recall_decrease_max, -1.0),
             ("precision_decrease_max", self.precision_decrease_max, -1.0),
+            ("map50_decrease_max", self.map50_decrease_max, -1.0),
+            ("map50_95_decrease_max", self.map50_95_decrease_max, -1.0),
             ("idf1_decrease_max", self.idf1_decrease_max, -1.0),
             ("answer_accuracy_decrease_max", self.answer_accuracy_decrease_max, -1.0),
         ] {
@@ -416,6 +425,10 @@ mod tests {
             "precision_min = 80",
             "recall_decrease_max = 2",
             "precision_decrease_max = 2",
+            "map50_min = 80",
+            "map50_95_min = 80",
+            "map50_decrease_max = 2",
+            "map50_95_decrease_max = 2",
             "idf1_min = 80",
             "idf1_decrease_max = 2",
             "id_switches_increase_max = inf",
