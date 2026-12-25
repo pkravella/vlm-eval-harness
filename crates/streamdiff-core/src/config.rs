@@ -135,6 +135,9 @@ pub struct GateThresholds {
     pub vlm_ttft_p95_ms_max: Option<f64>,
     pub vlm_event_agreement_min: Option<f64>,
     pub det_agreement_min: Option<f64>,
+    /// Smallest share of frames that both runs must have processed, rather than dropped or failed
+    /// on. Defaults to 0.9 when a quality rule is set.
+    pub compared_frames_min: Option<f64>,
     /// These four need labels. The `decrease` rules compare with the baseline, in points out of 1.
     pub recall_min: Option<f64>,
     pub precision_min: Option<f64>,
@@ -159,6 +162,7 @@ impl GateThresholds {
             ("error_rate_max", self.error_rate_max, 0.0),
             ("det_agreement_min", self.det_agreement_min, 0.0),
             ("vlm_event_agreement_min", self.vlm_event_agreement_min, 0.0),
+            ("compared_frames_min", self.compared_frames_min, 0.0),
             ("recall_min", self.recall_min, 0.0),
             ("precision_min", self.precision_min, 0.0),
             // A negative decrease asks for an improvement.
@@ -302,6 +306,7 @@ mod tests {
             "deadline_miss_rate_max = 10",
             "error_rate_max = 2.0",
             "det_agreement_min = 90",
+            "compared_frames_min = 90",
             "vlm_event_agreement_min = -0.1",
             "recall_min = 80",
             "precision_min = 80",

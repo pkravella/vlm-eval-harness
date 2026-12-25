@@ -1,4 +1,4 @@
-use crate::config::GateThresholds;
+use crate::config::{ClockMode, GateThresholds};
 use crate::detection_diff::{DetectedBox, DetectionAgreement, FrameDetections, compare_detections};
 use crate::labels::{Accuracy, FrameSizes, Labels};
 use crate::noise::{self, Noise};
@@ -17,6 +17,10 @@ const MAX_CACHE_SHARE_GAP: f64 = 0.1;
 
 /// Noise never excuses a latency increase of more than this many times the limit.
 const MAX_NOISE_EXCUSE: f64 = 2.0;
+
+/// Quality scores need both runs to have processed this share of the frames, unless a rule says
+/// otherwise. A model that drops most frames could otherwise score well on the few it kept.
+const DEFAULT_COMPARED_FRAMES_MIN: f64 = 0.9;
 
 /// One value per repeated run, latest first.
 #[derive(Debug, Clone, Default, Serialize)]
@@ -52,6 +56,7 @@ pub struct RunStats {
     pub model_version: String,
     pub runtime: String,
     pub clock_mode: String,
+    pub deadline_ms: Option<f64>,
     pub video_sha256: String,
     pub hardware_info: String,
     pub frames_total: u64,
@@ -123,6 +128,9 @@ pub struct DiffReport {
     pub worst_windows: Vec<WindowDelta>,
     /// Frames that one run gave its model and the other skipped or never read.
     pub frames_mismatched: u64,
+    /// Share of the frames due for processing that both runs processed, rather than dropped or
+    /// failed on. `None` if no frames were due.
+    pub compared_share: Option<f64>,
 }
 
 /// Both runs scored against labels, on the labeled frames that both processed.
@@ -130,6 +138,8 @@ pub struct DiffReport {
 pub struct AccuracyReport {
     pub frames_labeled: u64,
     pub frames_scored: u64,
+    /// Like `DiffReport::compared_share`, for labeled frames only.
+    pub compared_share: Option<f64>,
     pub baseline: Accuracy,
     pub candidate: Accuracy,
 }
@@ -191,6 +201,14 @@ pub fn compute_diff(
             baseline.clock_mode, candidate.clock_mode
         ));
     }
+    if baseline.deadline_ms != candidate.deadline_ms {
+        let show = |ms: Option<f64>| ms.map_or("unknown".to_string(), |ms| ms.to_string());
+        warnings.push(format!(
+            "deadline_ms mismatch: baseline={} candidate={}, so deadline misses and drops aren't comparable",
+            show(baseline.deadline_ms),
+            show(candidate.deadline_ms)
+        ));
+    }
     if baseline.hardware_info != candidate.hardware_info {
         warnings.push(format!(
             "hardware mismatch: baseline={} candidate={}",
@@ -223,10 +241,9 @@ pub fn compute_diff(
         }
     }
 
-    let frames_mismatched = count_mismatched_frames(
-        &load_frame_use(&base_conn, &baseline.run_id)?,
-        &load_frame_use(&cand_conn, &candidate.run_id)?,
-    );
+    let base_use = load_frame_use(&base_conn, &baseline.run_id)?;
+    let cand_use = load_frame_use(&cand_conn, &candidate.run_id)?;
+    let frames_mismatched = count_mismatched_frames(&base_use, &cand_use);
     if frames_mismatched > 0 {
         warnings.push(format!(
             "the runs covered different frames: {frames_mismatched} frames were used by one run and not the other; check max_frames, warmup_frames and frame sampling"
@@ -239,10 +256,11 @@ pub fn compute_diff(
         &cand_conn,
         &candidate.run_id,
         ignore_vlm_fields,
+        |idx| processed(&base_use, idx) && processed(&cand_use, idx),
     )?;
     if vlm.aligned < baseline.vlm_events_total.max(candidate.vlm_events_total) {
         warnings.push(format!(
-            "only {} VLM events line up by frame (baseline={} candidate={}); agreement covers just those",
+            "only {} VLM events line up by frame (baseline={} candidate={}); frames that both runs processed but only one answered count as disagreements, and other frames are left out",
             vlm.aligned, baseline.vlm_events_total, candidate.vlm_events_total
         ));
     }
@@ -440,6 +458,7 @@ pub fn compute_diff(
         deltas,
         worst_windows,
         frames_mismatched,
+        compared_share: compared_share(&base_use, &cand_use, |_| true),
     })
 }
 
@@ -466,6 +485,11 @@ impl DiffReport {
         base_dets.retain(|idx, _| cand_dets.contains_key(idx));
         cand_dets.retain(|idx, _| base_dets.contains_key(idx));
 
+        let compared_share = compared_share(
+            &load_frame_use(&base_conn, &self.baseline.run_id)?,
+            &load_frame_use(&cand_conn, &self.candidate.run_id)?,
+            |idx| labels.frames.contains_key(&idx),
+        );
         let frames_labeled = labels.frames.len() as u64;
         let baseline = labels.score(&base_dets, base_sizes);
         let candidate = labels.score(&cand_dets, cand_sizes);
@@ -500,6 +524,7 @@ impl DiffReport {
         self.accuracy = Some(AccuracyReport {
             frames_labeled,
             frames_scored,
+            compared_share,
             baseline,
             candidate,
         });
@@ -616,6 +641,7 @@ pub fn evaluate_gate(report: &DiffReport, thresholds: &GateThresholds) -> GateRe
         thresholds.vlm_ttft_p95_ms_max,
         thresholds.vlm_event_agreement_min,
         thresholds.det_agreement_min,
+        thresholds.compared_frames_min,
         thresholds.error_rate_max,
         thresholds.recall_min,
         thresholds.precision_min,
@@ -634,6 +660,23 @@ pub fn evaluate_gate(report: &DiffReport, thresholds: &GateThresholds) -> GateRe
     let has_latency_rule = thresholds.latency_p95_pct_increase.is_some()
         || thresholds.deadline_miss_rate_max.is_some()
         || thresholds.vlm_ttft_p95_ms_max.is_some();
+    let has_label_rule = [
+        thresholds.recall_min,
+        thresholds.precision_min,
+        thresholds.recall_decrease_max,
+        thresholds.precision_decrease_max,
+    ]
+    .iter()
+    .any(Option::is_some);
+    let has_quality_rule = has_label_rule
+        || thresholds.det_agreement_min.is_some()
+        || thresholds.vlm_event_agreement_min.is_some()
+        || thresholds.track_frag_rate_increase.is_some();
+    let compared_limit = thresholds
+        .compared_frames_min
+        .or(has_quality_rule.then_some(DEFAULT_COMPARED_FRAMES_MIN));
+    let labeled_share = report.accuracy.as_ref().filter(|_| has_label_rule).and_then(|a| a.compared_share);
+    let compared_share = report.compared_share.map(|all| all.min(labeled_share.unwrap_or(all)));
     let cache_gap = base
         .vlm_cached_token_share
         .zip(cand.vlm_cached_token_share)
@@ -652,7 +695,9 @@ pub fn evaluate_gate(report: &DiffReport, thresholds: &GateThresholds) -> GateRe
         at_most(
             "drop_rate_max",
             thresholds.drop_rate_max,
-            (cand.frames_total > 0).then_some(cand.drop_rate),
+            // Deterministic runs wait for the model, so their drop rate of 0 means nothing.
+            (cand.frames_total > 0 && cand.clock_mode != ClockMode::Deterministic.as_str())
+                .then_some(cand.drop_rate),
         ),
         at_most(
             "deadline_miss_rate_max",
@@ -681,6 +726,7 @@ pub fn evaluate_gate(report: &DiffReport, thresholds: &GateThresholds) -> GateRe
             thresholds.det_agreement_min,
             report.detection_agreement.agreement,
         ),
+        at_least("compared_frames_min", compared_limit, compared_share),
         at_least("recall_min", thresholds.recall_min, recall.1),
         at_least("precision_min", thresholds.precision_min, precision.1),
         at_most(
@@ -727,6 +773,30 @@ pub fn evaluate_gate(report: &DiffReport, thresholds: &GateThresholds) -> GateRe
         passed: complete,
         within_noise: false,
     });
+    // Realtime latency includes time spent waiting for the model, and only realtime runs drop frames.
+    let same_clock = base.clock_mode == cand.clock_mode;
+    checks.push(GateCheck {
+        rule: "same_clock_mode".to_string(),
+        limit: 1.0,
+        actual: Some(if same_clock { 1.0 } else { 0.0 }),
+        passed: same_clock,
+        within_noise: false,
+    });
+    // In realtime the deadline also decides which frames are dropped, which affects every metric.
+    let realtime = ClockMode::Realtime.as_str();
+    if thresholds.deadline_miss_rate_max.is_some()
+        || base.clock_mode == realtime
+        || cand.clock_mode == realtime
+    {
+        let same = base.deadline_ms == cand.deadline_ms;
+        checks.push(GateCheck {
+            rule: "same_deadline".to_string(),
+            limit: 1.0,
+            actual: Some(if same { 1.0 } else { 0.0 }),
+            passed: same,
+            within_noise: false,
+        });
+    }
     if !thresholds.allow_video_mismatch {
         let same = base.video_sha256 == cand.video_sha256;
         checks.push(GateCheck {
@@ -824,7 +894,8 @@ fn load_group_stats(conn: &Connection, run_ids: &[String]) -> Result<RunStats> {
 }
 
 fn load_run_stats(conn: &Connection, run_id: &str) -> Result<RunStats> {
-    let (run_id, model_name, model_version, runtime, clock_mode, video_sha256, hardware_info): (
+    let (run_id, model_name, model_version, runtime, clock_mode, video_sha256, hardware_info, config): (
+        String,
         String,
         String,
         String,
@@ -833,7 +904,7 @@ fn load_run_stats(conn: &Connection, run_id: &str) -> Result<RunStats> {
         String,
         String,
     ) = conn.query_row(
-        "SELECT run_id, model_name, model_version, runtime, clock_mode, video_sha256, hardware_info
+        "SELECT run_id, model_name, model_version, runtime, clock_mode, video_sha256, hardware_info, config_json
          FROM runs WHERE run_id = ?1",
         [run_id],
         |r| {
@@ -845,9 +916,11 @@ fn load_run_stats(conn: &Connection, run_id: &str) -> Result<RunStats> {
                 r.get(4)?,
                 r.get(5)?,
                 r.get(6)?,
+                r.get(7)?,
             ))
         },
     )?;
+    let config: Value = serde_json::from_str(&config).context("invalid config_json in run file")?;
 
     // Skipped frames have a NULL latency, so COUNT(latency_ms) is the frames that were due.
     let (frames_total, frames_due, frames_dropped, missed_total, p50, p95): (
@@ -943,6 +1016,7 @@ fn load_run_stats(conn: &Connection, run_id: &str) -> Result<RunStats> {
         model_version,
         runtime,
         clock_mode,
+        deadline_ms: config["deadline_ms"].as_f64(),
         video_sha256,
         hardware_info,
         frames_total: frames_total as u64,
@@ -1059,13 +1133,15 @@ struct VlmAgreement {
 }
 
 /// Scores each pair of events on the same frame by the share of JSON fields that match, then
-/// averages over events. Plain-text events score 1 or 0 on the whole text.
+/// averages over events. Plain-text events score 1 or 0 on the whole text. A frame that both runs
+/// processed but only one answered scores 0.
 fn compute_vlm_agreement(
     base_conn: &Connection,
     base_run_id: &str,
     cand_conn: &Connection,
     cand_run_id: &str,
     ignore_fields: &[String],
+    both_processed: impl Fn(i64) -> bool,
 ) -> Result<VlmAgreement> {
     let base_map = load_vlm_event_map(base_conn, base_run_id)?;
     let cand_map = load_vlm_event_map(cand_conn, cand_run_id)?;
@@ -1102,6 +1178,14 @@ fn compute_vlm_agreement(
             scores.push(matched as f64 / names.len() as f64);
         }
     }
+
+    let one_sided = base_map
+        .keys()
+        .filter(|k| !cand_map.contains_key(k))
+        .chain(cand_map.keys().filter(|k| !base_map.contains_key(k)))
+        .filter(|k| both_processed(**k))
+        .count();
+    scores.extend(std::iter::repeat_n(0.0, one_sided));
 
     Ok(VlmAgreement {
         agreement: (!scores.is_empty()).then(|| scores.iter().sum::<f64>() / scores.len() as f64),
@@ -1167,8 +1251,9 @@ fn json_eq(a: &Value, b: &Value) -> bool {
 
 #[derive(Clone, Copy, PartialEq)]
 enum FrameUse {
-    /// The model was given the frame, even if it then failed.
-    Tried,
+    Processed,
+    /// The model was given the frame but gave no result.
+    Failed,
     /// The runner chose not to use the frame, e.g. because of sampling.
     Skipped,
     /// Dropped for being late, so it's unknown whether the runner would have used it.
@@ -1184,14 +1269,15 @@ fn load_frame_use(conn: &Connection, run_id: &str) -> Result<BTreeMap<i64, Frame
         "false"
     };
     let mut stmt = conn.prepare(&format!(
-        "SELECT f.frame_idx, f.dropped, f.latency_ms IS NOT NULL OR {failed}
+        "SELECT f.frame_idx, f.dropped, f.latency_ms IS NOT NULL, {failed}
          FROM frame_events f WHERE f.run_id = ?1"
     ))?;
     let rows = stmt.query_map([run_id], |r| {
-        let frame_use = match (r.get(1)?, r.get(2)?) {
-            (true, _) => FrameUse::Dropped,
-            (false, true) => FrameUse::Tried,
-            (false, false) => FrameUse::Skipped,
+        let frame_use = match (r.get(1)?, r.get(2)?, r.get(3)?) {
+            (true, _, _) => FrameUse::Dropped,
+            (_, _, true) => FrameUse::Failed,
+            (_, true, _) => FrameUse::Processed,
+            _ => FrameUse::Skipped,
         };
         Ok((r.get(0)?, frame_use))
     })?;
@@ -1204,9 +1290,40 @@ fn count_mismatched_frames(a: &BTreeMap<i64, FrameUse>, b: &BTreeMap<i64, FrameU
         .into_iter()
         .filter(|idx| match (a.get(idx), b.get(idx)) {
             (Some(FrameUse::Dropped), Some(_)) | (Some(_), Some(FrameUse::Dropped)) => false,
-            (a, b) => a != b,
+            (Some(a), Some(b)) => (*a == FrameUse::Skipped) != (*b == FrameUse::Skipped),
+            _ => true,
         })
         .count() as u64
+}
+
+fn processed(frames: &BTreeMap<i64, FrameUse>, idx: i64) -> bool {
+    frames.get(&idx) == Some(&FrameUse::Processed)
+}
+
+/// Of the frames matching `include` that both runs read and neither skipped, the share that both
+/// processed.
+fn compared_share(
+    a: &BTreeMap<i64, FrameUse>,
+    b: &BTreeMap<i64, FrameUse>,
+    include: impl Fn(i64) -> bool,
+) -> Option<f64> {
+    // If a run samples frames, one that both dropped might never have been due.
+    let samples = a.values().chain(b.values()).any(|u| *u == FrameUse::Skipped);
+    let mut due = 0u64;
+    let mut compared = 0u64;
+    for (&idx, &a_use) in a {
+        let Some(&b_use) = b.get(&idx) else { continue };
+        let pair = [a_use, b_use];
+        if !include(idx)
+            || pair.contains(&FrameUse::Skipped)
+            || (samples && pair == [FrameUse::Dropped; 2])
+        {
+            continue;
+        }
+        due += 1;
+        compared += (pair == [FrameUse::Processed; 2]) as u64;
+    }
+    (due > 0).then(|| compared as f64 / due as f64)
 }
 
 /// Detections by frame, with an empty entry for processed frames where nothing was found.
@@ -1398,7 +1515,7 @@ mod tests {
                     model_name: "m".to_string(),
                     model_version: "v".to_string(),
                     runtime: "test".to_string(),
-                    clock_mode: "deterministic".to_string(),
+                    clock_mode: "realtime".to_string(),
                     video_uri: "v.mp4".to_string(),
                     video_sha256: video.to_string(),
                     source_width: 200,
@@ -1699,6 +1816,120 @@ mod tests {
         assert!(gate(&diff_after_sql("", dropped), DROP_RULE));
         let rules = format!("{DROP_RULE}\nerror_rate_max = 0.2");
         assert!(gate(&diff_after_sql("", ONE_FAILED_FRAME), &rules));
+    }
+
+    /// Drops the frames that match `which`, along with their results.
+    fn drop_frames(which: &str) -> String {
+        format!(
+            "UPDATE frame_events SET dropped = true, deadline_missed = true WHERE {which};
+             DELETE FROM vlm_events WHERE frame_start_idx IN (SELECT frame_idx FROM frame_events WHERE dropped);
+             DELETE FROM detections WHERE frame_idx IN (SELECT frame_idx FROM frame_events WHERE dropped);"
+        )
+    }
+
+    #[test]
+    fn quality_rules_fail_when_too_few_frames_were_compared() {
+        let most = drop_frames("frame_idx >= 4");
+        let rule = "vlm_event_agreement_min = 0.9";
+        for (base, cand) in [("", most.as_str()), (&most, ""), (&most, &most)] {
+            let report = diff_after_sql(base, cand);
+            assert_eq!(report.vlm_event_agreement, Some(1.0));
+            assert_eq!(failed_check(&report, rule), ["compared_frames_min"]);
+            assert!(gate(&report, &format!("{rule}\ncompared_frames_min = 0.4")));
+            // Speed rules don't depend on which frames were compared.
+            assert!(gate(&report, "latency_p95_pct_increase = 15.0"));
+        }
+        let few = diff_after_sql("", &drop_frames("frame_idx = 3"));
+        assert!(gate(&few, rule));
+    }
+
+    #[test]
+    fn every_quality_rule_checks_how_many_frames_were_compared() {
+        let xs = [0.0; 10];
+        let (a, b) = (TempDb::with_boxes("person", &xs), TempDb::with_boxes("person", &xs));
+        Connection::open(&b.0).unwrap().execute_batch(&drop_frames("frame_idx >= 4")).unwrap();
+        let report = diff_labeled(&a, &b, &person_labels(&xs));
+        for rule in [
+            "det_agreement_min = 0.0",
+            "recall_min = 0.0",
+            "precision_min = 0.0",
+            "recall_decrease_max = 1.0",
+            "precision_decrease_max = 1.0",
+            "track_frag_rate_increase = 100.0",
+        ] {
+            assert_eq!(failed_check(&report, rule), ["compared_frames_min"], "{rule}");
+        }
+    }
+
+    #[test]
+    fn label_rules_need_enough_of_the_labeled_frames() {
+        // Only one of ten frames is dropped, but it's one of the two with labels.
+        let xs = [0.0; 10];
+        let (a, b) = (TempDb::with_boxes("person", &xs), TempDb::with_boxes("person", &xs));
+        Connection::open(&b.0).unwrap().execute_batch(&drop_frames("frame_idx = 1")).unwrap();
+        let report = diff_labeled(&a, &b, &person_labels(&[0.0, 0.0]));
+        assert_eq!(failed_check(&report, "recall_min = 0.9"), ["compared_frames_min"]);
+        assert!(gate(&report, "det_agreement_min = 0.9"));
+    }
+
+    #[test]
+    fn dropped_frames_that_would_not_have_been_sampled_do_not_count() {
+        let sampled = "UPDATE frame_events SET latency_ms = NULL WHERE frame_idx % 5 != 0;
+                       DELETE FROM vlm_events WHERE frame_start_idx % 5 != 0;";
+        let one_drops = format!("{sampled}{}", drop_frames("frame_idx IN (1, 2, 3)"));
+        let rule = "vlm_event_agreement_min = 0.9";
+        for (base, cand) in [(sampled, one_drops.as_str()), (&one_drops, &one_drops)] {
+            assert!(gate(&diff_after_sql(base, cand), rule));
+        }
+        let missed_a_sample = format!("{sampled}{}", drop_frames("frame_idx IN (5, 6)"));
+        assert_eq!(failed_check(&diff_after_sql(sampled, &missed_a_sample), rule), ["compared_frames_min"]);
+    }
+
+    #[test]
+    fn answering_a_frame_the_other_run_left_unanswered_is_a_disagreement() {
+        let silent = "DELETE FROM vlm_events WHERE frame_start_idx >= 4";
+        for (base, cand) in [("", silent), (silent, "")] {
+            assert_eq!(diff_after_sql(base, cand).vlm_event_agreement, Some(0.4));
+        }
+        // A failed frame has its own rule.
+        assert_eq!(diff_after_sql("", ONE_FAILED_FRAME).vlm_event_agreement, Some(1.0));
+    }
+
+    #[test]
+    fn different_deadlines_warn_and_fail_the_rules_that_depend_on_them() {
+        let deadline = |ms: u32| format!("UPDATE runs SET config_json = '{{\"deadline_ms\": {ms}}}';");
+        let report = diff_after_sql(&deadline(33), &deadline(5000));
+        assert!(report.warnings.iter().any(|w| w.contains("deadline_ms")), "{:?}", report.warnings);
+        // In realtime the deadline also decides which frames are dropped, which affects everything.
+        for rule in ["deadline_miss_rate_max = 0.1", "vlm_event_agreement_min = 0.9", DROP_RULE] {
+            assert_eq!(failed_check(&report, rule), ["same_deadline"]);
+        }
+        assert!(gate(&diff_after_sql(&deadline(33), &deadline(33)), "deadline_miss_rate_max = 0.1"));
+
+        let fixed = |ms| format!("{}{DETERMINISTIC}", deadline(ms));
+        let report = diff_after_sql(&fixed(33), &fixed(5000));
+        assert_eq!(failed_check(&report, "deadline_miss_rate_max = 0.1"), ["same_deadline"]);
+        assert!(gate(&report, "vlm_event_agreement_min = 0.9"));
+    }
+
+    const DETERMINISTIC: &str = "UPDATE runs SET clock_mode = 'deterministic'";
+
+    #[test]
+    fn different_clock_modes_fail_the_gate() {
+        // Realtime latency includes time spent waiting, so the two can't be compared.
+        for (base, cand) in [("", DETERMINISTIC), (DETERMINISTIC, "")] {
+            let report = diff_after_sql(base, cand);
+            for rule in ["latency_p95_pct_increase = 15.0", "vlm_event_agreement_min = 0.9"] {
+                assert_eq!(failed_check(&report, rule), ["same_clock_mode"]);
+            }
+        }
+    }
+
+    #[test]
+    fn a_drop_rule_has_no_data_in_a_deterministic_run() {
+        let report = diff_after_sql(DETERMINISTIC, DETERMINISTIC);
+        assert_eq!(failed_check(&report, DROP_RULE), ["drop_rate_max"]);
+        assert!(gate(&report, "latency_p95_pct_increase = 15.0"));
     }
 
     #[test]

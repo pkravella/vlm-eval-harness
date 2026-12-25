@@ -47,10 +47,23 @@ jobs:
           $bin run --config examples/eval.toml --video sample.mp4 --out candidate.duckdb --repeat 3
           $bin diff baseline.duckdb candidate.duckdb --format markdown >> "$GITHUB_STEP_SUMMARY"
           # No latency rule: timing on shared runners is too noisy.
-          printf '[thresholds]\ndrop_rate_max = 0.0\n' > ci-gate.toml
+          printf '[thresholds]\ndet_agreement_min = 1.0\n' > ci-gate.toml
           $bin gate baseline.duckdb candidate.duckdb --rules ci-gate.toml
           # The custom model example must run and give the same detections twice.
           $bin run --config examples/custom_eval.toml --video sample.mp4 --out custom1.duckdb
           $bin run --config examples/custom_eval.toml --video sample.mp4 --out custom2.duckdb
           printf '[thresholds]\ndet_agreement_min = 1.0\n' > custom-gate.toml
           $bin gate custom1.duckdb custom2.duckdb --rules custom-gate.toml
+      - name: The gate must fail a model that can't keep up
+        run: |
+          bin=target/debug/streamdiff
+          sed 's/^clock_mode = .*/clock_mode = "realtime"/' examples/eval.toml > fast.toml
+          sed 's/^simulated_latency_ms = .*/simulated_latency_ms = 200.0/' fast.toml > slow.toml
+          $bin run --config fast.toml --video sample.mp4 --out fast.duckdb
+          $bin run --config slow.toml --video sample.mp4 --out slow.duckdb
+          for rule in 'drop_rate_max = 0.3' 'det_agreement_min = 0.9'; do
+            printf '[thresholds]\n%s\n' "$rule" > slow-gate.toml
+            code=0
+            $bin gate fast.duckdb slow.duckdb --rules slow-gate.toml || code=$?
+            test "$code" -eq 1 # 0 is a pass, 2 is an error
+          done

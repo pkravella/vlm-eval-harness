@@ -4,7 +4,7 @@
 
 [thresholds]
 latency_p95_pct_increase = 15.0     # with 3+ runs per side, noise can excuse up to twice this
-drop_rate_max = 0.05
+# drop_rate_max = 0.05             # needs clock_mode = "realtime"; other runs never drop frames
 deadline_miss_rate_max = 0.10
 # det_agreement_min = 0.90         # share of detected objects both runs found; limit with --det-class
 # track_frag_rate_increase = 0.05
@@ -15,5 +15,6 @@ deadline_miss_rate_max = 0.10
 # recall_decrease_max = 0.02        # compared with the baseline: 0.02 is 2 percentage points
 # precision_decrease_max = 0.02
 # error_rate_max = 0.02            # share of frames that may fail; 0 if not set
+# compared_frames_min = 0.90       # share of frames both runs must process; 0.9 if not set
 # allow_video_mismatch = true
 # allow_frame_mismatch = true      # the runs may use different max_frames, warmup or sampling
