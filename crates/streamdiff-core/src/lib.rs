@@ -18,7 +18,7 @@ pub use config::{ClockMode, EvalConfig, GateConfig, GateThresholds, ModelConfig,
 pub use labels::{Accuracy, ClassAccuracy, Labels};
 pub use noise::{MIN_RUNS, Noise};
 pub use detection_diff::{ClassAgreement, DetectionAgreement, FrameDisagreement};
-pub use diff::{AccuracyReport, DiffReport, GateResult, MetricDelta, RunStats, WindowDelta, compute_diff, evaluate_gate};
-pub use engine::{RunSummary, run_eval};
+pub use diff::{AccuracyReport, DiffReport, GateResult, MetricDelta, RunStats, SetupChange, WindowDelta, compute_diff, evaluate_gate};
+pub use engine::{BUILD_PROFILE, RunSummary, TOOL_VERSION, run_eval};
 pub use schema::{Detection, FrameError, FrameEvent, RunMeta, VlmEvent, WindowMetric};
 pub use store::{QueryTable, run_query};

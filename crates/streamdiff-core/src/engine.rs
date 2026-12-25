@@ -3,16 +3,22 @@ use crate::config::{ClockMode, EvalConfig};
 use crate::runner::{Runner, build_runner};
 use crate::schema::{FrameError, FrameEvent, RunMeta, WindowMetric};
 use crate::store::{StoreWriter, latest_run};
-use crate::video::{FfmpegVideoSource, VideoSource};
+use crate::video::{FfmpegVideoSource, VideoSource, sha256_file};
 use anyhow::{Result, bail};
 use chrono::Utc;
 use serde::Serialize;
+use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::path::Path;
 use uuid::Uuid;
 
 /// A run gives up after this many failed frames in a row, since the server is probably down.
 const MAX_CONSECUTIVE_FAILURES: u64 = 5;
+
+/// The crate version, plus the git commit when built from a checkout.
+pub const TOOL_VERSION: &str = env!("STREAMDIFF_VERSION");
+
+pub const BUILD_PROFILE: &str = if cfg!(debug_assertions) { "debug" } else { "release" };
 
 #[derive(Debug, Clone, Serialize)]
 pub struct RunSummary {
@@ -66,12 +72,16 @@ pub(crate) fn run_loop(
     let run_id = Uuid::new_v4().to_string();
     let config_json = serde_json::to_string(cfg)?;
     let hardware_info = format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH);
+    let model_sha256 = cfg.runner.model_file().map(hash_model).transpose()?;
     let group_id = match latest_run(out_path)?.filter(|_| append) {
         Some(last) => {
             for (what, same) in [
                 ("config", last.config_json == config_json),
                 ("video", last.video_sha256 == source.meta().sha256),
                 ("hardware", last.hardware_info == hardware_info),
+                ("streamdiff version", last.tool_version.as_deref() == Some(TOOL_VERSION)),
+                ("build", last.build_profile.as_deref() == Some(BUILD_PROFILE)),
+                ("model file", last.model_sha256 == model_sha256),
             ] {
                 if !same {
                     bail!(
@@ -101,6 +111,9 @@ pub(crate) fn run_loop(
         hardware_info,
         config_json,
         created_at: Utc::now().to_rfc3339(),
+        tool_version: TOOL_VERSION.to_string(),
+        build_profile: BUILD_PROFILE.to_string(),
+        model_sha256,
         group_id,
     };
     store.write_run(meta)?;
@@ -320,6 +333,19 @@ pub(crate) fn run_loop(
     })
 }
 
+/// Covers the weights too when a large ONNX export keeps them in `<model>.data`.
+fn hash_model(path: &Path) -> Result<String> {
+    let model = sha256_file(path)?;
+    let mut weights = path.as_os_str().to_owned();
+    weights.push(".data");
+    let weights = Path::new(&weights);
+    if !weights.exists() {
+        return Ok(model);
+    }
+    let both = format!("{model}{}", sha256_file(weights)?);
+    Ok(hex::encode(Sha256::digest(both)))
+}
+
 pub fn percentile(values: &[f64], p: f64) -> f64 {
     if values.is_empty() {
         return 0.0;
@@ -464,6 +490,60 @@ mod tests {
         run(&cfg, "a", false).unwrap();
         assert_eq!(runs(), 1);
         std::fs::remove_file(&path).unwrap();
+    }
+
+    fn sql(path: &Path, sql: &str) -> Vec<Vec<String>> {
+        crate::store::run_query(path, sql).unwrap().rows
+    }
+
+    #[test]
+    fn a_run_records_what_produced_it() {
+        let dir = std::env::temp_dir().join(format!("streamdiff-{}", Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let (db, model) = (dir.join("run.duckdb"), dir.join("m.onnx"));
+        std::fs::write(&model, "weights").unwrap();
+        let mut cfg = test_config();
+        cfg.runner = toml::from_str(&format!("type = 'onnx_yolo'\nmodel_path = '{}'", model.display())).unwrap();
+        let run = |append| run_loop(&cfg, &mut fake_source(), &mut FailingRunner(vec![]), &db, append);
+        let recorded = || {
+            sql(&db, "SELECT tool_version, build_profile, model_sha256 FROM runs ORDER BY created_at DESC LIMIT 1").remove(0)
+        };
+
+        run(false).unwrap();
+        let first = recorded();
+        assert!(first[0].starts_with(env!("CARGO_PKG_VERSION")), "{first:?}");
+        assert_eq!(first[1], if cfg!(debug_assertions) { "debug" } else { "release" });
+        assert_eq!(first[2].len(), 64, "{first:?}");
+        run(true).unwrap();
+        assert_eq!(recorded(), first);
+
+        // Large ONNX exports keep their weights in a second file.
+        for changed in ["m.onnx.data", "m.onnx"] {
+            std::fs::write(dir.join(changed), "new weights").unwrap();
+            let err = run(true).unwrap_err().to_string();
+            assert!(err.contains("different model file"), "{err}");
+            let before = recorded();
+            run(false).unwrap();
+            assert_ne!(recorded()[2], before[2], "{changed}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_run_is_not_appended_to_one_from_another_version_or_build() {
+        for (change, what) in [
+            ("tool_version = '0.0.1'", "streamdiff version"),
+            ("tool_version = NULL", "streamdiff version"),
+            ("build_profile = 'other'", "build"),
+        ] {
+            let path = std::env::temp_dir().join(format!("streamdiff-{}.duckdb", Uuid::new_v4()));
+            let run = |append| run_loop(&test_config(), &mut fake_source(), &mut FailingRunner(vec![]), &path, append);
+            run(false).unwrap();
+            duckdb::Connection::open(&path).unwrap().execute_batch(&format!("UPDATE runs SET {change}")).unwrap();
+            let err = run(true).unwrap_err().to_string();
+            std::fs::remove_file(&path).unwrap();
+            assert!(err.contains(&format!("different {what}")), "{err}");
+        }
     }
 
     #[test]

@@ -41,29 +41,31 @@ cargo build --release
 ffmpeg -f lavfi -i testsrc=size=320x240:rate=30 -t 3 -pix_fmt yuv420p sample.mp4
 
 # Run baseline and candidate evals
-cargo run -- run --config examples/eval.toml --video sample.mp4 --out baseline.duckdb --model-version v1
-cargo run -- run --config examples/eval.toml --video sample.mp4 --out candidate.duckdb --model-version v2
+cargo run --release -- run --config examples/eval.toml --video sample.mp4 --out baseline.duckdb --model-version v1
+cargo run --release -- run --config examples/eval.toml --video sample.mp4 --out candidate.duckdb --model-version v2
 
 # Diff runs (also supports --format json and --format markdown)
-cargo run -- diff baseline.duckdb candidate.duckdb --window 1s
+cargo run --release -- diff baseline.duckdb candidate.duckdb --window 1s
 
 # Gate in CI (exits non-zero on regression)
-cargo run -- gate baseline.duckdb candidate.duckdb --rules examples/gate.toml
+cargo run --release -- gate baseline.duckdb candidate.duckdb --rules examples/gate.toml
 
 # Leave free-text VLM fields out of the agreement score
-cargo run -- diff baseline.duckdb candidate.duckdb --ignore-vlm-field summary
+cargo run --release -- diff baseline.duckdb candidate.duckdb --ignore-vlm-field summary
 
 # Only compare the classes you care about (repeatable, also works with gate)
-cargo run -- diff baseline.duckdb candidate.duckdb --det-class person --det-class car
+cargo run --release -- diff baseline.duckdb candidate.duckdb --det-class person --det-class car
 
 # Run ad-hoc SQL against any run file (read-only)
-cargo run -- query candidate.duckdb "SELECT COUNT(*), AVG(latency_ms) FROM frame_events"
+cargo run --release -- query candidate.duckdb "SELECT COUNT(*), AVG(latency_ms) FROM frame_events"
 ```
 
 ## Notes
 
 - `det_agreement` matches objects on each frame by class name and box overlap (IoU >= 0.5), allowing for runs that resized their frames differently. It's the share of all objects either run found that both found. "Missed" means only the baseline found it, "extra" means only the candidate did. `--det-class` limits this score, its breakdown and the worst frames, but not other metrics such as `detections_total`.
 - `box_iou_jitter` measures how far each tracked box lands from where its last two frames predict, so steady motion doesn't count.
+- Each run records its config, the streamdiff version, commit and build type, and a hash of the ONNX model file. `diff` lists what differs between the two runs. Passwords in URLs are hidden there, but the run file keeps the whole config, so don't put secrets in it. Use `api_key_env` for API keys.
+- Use release builds (`--release`). Debug builds can make a model look twice as slow, so `diff` warns if the two runs used different builds, and `gate` fails if you set a latency rule.
 - By default `diff` and `gate` use the latest run in each file. Runs made with `--repeat` or `--append` count as one set.
 - The gate fails if a rule has no data to check, if no rules are set, or if the runs used different videos (override with `allow_video_mismatch = true`).
 - It also fails if the runs covered different frames, for example because `max_frames`, `warmup_frames` or the sampling rate changed (override with `allow_frame_mismatch = true`). Dropped and failed frames don't count here, since they have their own rules.
@@ -93,7 +95,7 @@ for i in 1 2 3 4 5; do
 done
 ```
 
-- `--append` needs the same config, video and hardware as the runs already in the file. It can't tell if the model file itself changed, so start a new file if it did.
+- `--append` needs the same config, video, hardware, model file and streamdiff build as the runs already in the file. For models behind a VLM server or your own program, it can't tell if the model changed, so start a new file if it did.
 - Latency, drop and deadline figures are averages over the runs. Detections and VLM answers come from the latest run. For a VLM server that caches prompts, also see below.
 
 ### Scoring against labels
@@ -101,7 +103,7 @@ done
 Without labels, streamdiff can only say that two models disagree. With them, it can say which one is right:
 
 ```bash
-cargo run -- diff baseline.duckdb candidate.duckdb --labels gt.txt
+cargo run --release -- diff baseline.duckdb candidate.duckdb --labels gt.txt
 ```
 
 - **Recall** is the share of labeled objects a model found. **Precision** is the share of its detections that match a label. Matching uses class name and IoU >= 0.5, like `det_agreement`.
@@ -130,7 +132,7 @@ cargo run -- diff baseline.duckdb candidate.duckdb --labels gt.txt
 Start from [`examples/custom_model.py`](examples/custom_model.py), put your model in it, and set `command` in [`examples/custom_eval.toml`](examples/custom_eval.toml):
 
 ```bash
-cargo run -- run --config examples/custom_eval.toml --video sample.mp4 --out custom.duckdb
+cargo run --release -- run --config examples/custom_eval.toml --video sample.mp4 --out custom.duckdb
 ```
 
 streamdiff starts your program once. For each frame it writes one line of JSON to the program's stdin, followed by `bytes` bytes of raw RGB pixels:

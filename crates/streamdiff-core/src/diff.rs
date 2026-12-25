@@ -86,6 +86,21 @@ pub struct RunStats {
     pub first_error: Option<String>,
     /// `None` for files written before runs recorded whether they finished.
     pub complete: Option<bool>,
+    /// `None` for files written before this was recorded.
+    pub tool_version: Option<String>,
+    pub build_profile: Option<String>,
+    /// Also `None` when the runner doesn't load a model file itself.
+    pub model_sha256: Option<String>,
+    #[serde(skip)]
+    config: Value,
+}
+
+/// A setting that differs between the runs. A value is `None` if it wasn't set or recorded.
+#[derive(Debug, Clone, Serialize)]
+pub struct SetupChange {
+    pub setting: String,
+    pub baseline: Option<Value>,
+    pub candidate: Option<Value>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -116,6 +131,7 @@ pub struct DiffReport {
     pub warnings: Vec<String>,
     pub baseline: RunStats,
     pub candidate: RunStats,
+    pub setup_changes: Vec<SetupChange>,
     pub detection_agreement: DetectionAgreement,
     /// Class names `detection_agreement` is limited to; empty means all.
     pub det_classes: Vec<String>,
@@ -214,6 +230,31 @@ pub fn compute_diff(
             "hardware mismatch: baseline={} candidate={}",
             baseline.hardware_info, candidate.hardware_info
         ));
+    }
+
+    if let (Some(b), Some(c)) = (&baseline.build_profile, &candidate.build_profile)
+        && b != c
+    {
+        warnings.push(format!(
+            "build mismatch: baseline={b} candidate={c}, so latency isn't comparable; use release builds for both"
+        ));
+    }
+    if let (Some(b), Some(c)) = (&baseline.tool_version, &candidate.tool_version)
+        && b != c
+    {
+        warnings.push(format!(
+            "different versions of streamdiff recorded these runs: baseline={b} candidate={c}"
+        ));
+    }
+    let label = |run: &RunStats| (run.model_name.clone(), run.model_version.clone());
+    if baseline.model_sha256.is_some()
+        && baseline.model_sha256 == candidate.model_sha256
+        && label(&baseline) != label(&candidate)
+    {
+        warnings.push(
+            "the runs are labeled as different models but used the same model file; check model_path"
+                .to_string(),
+        );
     }
 
     for (side, run) in [("baseline", &baseline), ("candidate", &candidate)] {
@@ -447,6 +488,7 @@ pub fn compute_diff(
 
     Ok(DiffReport {
         warnings,
+        setup_changes: setup_changes(&baseline, &candidate),
         baseline,
         candidate,
         detection_agreement,
@@ -460,6 +502,51 @@ pub fn compute_diff(
         frames_mismatched,
         compared_share: compared_share(&base_use, &cand_use, |_| true),
     })
+}
+
+fn setup_changes(baseline: &RunStats, candidate: &RunStats) -> Vec<SetupChange> {
+    let text = |v: &Option<String>| v.clone().map(Value::String);
+    let mut pairs = vec![
+        ("streamdiff".to_string(), text(&baseline.tool_version), text(&candidate.tool_version)),
+        ("build".to_string(), text(&baseline.build_profile), text(&candidate.build_profile)),
+        ("model_file".to_string(), text(&baseline.model_sha256), text(&candidate.model_sha256)),
+    ];
+    // Reports show these elsewhere: the video has its own check, and the model is in the heading.
+    let shown = ["video_uri", "model.name", "model.version"].map(str::to_string);
+    let settings = |run: &RunStats| {
+        let mut out = BTreeMap::new();
+        flatten_json(String::new(), run.config.clone(), &shown, &mut out);
+        out.retain(|_, v| !v.is_null());
+        out.values_mut().for_each(hide_passwords);
+        out
+    };
+    let (mut base, mut cand) = (settings(baseline), settings(candidate));
+    let names: BTreeSet<String> = base.keys().chain(cand.keys()).cloned().collect();
+    pairs.extend(names.into_iter().map(|name| {
+        let (b, c) = (base.remove(&name), cand.remove(&name));
+        (name, b, c)
+    }));
+    pairs
+        .into_iter()
+        .filter(|(_, b, c)| b != c)
+        .map(|(setting, baseline, candidate)| SetupChange { setting, baseline, candidate })
+        .collect()
+}
+
+/// Turns `scheme://user:password@host` into `scheme://***@host`, since reports get shared.
+fn hide_passwords(value: &mut Value) {
+    match value {
+        Value::String(s) => {
+            if let Some(start) = s.find("://").map(|i| i + 3) {
+                let end = s[start..].find(['/', '?', '#']).map_or(s.len(), |i| start + i);
+                if let Some(at) = s[start..end].rfind('@') {
+                    s.replace_range(start..start + at, "***");
+                }
+            }
+        }
+        Value::Array(items) => items.iter_mut().for_each(hide_passwords),
+        _ => {}
+    }
 }
 
 impl DiffReport {
@@ -773,6 +860,16 @@ pub fn evaluate_gate(report: &DiffReport, thresholds: &GateThresholds) -> GateRe
         passed: complete,
         within_noise: false,
     });
+    // A debug build slows down every frame. Older files don't say which build they used.
+    if let (true, Some(b), Some(c)) = (has_latency_rule, &base.build_profile, &cand.build_profile) {
+        checks.push(GateCheck {
+            rule: "same_build".to_string(),
+            limit: 1.0,
+            actual: Some(if b == c { 1.0 } else { 0.0 }),
+            passed: b == c,
+            within_noise: false,
+        });
+    }
     // Realtime latency includes time spent waiting for the model, and only realtime runs drop frames.
     let same_clock = base.clock_mode == cand.clock_mode;
     checks.push(GateCheck {
@@ -984,6 +1081,15 @@ fn load_run_stats(conn: &Connection, run_id: &str) -> Result<RunStats> {
     } else {
         None
     };
+    let (tool_version, build_profile, model_sha256) = if has_column(conn, "runs", "tool_version")? {
+        conn.query_row(
+            "SELECT tool_version, build_profile, model_sha256 FROM runs WHERE run_id = ?1",
+            [&run_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?
+    } else {
+        (None, None, None)
+    };
     let vlm_cached_token_share = if has_column(conn, "vlm_events", "cached_tokens")? {
         conn.query_row(
             "SELECT SUM(cached_tokens) / NULLIF(SUM(tokens_in), 0)
@@ -1041,6 +1147,10 @@ fn load_run_stats(conn: &Connection, run_id: &str) -> Result<RunStats> {
         error_rate: frames_failed as f64 / frames_tried.max(1) as f64,
         first_error,
         complete,
+        tool_version,
+        build_profile,
+        model_sha256,
+        config,
     })
 }
 
@@ -1202,33 +1312,29 @@ fn compute_vlm_agreement(
 }
 
 /// Flattens JSON into dotted leaf paths. Arrays count as a single field.
-fn json_fields(json: Option<&str>, ignore: &[String]) -> Result<BTreeMap<String, Value>> {
-    fn walk(path: String, value: Value, ignore: &[String], out: &mut BTreeMap<String, Value>) {
-        if ignore.contains(&path) {
-            return;
+fn flatten_json(path: String, value: Value, ignore: &[String], out: &mut BTreeMap<String, Value>) {
+    if ignore.contains(&path) {
+        return;
+    }
+    match value {
+        Value::Object(map) if !map.is_empty() => {
+            for (key, child) in map {
+                let child_path = if path.is_empty() { key } else { format!("{path}.{key}") };
+                flatten_json(child_path, child, ignore, out);
+            }
         }
-        match value {
-            Value::Object(map) if !map.is_empty() => {
-                for (key, child) in map {
-                    let child_path = if path.is_empty() {
-                        key
-                    } else {
-                        format!("{path}.{key}")
-                    };
-                    walk(child_path, child, ignore, out);
-                }
-            }
-            leaf => {
-                let name = if path.is_empty() { "(root)".to_string() } else { path };
-                out.insert(name, leaf);
-            }
+        leaf => {
+            let name = if path.is_empty() { "(root)".to_string() } else { path };
+            out.insert(name, leaf);
         }
     }
+}
 
+fn json_fields(json: Option<&str>, ignore: &[String]) -> Result<BTreeMap<String, Value>> {
     let mut out = BTreeMap::new();
     if let Some(raw) = json {
         let value = serde_json::from_str(raw).context("invalid structured_json in run file")?;
-        walk(String::new(), value, ignore, &mut out);
+        flatten_json(String::new(), value, ignore, &mut out);
     }
     Ok(out)
 }
@@ -1525,6 +1631,9 @@ mod tests {
                     hardware_info: "hw".to_string(),
                     config_json: "{}".to_string(),
                     created_at: created_at.to_string(),
+                    tool_version: "test".to_string(),
+                    build_profile: "release".to_string(),
+                    model_sha256: None,
                     group_id: group_id.to_string(),
                 })
                 .unwrap();
@@ -1914,6 +2023,105 @@ mod tests {
 
     const DETERMINISTIC: &str = "UPDATE runs SET clock_mode = 'deterministic'";
 
+    /// `(setting, baseline, candidate)` for each setup difference in the report.
+    fn setup_changes(report: &DiffReport) -> Vec<(String, Value, Value)> {
+        let report = serde_json::to_value(report).unwrap();
+        report["setup_changes"]
+            .as_array()
+            .expect("no setup_changes in the report")
+            .iter()
+            .map(|c| (c["setting"].as_str().unwrap().to_string(), c["baseline"].clone(), c["candidate"].clone()))
+            .collect()
+    }
+
+    fn change(setting: &str, base: Value, cand: Value) -> (String, Value, Value) {
+        (setting.to_string(), base, cand)
+    }
+
+    fn with_config(config: Value) -> String {
+        format!("UPDATE runs SET config_json = '{config}';")
+    }
+
+    #[test]
+    fn setup_differences_are_listed() {
+        use serde_json::json;
+        let config = |conf: f64, extra: Value| {
+            with_config(json!({
+                "video_uri": format!("{conf}.mp4"), "deadline_ms": 5.0, "target_width": extra,
+                "model": {"name": conf.to_string(), "version": "v"}, "runner": {"type": "x", "conf": conf},
+            }))
+        };
+        let tool = |v: &str| format!("UPDATE runs SET tool_version = '{v}', model_sha256 = '{v}';");
+        let report = diff_after_sql(
+            &format!("{}{}", config(0.25, Value::Null), tool("1")),
+            &format!("{}{}", config(0.5, json!(640)), tool("2")),
+        );
+        // The model name and version are already in the heading, and the video has its own check.
+        assert_eq!(
+            setup_changes(&report),
+            [
+                change("streamdiff", json!("1"), json!("2")),
+                change("model_file", json!("1"), json!("2")),
+                change("runner.conf", json!(0.25), json!(0.5)),
+                change("target_width", Value::Null, json!(640)),
+            ]
+        );
+        assert!(report.warnings.iter().any(|w| w.contains("versions of streamdiff")), "{:?}", report.warnings);
+        assert!(setup_changes(&diff_after_sql("", "")).is_empty());
+    }
+
+    #[test]
+    fn passwords_in_urls_are_not_shown() {
+        use serde_json::json;
+        let config = |url: &str| with_config(json!({"runner": {"endpoint": url}}));
+        let report = diff_after_sql(&config("http://me:secret@a/v1?x=b@c"), &config("http://b/v1?x=b@c"));
+        assert_eq!(
+            setup_changes(&report),
+            [change("runner.endpoint", json!("http://***@a/v1?x=b@c"), json!("http://b/v1?x=b@c"))]
+        );
+        let report = diff_after_sql(&config("http://me:one@a"), &config("http://me:two@a"));
+        assert!(setup_changes(&report).is_empty());
+    }
+
+    #[test]
+    fn different_builds_warn() {
+        let build = |b: &str| format!("UPDATE runs SET build_profile = '{b}'");
+        let report = diff_after_sql(&build("debug"), &build("release"));
+        assert!(
+            report.warnings.iter().any(|w| w.contains("baseline=debug candidate=release")),
+            "{:?}",
+            report.warnings
+        );
+        assert_eq!(setup_changes(&report), [change("build", "debug".into(), "release".into())]);
+    }
+
+    #[test]
+    fn different_builds_fail_latency_rules_only() {
+        let build = |b: &str| format!("UPDATE runs SET build_profile = {b}");
+        let latency_rules =
+            ["latency_p95_pct_increase = 15.0", "deadline_miss_rate_max = 0.1", "vlm_ttft_p95_ms_max = 800.0"];
+        for (base, cand) in [("'debug'", "'release'"), ("'release'", "'debug'")] {
+            let report = diff_after_sql(&build(base), &build(cand));
+            for rule in latency_rules {
+                assert_eq!(failed_check(&report, rule), ["same_build"]);
+            }
+            assert!(gate(&report, "vlm_event_agreement_min = 0.9"));
+        }
+        // Older files don't say which build they used.
+        assert!(gate(&diff_after_sql(&build("NULL"), ""), latency_rules[0]));
+    }
+
+    #[test]
+    fn two_models_with_the_same_file_warn() {
+        let run = |version: &str| format!("UPDATE runs SET model_sha256 = 'abc', model_version = '{version}'");
+        let warns = |a: &str, b: &str| {
+            let report = diff_after_sql(&run(a), &run(b));
+            report.warnings.iter().any(|w| w.contains("same model file"))
+        };
+        assert!(warns("v1", "v2"));
+        assert!(!warns("v1", "v1"));
+    }
+
     #[test]
     fn different_clock_modes_fail_the_gate() {
         // Realtime latency includes time spent waiting, so the two can't be compared.
@@ -1938,7 +2146,7 @@ mod tests {
             CREATE TABLE r (run_id TEXT PRIMARY KEY, model_name TEXT, model_version TEXT,
                 runtime TEXT, clock_mode TEXT, video_uri TEXT, video_sha256 TEXT,
                 hardware_info TEXT, config_json TEXT, created_at TEXT);
-            INSERT INTO r SELECT * EXCLUDE (status, group_id, source_width, source_height, frame_width, frame_height) FROM runs;
+            INSERT INTO r SELECT * EXCLUDE (status, tool_version, build_profile, model_sha256, group_id, source_width, source_height, frame_width, frame_height) FROM runs;
             DROP TABLE runs;
             ALTER TABLE r RENAME TO runs;
             ALTER TABLE vlm_events DROP COLUMN tokens_in;
