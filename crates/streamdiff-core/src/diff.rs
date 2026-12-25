@@ -1,6 +1,7 @@
 use crate::answers::{
     AnswerReport, Answers, Reply, TEXT_FIELD, VlmMatch, covers, flatten_json, score_answers,
 };
+use crate::clips::{ClipDiff, compute_set_diff};
 use crate::config::{ClockMode, GateThresholds};
 use crate::detection_diff::{DetectedBox, DetectionAgreement, FrameDetections, compare_detections};
 use crate::labels::{Accuracy, FrameSizes, Labels};
@@ -187,6 +188,8 @@ pub struct GateCheck {
     /// Over the limit, but the runs vary too much to call it a real change. It still fails if
     /// it's far over.
     pub within_noise: bool,
+    /// Passed without data, because this clip of a set has nothing in it for the rule to judge.
+    pub nothing_to_check: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -195,6 +198,9 @@ pub struct GateResult {
     pub checks: Vec<GateCheck>,
 }
 
+/// Compares the latest runs of a single video. Use `compute_set_diff` for files that may hold a set
+/// of clips.
+///
 /// `vlm_match` says which VLM answers count as the same. `det_classes` limits detection agreement to
 /// those class names; empty means all classes.
 pub fn compute_diff(
@@ -204,13 +210,25 @@ pub fn compute_diff(
     vlm_match: &VlmMatch,
     det_classes: &[String],
 ) -> Result<DiffReport> {
-    let base_conn = open_read_only(baseline_db)?;
-    let cand_conn = open_read_only(candidate_db)?;
+    let mut set = compute_set_diff(baseline_db, candidate_db, window_ms, vlm_match, det_classes)?;
+    match set.clips.pop() {
+        Some(ClipDiff { clip: None, diff }) => Ok(diff),
+        _ => bail!("the runs have a set of clips, not a single video"),
+    }
+}
 
-    let base_runs = latest_group(&base_conn)?;
-    let cand_runs = latest_group(&cand_conn)?;
-    let baseline = load_group_stats(&base_conn, &base_runs)?;
-    let candidate = load_group_stats(&cand_conn, &cand_runs)?;
+/// Compares two sets of repeated runs of one video, given their ids, latest first.
+pub(crate) fn diff_runs(
+    base_conn: &Connection,
+    cand_conn: &Connection,
+    base_runs: &[String],
+    cand_runs: &[String],
+    window_ms: f64,
+    vlm_match: &VlmMatch,
+    det_classes: &[String],
+) -> Result<DiffReport> {
+    let baseline = load_group_stats(base_conn, base_runs)?;
+    let candidate = load_group_stats(cand_conn, cand_runs)?;
 
     let mut warnings = Vec::new();
     if baseline.run_id == candidate.run_id {
@@ -303,8 +321,8 @@ pub fn compute_diff(
         }
     }
 
-    let base_use = load_frame_use(&base_conn, &baseline.run_id)?;
-    let cand_use = load_frame_use(&cand_conn, &candidate.run_id)?;
+    let base_use = load_frame_use(base_conn, &baseline.run_id)?;
+    let cand_use = load_frame_use(cand_conn, &candidate.run_id)?;
     let frames_mismatched = count_mismatched_frames(&base_use, &cand_use);
     if frames_mismatched > 0 {
         warnings.push(format!(
@@ -313,9 +331,9 @@ pub fn compute_diff(
     }
 
     let vlm = compute_vlm_agreement(
-        &base_conn,
+        base_conn,
         &baseline.run_id,
-        &cand_conn,
+        cand_conn,
         &candidate.run_id,
         vlm_match,
         |idx| processed(&base_use, idx) && processed(&cand_use, idx),
@@ -337,11 +355,11 @@ pub fn compute_diff(
         ));
     }
 
-    let mut base_dets = load_frame_detections(&base_conn, &baseline.run_id)?;
-    let mut cand_dets = load_frame_detections(&cand_conn, &candidate.run_id)?;
+    let mut base_dets = load_frame_detections(base_conn, &baseline.run_id)?;
+    let mut cand_dets = load_frame_detections(cand_conn, &candidate.run_id)?;
     if baseline.detections_total > 0 || candidate.detections_total > 0 {
-        let base_size = FrameSize::load(&base_conn, &baseline.run_id)?;
-        let cand_size = FrameSize::load(&cand_conn, &candidate.run_id)?;
+        let base_size = FrameSize::load(base_conn, &baseline.run_id)?;
+        let cand_size = FrameSize::load(cand_conn, &candidate.run_id)?;
         if base_size != cand_size {
             // Compare in original video pixels, since the models saw frames of different sizes.
             match (base_size.to_source(), cand_size.to_source()) {
@@ -481,8 +499,8 @@ pub fn compute_diff(
         }
     }
 
-    let base_win = load_window_stats(&base_conn, &base_runs, window_ms)?;
-    let cand_win = load_window_stats(&cand_conn, &cand_runs, window_ms)?;
+    let base_win = load_window_stats(base_conn, base_runs, window_ms)?;
+    let cand_win = load_window_stats(cand_conn, cand_runs, window_ms)?;
     let mut keys: Vec<i64> = base_win
         .keys()
         .chain(cand_win.keys())
@@ -544,8 +562,8 @@ fn setup_changes(baseline: &RunStats, candidate: &RunStats) -> Vec<SetupChange> 
         ("build".to_string(), text(&baseline.build_profile), text(&candidate.build_profile)),
         ("model_file".to_string(), text(&baseline.model_sha256), text(&candidate.model_sha256)),
     ];
-    // Reports show these elsewhere: the video has its own check, and the model is in the heading.
-    let shown = ["video_uri", "model.name", "model.version"].map(str::to_string);
+    // Reports show these elsewhere: videos and clips have checks, and the model is in the heading.
+    let shown = ["video_uri", "clips", "model.name", "model.version"].map(str::to_string);
     let settings = |run: &RunStats| {
         let mut out = BTreeMap::new();
         flatten_json(String::new(), run.config.clone(), &shown, &mut out);
@@ -766,6 +784,7 @@ pub fn evaluate_gate(report: &DiffReport, thresholds: &GateThresholds) -> GateRe
             actual,
             passed: actual.is_some_and(|a| a <= limit),
             within_noise: false,
+            nothing_to_check: false,
         })
     };
 
@@ -776,6 +795,7 @@ pub fn evaluate_gate(report: &DiffReport, thresholds: &GateThresholds) -> GateRe
             actual,
             passed: actual.is_some_and(|a| a >= limit),
             within_noise: false,
+            nothing_to_check: false,
         })
     };
 
@@ -939,6 +959,7 @@ pub fn evaluate_gate(report: &DiffReport, thresholds: &GateThresholds) -> GateRe
         actual: Some(if complete { 1.0 } else { 0.0 }),
         passed: complete,
         within_noise: false,
+        nothing_to_check: false,
     });
     // A debug build slows down every frame. Older files don't say which build they used.
     if let (true, Some(b), Some(c)) = (has_latency_rule, &base.build_profile, &cand.build_profile) {
@@ -948,6 +969,7 @@ pub fn evaluate_gate(report: &DiffReport, thresholds: &GateThresholds) -> GateRe
             actual: Some(if b == c { 1.0 } else { 0.0 }),
             passed: b == c,
             within_noise: false,
+            nothing_to_check: false,
         });
     }
     for (rule, allowed, same) in [
@@ -961,6 +983,7 @@ pub fn evaluate_gate(report: &DiffReport, thresholds: &GateThresholds) -> GateRe
                 actual: Some(if same { 1.0 } else { 0.0 }),
                 passed: same,
                 within_noise: false,
+                nothing_to_check: false,
             });
         }
     }
@@ -972,6 +995,7 @@ pub fn evaluate_gate(report: &DiffReport, thresholds: &GateThresholds) -> GateRe
         actual: Some(if same_clock { 1.0 } else { 0.0 }),
         passed: same_clock,
         within_noise: false,
+        nothing_to_check: false,
     });
     // In realtime the deadline also decides which frames are dropped, which affects every metric.
     let realtime = ClockMode::Realtime.as_str();
@@ -986,6 +1010,7 @@ pub fn evaluate_gate(report: &DiffReport, thresholds: &GateThresholds) -> GateRe
             actual: Some(if same { 1.0 } else { 0.0 }),
             passed: same,
             within_noise: false,
+            nothing_to_check: false,
         });
     }
     if !thresholds.allow_video_mismatch {
@@ -996,6 +1021,7 @@ pub fn evaluate_gate(report: &DiffReport, thresholds: &GateThresholds) -> GateRe
             actual: Some(if same { 1.0 } else { 0.0 }),
             passed: same,
             within_noise: false,
+            nothing_to_check: false,
         });
     }
 
@@ -1007,33 +1033,12 @@ pub fn evaluate_gate(report: &DiffReport, thresholds: &GateThresholds) -> GateRe
             actual: Some(if same { 1.0 } else { 0.0 }),
             passed: same,
             within_noise: false,
+            nothing_to_check: false,
         });
     }
 
     let passed = has_rules && checks.iter().all(|c| c.passed);
     GateResult { passed, checks }
-}
-
-/// Ids of the latest run and any repeats of it, latest first.
-fn latest_group(conn: &Connection) -> Result<Vec<String>> {
-    // Files from older versions have no groups, so every run is on its own.
-    let group = if has_column(conn, "runs", "group_id")? {
-        "COALESCE(group_id, run_id)"
-    } else {
-        "run_id"
-    };
-    let ids = conn
-        .prepare(&format!(
-            "SELECT run_id FROM runs
-             WHERE {group} = (SELECT {group} FROM runs ORDER BY created_at DESC LIMIT 1)
-             ORDER BY created_at DESC"
-        ))?
-        .query_map([], |r| r.get(0))?
-        .collect::<Result<Vec<String>, _>>()?;
-    if ids.is_empty() {
-        bail!("the run file has no runs in it");
-    }
-    Ok(ids)
 }
 
 /// Stats of the latest run, with latency, drops and errors combined over all of `run_ids`.
@@ -1250,7 +1255,7 @@ fn load_run_stats(conn: &Connection, run_id: &str) -> Result<RunStats> {
     })
 }
 
-fn has_column(conn: &Connection, table: &str, column: &str) -> Result<bool> {
+pub(crate) fn has_column(conn: &Connection, table: &str, column: &str) -> Result<bool> {
     Ok(conn.query_row(
         "SELECT COUNT(*) > 0 FROM information_schema.columns
          WHERE table_name = ?1 AND column_name = ?2",
@@ -1291,7 +1296,7 @@ fn load_window_stats(
     Ok(out)
 }
 
-fn metric_delta(
+pub(crate) fn metric_delta(
     name: &str,
     baseline: impl Into<Option<f64>>,
     candidate: impl Into<Option<f64>>,
@@ -1689,6 +1694,7 @@ mod tests {
                     build_profile: "release".to_string(),
                     model_sha256: None,
                     group_id: group_id.to_string(),
+                    clip: None,
                 })
                 .unwrap();
             for i in 0..10 {
@@ -2362,7 +2368,7 @@ mod tests {
             CREATE TABLE r (run_id TEXT PRIMARY KEY, model_name TEXT, model_version TEXT,
                 runtime TEXT, clock_mode TEXT, video_uri TEXT, video_sha256 TEXT,
                 hardware_info TEXT, config_json TEXT, created_at TEXT);
-            INSERT INTO r SELECT * EXCLUDE (status, tool_version, build_profile, model_sha256, group_id, source_width, source_height, frame_width, frame_height) FROM runs;
+            INSERT INTO r SELECT * EXCLUDE (clip, status, tool_version, build_profile, model_sha256, group_id, source_width, source_height, frame_width, frame_height) FROM runs;
             DROP TABLE runs;
             ALTER TABLE r RENAME TO runs;
             ALTER TABLE vlm_events DROP COLUMN tokens_in;

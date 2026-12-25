@@ -48,10 +48,8 @@ pub struct FfmpegVideoSource {
 
 impl FfmpegVideoSource {
     pub fn open(uri: &str, target_width: Option<u32>, target_height: Option<u32>) -> Result<Self> {
-        let is_rtsp = uri.starts_with("rtsp://") || uri.starts_with("rtsps://");
-        if !is_rtsp && !Path::new(uri).exists() {
-            bail!("video file not found: {uri}");
-        }
+        check_exists(uri)?;
+        let is_rtsp = is_rtsp(uri);
 
         let fps = probe_fps(uri)?;
         let sha256 = if is_rtsp {
@@ -94,6 +92,18 @@ impl FfmpegVideoSource {
             frame_bytes: (out_w as usize) * (out_h as usize) * 3,
         })
     }
+}
+
+fn is_rtsp(uri: &str) -> bool {
+    uri.starts_with("rtsp://") || uri.starts_with("rtsps://")
+}
+
+/// Streams aren't contacted, so they always pass.
+pub(crate) fn check_exists(uri: &str) -> Result<()> {
+    if !is_rtsp(uri) && !Path::new(uri).exists() {
+        bail!("video file not found: {uri}");
+    }
+    Ok(())
 }
 
 /// The length that goes with `target` when a frame's sides are `other` and `side`.

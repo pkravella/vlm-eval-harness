@@ -1,11 +1,12 @@
 use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use streamdiff_core::{
-    AccuracyReport, AnswerReport, Answers, DiffReport, EvalConfig, GateConfig, Labels, Noise, QueryTable, RunStats, RunSummary, SetupChange, BUILD_PROFILE, MIN_RUNS, TOOL_VERSION, VlmMatch, WrongAnswer,
-    compute_diff, evaluate_gate, hide_passwords, run_eval,
-    run_query,
+    AccuracyReport, AnswerReport, Answers, BUILD_PROFILE, Clip, DiffReport, EvalConfig, GateCheck, GateConfig,
+    Labels, MIN_RUNS, MetricDelta, Noise, QueryTable, RunStats, RunSummary, SetDiff, SetGate, SetupChange,
+    TOOL_VERSION, VlmMatch, WrongAnswer, compute_set_diff, evaluate_set_gate, hide_passwords, load_clip_answers,
+    load_clip_labels, run_eval, run_query,
 };
 
 #[derive(Parser)]
@@ -53,6 +54,9 @@ enum Commands {
         /// Tumbling window size (e.g. 500ms, 1s, 5s)
         #[arg(long, default_value = "1s")]
         window: String,
+        /// For a set of clips, show this one in full instead of a summary (repeatable)
+        #[arg(long = "clip", value_name = "NAME")]
+        clips: Vec<String>,
         #[command(flatten)]
         vlm: VlmArgs,
         /// Only count this class in det_agreement, its breakdown and worst frames (repeatable)
@@ -92,8 +96,9 @@ enum Commands {
 
 #[derive(Args)]
 struct VlmArgs {
-    /// Score both runs against the right VLM answers: JSON Lines with frame_idx and answer
-    #[arg(long, value_name = "FILE")]
+    /// Score both runs against the right VLM answers: JSON Lines with frame_idx and answer.
+    /// For a set of clips, a folder with NAME.jsonl for each clip
+    #[arg(long, value_name = "PATH")]
     answers: Option<PathBuf>,
     /// VLM JSON field to leave out of the scores, e.g. free text (repeatable, dotted path)
     #[arg(long = "ignore-vlm-field", value_name = "FIELD")]
@@ -130,8 +135,9 @@ fn parse_tolerance(raw: &str) -> Result<(String, f64), String> {
 
 #[derive(Args)]
 struct LabelArgs {
-    /// Score both runs against labels: COCO JSON, or MOTChallenge gt.txt
-    #[arg(long, value_name = "FILE")]
+    /// Score both runs against labels: COCO JSON, or MOTChallenge gt.txt. For a set of clips, a
+    /// folder with NAME.json or NAME.txt for each clip
+    #[arg(long, value_name = "PATH")]
     labels: Option<PathBuf>,
     /// Match a label class to the model's name for it, e.g. pedestrian=person (repeatable)
     #[arg(long = "label-class", value_name = "LABEL=NAME", requires = "labels", value_parser = parse_rename)]
@@ -139,15 +145,6 @@ struct LabelArgs {
     /// Number the labels use for the video's first frame [default: 1 for MOT, 0 for COCO frame_id]
     #[arg(long, value_name = "N", requires = "labels")]
     labels_start: Option<i64>,
-}
-
-impl LabelArgs {
-    fn load(&self) -> Result<Option<Labels>> {
-        self.labels
-            .as_ref()
-            .map(|path| Labels::load(path, self.labels_start, &self.label_classes))
-            .transpose()
-    }
 }
 
 fn parse_rename(raw: &str) -> Result<(String, String), String> {
@@ -203,6 +200,9 @@ fn real_main() -> Result<ExitCode> {
         } => {
             let mut cfg = EvalConfig::from_path(&config)?;
             if let Some(v) = video {
+                if !cfg.clips.is_empty() {
+                    bail!("--video can't replace the [[clips]] in the config");
+                }
                 cfg.video_uri = v;
             }
             if let Some(ver) = model_version {
@@ -219,19 +219,41 @@ fn real_main() -> Result<ExitCode> {
                     "warning: this is a debug build of streamdiff, so latency will be higher than normal; build with --release"
                 );
             }
-            let mut p95s = Vec::new();
+            cfg.check_clips()?;
+            let clips: Vec<Option<&Clip>> = if cfg.clips.is_empty() {
+                vec![None]
+            } else {
+                cfg.clips.iter().map(Some).collect()
+            };
+            let mut p95s = vec![Vec::new(); clips.len()];
             for i in 0..repeat {
-                if repeat > 1 {
-                    println!("[{}/{repeat}]", i + 1);
+                for (j, clip) in clips.iter().enumerate() {
+                    let mut heading = Vec::new();
+                    if repeat > 1 {
+                        heading.push(format!("{}/{repeat}", i + 1));
+                    }
+                    if let Some(clip) = clip {
+                        heading.push(format!("clip {} ({} of {})", clip.name, j + 1, clips.len()));
+                    }
+                    if !heading.is_empty() {
+                        println!("[{}]", heading.join(", "));
+                    }
+                    let summary = run_eval(&cfg, *clip, &out, append || i > 0 || j > 0);
+                    let summary = match clip {
+                        Some(c) => summary.with_context(|| format!("clip '{}' failed", c.name))?,
+                        None => summary?,
+                    };
+                    print_run_summary(&summary);
+                    p95s[j].push(summary.latency_p95_ms);
                 }
-                let summary = run_eval(&cfg, &out, append || i > 0)?;
-                print_run_summary(&summary);
-                p95s.push(summary.latency_p95_ms);
             }
             if repeat > 1 {
-                let min = p95s.iter().copied().fold(f64::INFINITY, f64::min);
-                let max = p95s.iter().copied().fold(0.0, f64::max);
-                println!("{repeat} runs, latency p95 from {min:.2}ms to {max:.2}ms");
+                for (clip, p95s) in clips.iter().zip(&p95s) {
+                    let min = p95s.iter().copied().fold(f64::INFINITY, f64::min);
+                    let max = p95s.iter().copied().fold(0.0, f64::max);
+                    let name = clip.map_or(String::new(), |c| format!("{}: ", c.name));
+                    println!("{name}{repeat} runs, latency p95 from {min:.2}ms to {max:.2}ms");
+                }
             }
             Ok(ExitCode::SUCCESS)
         }
@@ -239,24 +261,45 @@ fn real_main() -> Result<ExitCode> {
             baseline,
             candidate,
             window,
+            clips,
             vlm,
             det_classes,
             labels,
             format,
         } => {
-            let window_ms = parse_duration_ms(&window)?;
-            let mut report =
-                compute_diff(&baseline, &candidate, window_ms, &vlm.matching(), &det_classes)?;
-            if let Some(labels) = labels.load()? {
-                report.add_labels(&baseline, &candidate, &labels)?;
+            let mut set = compare(&baseline, &candidate, &window, &vlm, &det_classes, &labels)?;
+            if !clips.is_empty() {
+                let known = set.names().join(", ");
+                if let Some(name) = clips.iter().find(|c| !set.names().contains(&c.as_str())) {
+                    bail!("there's no clip called '{name}' to compare; the clips are: {}", if known.is_empty() { "none" } else { &known });
+                }
+                set.clips.retain(|c| c.clip.as_ref().is_some_and(|name| clips.contains(name)));
             }
-            if let Some(path) = &vlm.answers {
-                report.add_answers(&baseline, &candidate, &Answers::load(path)?)?;
-            }
-            match format {
-                OutputFormat::Table => print_diff_table(&report),
-                OutputFormat::Json => println!("{}", serde_json::to_string_pretty(&report)?),
-                OutputFormat::Markdown => print_diff_markdown(&report),
+            match (format, set.single()) {
+                (OutputFormat::Table, Some(report)) => print_diff_table(report),
+                (OutputFormat::Markdown, Some(report)) => print_diff_markdown(report),
+                (OutputFormat::Json, Some(report)) => {
+                    println!("{}", serde_json::to_string_pretty(report)?);
+                }
+                (OutputFormat::Json, None) => {
+                    println!("{}", serde_json::to_string_pretty(&set_json(&set))?);
+                }
+                (OutputFormat::Table, None) if !clips.is_empty() => {
+                    for c in &set.clips {
+                        println!("=== clip {} ===", c.clip.as_deref().unwrap_or("-"));
+                        print_diff_table(&c.diff);
+                        println!();
+                    }
+                }
+                (OutputFormat::Markdown, None) if !clips.is_empty() => {
+                    for c in &set.clips {
+                        println!("## Clip `{}`\n", c.clip.as_deref().unwrap_or("-"));
+                        print_diff_markdown(&c.diff);
+                        println!();
+                    }
+                }
+                (OutputFormat::Table, None) => print_set_table(&set),
+                (OutputFormat::Markdown, None) => print_set_markdown(&set),
             }
             Ok(ExitCode::SUCCESS)
         }
@@ -270,92 +313,33 @@ fn real_main() -> Result<ExitCode> {
             labels,
             format,
         } => {
-            let window_ms = parse_duration_ms(&window)?;
             let gate_cfg = GateConfig::from_path(&rules)?;
-            let mut report =
-                compute_diff(&baseline, &candidate, window_ms, &vlm.matching(), &det_classes)?;
-            if let Some(labels) = labels.load()? {
-                report.add_labels(&baseline, &candidate, &labels)?;
-            }
-            if let Some(path) = &vlm.answers {
-                report.add_answers(&baseline, &candidate, &Answers::load(path)?)?;
-            }
-            let result = evaluate_gate(&report, &gate_cfg.thresholds);
+            let set = compare(&baseline, &candidate, &window, &vlm, &det_classes, &labels)?;
+            let result = evaluate_set_gate(&set, &gate_cfg.thresholds);
 
-            match format {
-                OutputFormat::Json => {
-                    let payload = serde_json::json!({
-                        "gate": result,
-                        "diff": report,
+            match (format, set.single()) {
+                (OutputFormat::Json, Some(report)) => {
+                    let gate = serde_json::json!({
+                        "passed": result.passed,
+                        "checks": result.clips[0].checks,
                     });
+                    let payload = serde_json::json!({ "gate": gate, "diff": report });
                     println!("{}", serde_json::to_string_pretty(&payload)?);
                 }
-                OutputFormat::Table | OutputFormat::Markdown => {
+                (OutputFormat::Json, None) => {
+                    let payload = serde_json::json!({ "gate": result, "diff": set_json(&set) });
+                    println!("{}", serde_json::to_string_pretty(&payload)?);
+                }
+                (_, Some(report)) => {
                     for w in &report.warnings {
                         eprintln!("warning: {w}");
                     }
-                    println!(
-                        "{:<28} {:>10} {:>10}  {}",
-                        "RULE", "ACTUAL", "LIMIT", "STATUS"
-                    );
-                    for c in &result.checks {
-                        let status = match (c.passed, c.actual) {
-                            (true, _) if c.within_noise => "PASS (within noise)",
-                            (true, _) => "PASS",
-                            (false, _) if c.within_noise => "FAIL (within noise)",
-                            (false, Some(_)) => "FAIL",
-                            (false, None) => "FAIL (no data)",
-                        };
-                        println!(
-                            "{:<28} {:>10} {:>10.3}  {}",
-                            c.rule,
-                            fmt_opt(c.actual, |v| format!("{v:.3}")),
-                            c.limit,
-                            status
-                        );
-                    }
-                    if let Some(c) = result.checks.iter().find(|c| c.within_noise) {
-                        println!(
-                            "\nLatency is over the limit, but it varies too much between runs to call that a real change.{} More runs would help.",
-                            if c.passed { "" } else { " It fails because it's more than twice the limit." }
-                        );
-                    }
-                    if report.baseline.runs.min(report.candidate.runs) < MIN_RUNS
-                        && result
-                            .checks
-                            .iter()
-                            .any(|c| c.rule == "latency_p95_pct_increase" && !c.passed && c.actual.is_some())
-                    {
-                        println!(
-                            "\nThis could be normal variation. Record at least {MIN_RUNS} runs of each, e.g. with `run --repeat 5`, to rule that out."
-                        );
-                    }
-                    if result.checks.iter().any(|c| c.rule == "drop_rate_max" && c.actual.is_none())
-                        && report.candidate.clock_mode == "deterministic"
-                    {
-                        println!(
-                            "\ndrop_rate_max needs a run with clock_mode = \"realtime\". Deterministic runs never drop frames."
-                        );
-                    }
-                    for what in ["runtime", "hardware"] {
-                        if result.checks.iter().any(|c| c.rule == format!("same_{what}") && !c.passed) {
-                            println!(
-                                "\nThe runs didn't use the same {what}, which changes latency. If that's what you're testing, set allow_{what}_mismatch = true."
-                            );
-                        }
-                    }
-                    if let Some(c) =
-                        result.checks.iter().find(|c| c.rule == "compared_frames_min" && !c.passed)
-                    {
-                        println!(
-                            "\nToo many frames were dropped or failed in one of the runs to judge quality. To accept fewer, set compared_frames_min (now {}).",
-                            c.limit
-                        );
-                    }
-                    if !result.passed && result.checks.iter().all(|c| c.passed) {
+                    print_checks(&result.clips[0].checks, report);
+                    if !result.passed && result.clips[0].checks.iter().all(|c| c.passed) {
                         println!("FAIL: the rules file sets no thresholds");
                     }
                 }
+                (_, None) => print_set_gate(&set, &result),
             }
 
             if result.passed {
@@ -372,6 +356,271 @@ fn real_main() -> Result<ExitCode> {
             }
             Ok(ExitCode::SUCCESS)
         }
+    }
+}
+
+/// Compares two files, scoring them against labels and answers if there are any.
+fn compare(
+    baseline: &Path,
+    candidate: &Path,
+    window: &str,
+    vlm: &VlmArgs,
+    det_classes: &[String],
+    labels: &LabelArgs,
+) -> Result<SetDiff> {
+    let window_ms = parse_duration_ms(window)?;
+    let mut set = compute_set_diff(baseline, candidate, window_ms, &vlm.matching(), det_classes)?;
+    if set.single().is_some() {
+        let report = &mut set.clips[0].diff;
+        if let Some(path) = &labels.labels {
+            let labels = Labels::load(path, labels.labels_start, &labels.label_classes)?;
+            report.add_labels(baseline, candidate, &labels)?;
+        }
+        if let Some(path) = &vlm.answers {
+            report.add_answers(baseline, candidate, &Answers::load(path)?)?;
+        }
+        return Ok(set);
+    }
+    if let Some(dir) = &labels.labels {
+        let labels = load_clip_labels(dir, &set.names(), labels.labels_start, &labels.label_classes)?;
+        set.add_labels(baseline, candidate, &labels)?;
+    }
+    if let Some(dir) = &vlm.answers {
+        let answers = load_clip_answers(dir, &set.names())?;
+        set.add_answers(baseline, candidate, &answers)?;
+    }
+    Ok(set)
+}
+
+fn print_checks(checks: &[GateCheck], report: &DiffReport) {
+    println!(
+        "{:<28} {:>10} {:>10}  {}",
+        "RULE", "ACTUAL", "LIMIT", "STATUS"
+    );
+    for c in checks {
+        let status = match (c.passed, c.actual) {
+            (true, _) if c.nothing_to_check => "PASS (nothing to check)",
+            (true, _) if c.within_noise => "PASS (within noise)",
+            (true, _) => "PASS",
+            (false, _) if c.within_noise => "FAIL (within noise)",
+            (false, Some(_)) => "FAIL",
+            (false, None) => "FAIL (no data)",
+        };
+        println!(
+            "{:<28} {:>10} {:>10.3}  {}",
+            c.rule,
+            fmt_opt(c.actual, |v| format!("{v:.3}")),
+            c.limit,
+            status
+        );
+    }
+    if let Some(c) = checks.iter().find(|c| c.within_noise) {
+        println!(
+            "\nLatency is over the limit, but it varies too much between runs to call that a real change.{} More runs would help.",
+            if c.passed { "" } else { " It fails because it's more than twice the limit." }
+        );
+    }
+    if report.baseline.runs.min(report.candidate.runs) < MIN_RUNS
+        && checks
+            .iter()
+            .any(|c| c.rule == "latency_p95_pct_increase" && !c.passed && c.actual.is_some())
+    {
+        println!(
+            "\nThis could be normal variation. Record at least {MIN_RUNS} runs of each, e.g. with `run --repeat 5`, to rule that out."
+        );
+    }
+    if checks.iter().any(|c| c.rule == "drop_rate_max" && c.actual.is_none())
+        && report.candidate.clock_mode == "deterministic"
+    {
+        println!(
+            "\ndrop_rate_max needs a run with clock_mode = \"realtime\". Deterministic runs never drop frames."
+        );
+    }
+    for what in ["runtime", "hardware"] {
+        if checks.iter().any(|c| c.rule == format!("same_{what}") && !c.passed) {
+            println!(
+                "\nThe runs didn't use the same {what}, which changes latency. If that's what you're testing, set allow_{what}_mismatch = true."
+            );
+        }
+    }
+    if let Some(c) =
+        checks.iter().find(|c| c.rule == "compared_frames_min" && !c.passed)
+    {
+        println!(
+            "\nToo many frames were dropped or failed in one of the runs to judge quality. To accept fewer, set compared_frames_min (now {}).",
+            c.limit
+        );
+    }
+}
+
+fn set_json(set: &SetDiff) -> serde_json::Value {
+    serde_json::json!({
+        "missing_clips": set.missing_clips,
+        "average": set.average(),
+        "clips": set.clips,
+    })
+}
+
+/// Metrics for the table of clips, with whether to show the baseline's value too. Agreement only
+/// has one value.
+const SET_METRICS: [(&str, bool); 9] = [
+    ("latency_p95_ms", true),
+    ("drop_rate", true),
+    ("error_rate", true),
+    ("det_agreement", false),
+    ("recall", true),
+    ("precision", true),
+    ("vlm_ttft_p95_ms", true),
+    ("vlm_event_agreement", false),
+    ("answer_accuracy", true),
+];
+
+/// A header and one row per clip, then the average. Leaves out metrics that no clip has.
+fn set_rows(set: &SetDiff) -> Vec<Vec<String>> {
+    let average = set.average();
+    let shown: Vec<_> = SET_METRICS
+        .into_iter()
+        .filter(|(name, _)| match *name {
+            // Zero everywhere unless frames were dropped.
+            "drop_rate" => set.clips.iter().any(|c| c.diff.baseline.frames_dropped + c.diff.candidate.frames_dropped > 0),
+            _ => set.clips.iter().any(|c| c.diff.deltas.iter().any(|d| d.name == *name)),
+        })
+        .collect();
+    let row = |name: &str, deltas: &[MetricDelta]| {
+        let cells = shown.iter().map(|(metric, both)| {
+            let digits = if metric.ends_with("_ms") { 1 } else { 3 };
+            let show = |v| fmt_opt(v, |v| format!("{v:.digits$}"));
+            match deltas.iter().find(|d| d.name == *metric) {
+                Some(d) if *both => format!("{} -> {}", show(d.baseline), show(d.candidate)),
+                Some(d) => show(d.candidate),
+                None => "-".to_string(),
+            }
+        });
+        std::iter::once(name.to_string()).chain(cells).collect::<Vec<_>>()
+    };
+    let mut rows = vec![
+        std::iter::once("clip".to_string()).chain(shown.iter().map(|(m, _)| m.to_string())).collect(),
+    ];
+    rows.extend(set.clips.iter().map(|c| row(c.clip.as_deref().unwrap_or("-"), &c.diff.deltas)));
+    if set.clips.len() > 1 {
+        rows.push(row("(average)", &average));
+    }
+    rows
+}
+
+/// Everything there is to warn about, including clips that are missing.
+fn set_warnings(set: &SetDiff) -> Vec<String> {
+    let missing = set.missing_clips.iter().map(|m| {
+        let side = match (m.in_baseline, m.in_candidate) {
+            (true, _) => "the candidate has",
+            (_, true) => "the baseline has",
+            _ => "both files have",
+        };
+        format!("clip {}: {side} no run of it, so it wasn't compared", m.clip)
+    });
+    let rest = set.warnings().into_iter().map(|(clips, text)| match &clips[..] {
+        [] => text.to_string(),
+        [clip] => format!("clip {clip}: {text}"),
+        _ => format!("clips {}: {text}", clips.join(", ")),
+    });
+    missing.chain(rest).collect()
+}
+
+fn print_set_table(set: &SetDiff) {
+    for w in set_warnings(set) {
+        println!("warning: {w}");
+    }
+    let first = &set.clips[0].diff;
+    for (side, run) in [("baseline: ", &first.baseline), ("candidate:", &first.candidate)] {
+        println!(
+            "{side} {} {} ({}, {}, {} clips{})",
+            run.model_name, run.model_version, run.runtime, run.clock_mode, set.clips.len(), fmt_runs(run)
+        );
+    }
+    println!();
+    if !first.setup_changes.is_empty() {
+        println!("{:<30} {:<46} CANDIDATE", "SETUP DIFFERENCE", "BASELINE");
+        for [setting, b, c] in first.setup_changes.iter().map(setup_row) {
+            println!("{setting:<30} {b:<46} {c}");
+        }
+        println!();
+    }
+    let rows = set_rows(set);
+    let widths: Vec<usize> = (0..rows[0].len())
+        .map(|i| rows.iter().map(|r| r[i].chars().count()).max().unwrap_or(0))
+        .collect();
+    for (i, row) in rows.iter().enumerate() {
+        let cells: Vec<String> = row
+            .iter()
+            .zip(&widths)
+            .enumerate()
+            .map(|(j, (cell, w))| {
+                let cell = if i == 0 { cell.to_uppercase() } else { cell.clone() };
+                if j == 0 { format!("{cell:<w$}") } else { format!("{cell:>w$}") }
+            })
+            .collect();
+        println!("{}", cells.join("  "));
+    }
+    println!("\nTo see one clip in full, add --clip NAME.");
+}
+
+fn print_set_markdown(set: &SetDiff) {
+    println!("### `streamdiff` comparison\n");
+    for w in set_warnings(set) {
+        println!("> **Warning:** {w}\n");
+    }
+    let first = &set.clips[0].diff;
+    for (side, run) in [("Baseline", &first.baseline), ("Candidate", &first.candidate)] {
+        println!(
+            "- **{side}:** `{} {}` (`{}`, `{}`, {} clips{})",
+            run.model_name, run.model_version, run.runtime, run.clock_mode, set.clips.len(), fmt_runs(run)
+        );
+    }
+    println!();
+    print_setup_markdown(first);
+    for (i, row) in set_rows(set).iter().enumerate() {
+        let cells: Vec<String> = row.iter().map(|c| c.replace('|', "\\|")).collect();
+        println!("| {} |", cells.join(" | "));
+        if i == 0 {
+            println!("|---{}|", "|---:".repeat(row.len() - 1));
+        }
+    }
+}
+
+fn print_set_gate(set: &SetDiff, result: &SetGate) {
+    for w in set_warnings(set) {
+        eprintln!("warning: {w}");
+    }
+    let width = set.clips.iter().filter_map(|c| c.clip.as_ref()).chain(set.missing_clips.iter().map(|m| &m.clip));
+    let width = width.map(|n| n.chars().count()).max().unwrap_or(0).max(4);
+    println!("{:<width$}  RESULT", "CLIP");
+    for gate in &result.clips {
+        let failed: Vec<&str> =
+            gate.checks.iter().filter(|c| !c.passed).map(|c| c.rule.as_str()).collect();
+        let status = match gate.passed {
+            true if gate.checks.iter().any(|c| c.within_noise) => "PASS (within noise)".to_string(),
+            true => "PASS".to_string(),
+            false if failed.is_empty() => "FAIL (no rules)".to_string(),
+            false => format!("FAIL: {}", failed.join(", ")),
+        };
+        println!("{:<width$}  {status}", gate.clip.as_deref().unwrap_or("-"));
+    }
+    for m in &result.missing_clips {
+        println!("{:<width$}  FAIL: missing", m.clip);
+    }
+    for (gate, clip) in result.clips.iter().zip(&set.clips) {
+        // A pass within noise needs explaining too.
+        if gate.checks.iter().any(|c| !c.passed || c.within_noise) {
+            println!("\nClip {}:", gate.clip.as_deref().unwrap_or("-"));
+            print_checks(&gate.checks, &clip.diff);
+        }
+    }
+    let total = result.clips.len() + result.missing_clips.len();
+    let passed = result.clips.iter().filter(|c| c.passed).count();
+    if result.clips.iter().any(|c| !c.passed && c.checks.iter().all(|c| c.passed)) {
+        println!("\nFAIL: the rules file sets no thresholds");
+    } else {
+        println!("\n{}: {passed} of {total} clips passed", if result.passed { "PASS" } else { "FAIL" });
     }
 }
 
@@ -668,6 +917,18 @@ fn print_diff_table(report: &DiffReport) {
     }
 }
 
+fn print_setup_markdown(report: &DiffReport) {
+    if !report.setup_changes.is_empty() {
+        println!("| Setup difference | Baseline | Candidate |");
+        println!("|---|---|---|");
+        for row in report.setup_changes.iter().map(setup_row) {
+            let [setting, b, c] = row.map(|cell| cell.replace('|', "\\|").replace('`', "'"));
+            println!("| `{setting}` | `{b}` | `{c}` |");
+        }
+        println!();
+    }
+}
+
 fn print_diff_markdown(report: &DiffReport) {
     println!("### `streamdiff` comparison\n");
     for w in &report.warnings {
@@ -689,15 +950,7 @@ fn print_diff_markdown(report: &DiffReport) {
         report.candidate.clock_mode,
         fmt_runs(&report.candidate)
     );
-    if !report.setup_changes.is_empty() {
-        println!("| Setup difference | Baseline | Candidate |");
-        println!("|---|---|---|");
-        for row in report.setup_changes.iter().map(setup_row) {
-            let [setting, b, c] = row.map(|cell| cell.replace('|', "\\|").replace('`', "'"));
-            println!("| `{setting}` | `{b}` | `{c}` |");
-        }
-        println!();
-    }
+    print_setup_markdown(report);
     println!("| Metric | Baseline | Candidate | Delta | % |");
     println!("|---|---:|---:|---:|---:|");
     for d in &report.deltas {

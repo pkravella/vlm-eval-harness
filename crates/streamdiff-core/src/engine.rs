@@ -1,5 +1,5 @@
 use crate::clock::{ClockController, FrameAction};
-use crate::config::{ClockMode, EvalConfig};
+use crate::config::{Clip, ClockMode, EvalConfig};
 use crate::redact::hide_passwords;
 use crate::runner::{Runner, build_runner};
 use crate::schema::{FrameError, FrameEvent, RunMeta, WindowMetric};
@@ -56,15 +56,27 @@ struct WindowAcc {
 }
 
 /// `append` adds this run to the latest group in the file, as another run of the same setup.
-pub fn run_eval(cfg: &EvalConfig, out_path: &Path, append: bool) -> Result<RunSummary> {
-    let mut source =
-        FfmpegVideoSource::open(&cfg.video_uri, cfg.target_width, cfg.target_height)?;
+///
+/// If the config has clips, call this for each of them, with `append` for all but the first.
+/// Every clip gets a freshly loaded model, so nothing carries over from the one before.
+pub fn run_eval(
+    cfg: &EvalConfig,
+    clip: Option<&Clip>,
+    out_path: &Path,
+    append: bool,
+) -> Result<RunSummary> {
+    if clip.is_none() && !cfg.clips.is_empty() {
+        bail!("the config has several clips; say which one to run");
+    }
+    let uri = clip.map_or(&cfg.video_uri, |c| &c.video_uri);
+    let mut source = FfmpegVideoSource::open(uri, cfg.target_width, cfg.target_height)?;
     let mut runner = build_runner(&cfg.runner)?;
-    run_loop(cfg, &mut source, runner.as_mut(), out_path, append)
+    run_loop(cfg, clip, &mut source, runner.as_mut(), out_path, append)
 }
 
 pub(crate) fn run_loop(
     cfg: &EvalConfig,
+    clip: Option<&Clip>,
     source: &mut dyn VideoSource,
     runner: &mut dyn Runner,
     out_path: &Path,
@@ -74,11 +86,11 @@ pub(crate) fn run_loop(
     let config_json = serde_json::to_string(cfg)?;
     let hardware_info = format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH);
     let model_sha256 = cfg.runner.model_file().map(hash_model).transpose()?;
-    let group_id = match latest_run(out_path)?.filter(|_| append) {
+    let group_id = match latest_run(out_path, clip.map(|c| c.name.as_str()))?.filter(|_| append) {
         Some(last) => {
             for (what, same) in [
                 ("config", last.config_json == config_json),
-                ("video", last.video_sha256 == source.meta().sha256),
+                ("video", last.video_sha256.as_ref().is_none_or(|v| *v == source.meta().sha256)),
                 ("runtime", last.runtime == runner.runtime_name()),
                 ("hardware", last.hardware_info == hardware_info),
                 ("streamdiff version", last.tool_version.as_deref() == Some(TOOL_VERSION)),
@@ -104,7 +116,7 @@ pub(crate) fn run_loop(
         model_version: cfg.model.version.clone(),
         runtime: runner.runtime_name().to_string(),
         clock_mode: cfg.clock_mode.as_str().to_string(),
-        video_uri: cfg.video_uri.clone(),
+        video_uri: clip.map_or(&cfg.video_uri, |c| &c.video_uri).clone(),
         video_sha256: source.meta().sha256.clone(),
         source_width: source.meta().source_width,
         source_height: source.meta().source_height,
@@ -117,6 +129,7 @@ pub(crate) fn run_loop(
         build_profile: BUILD_PROFILE.to_string(),
         model_sha256,
         group_id,
+        clip: clip.map(|c| c.name.clone()),
     };
     store.write_run(meta)?;
 
@@ -424,6 +437,7 @@ mod tests {
     fn test_config() -> EvalConfig {
         EvalConfig {
             video_uri: "fake".to_string(),
+            clips: Vec::new(),
             clock_mode: ClockMode::Deterministic,
             deadline_ms: 5.0,
             max_frames: None,
@@ -461,7 +475,7 @@ mod tests {
     fn run_fake(cfg: &EvalConfig, runner: &mut dyn Runner) -> (Result<RunSummary>, DiffReport) {
         let mut source = fake_source();
         let path = std::env::temp_dir().join(format!("streamdiff-{}.duckdb", Uuid::new_v4()));
-        let summary = run_loop(cfg, &mut source, runner, &path, false);
+        let summary = run_loop(cfg, None, &mut source, runner, &path, false);
         let report = compute_diff(&path, &path, 1000.0, &crate::answers::VlmMatch::default(), &[]).unwrap();
         std::fs::remove_file(&path).unwrap();
         (summary, report)
@@ -473,7 +487,7 @@ mod tests {
         let run = |cfg: &EvalConfig, video: &str, append: bool| {
             let mut source = fake_source();
             source.meta.sha256 = video.to_string();
-            run_loop(cfg, &mut source, &mut FailingRunner(vec![]), &path, append)
+            run_loop(cfg, None, &mut source, &mut FailingRunner(vec![]), &path, append)
         };
         let runs = || compute_diff(&path, &path, 1000.0, &crate::answers::VlmMatch::default(), &[]).unwrap().baseline.runs;
 
@@ -496,11 +510,42 @@ mod tests {
     }
 
     #[test]
+    fn clips_and_their_repeats_share_a_group() {
+        let path = std::env::temp_dir().join(format!("streamdiff-{}.duckdb", Uuid::new_v4()));
+        let clip = |name: &str| Clip { name: name.to_string(), video_uri: format!("{name}.mp4") };
+        let mut cfg = test_config();
+        cfg.video_uri.clear();
+        cfg.clips = vec![clip("a"), clip("b")];
+        let run = |cfg: &EvalConfig, i: usize, video: &str, append| {
+            let mut source = fake_source();
+            source.meta.sha256 = video.to_string();
+            run_loop(cfg, Some(&cfg.clips[i]), &mut source, &mut FailingRunner(vec![]), &path, append)
+        };
+        run(&cfg, 0, "a", false).unwrap();
+        run(&cfg, 1, "b", true).unwrap();
+        run(&cfg, 0, "a", true).unwrap();
+        // Each clip is checked against its own video, not the one that ran last.
+        let err = run(&cfg, 1, "a", true).unwrap_err().to_string();
+        assert!(err.contains("different video"), "{err}");
+        let mut other = cfg.clone();
+        other.clips.pop();
+        let err = run(&other, 0, "a", true).unwrap_err().to_string();
+        assert!(err.contains("different config"), "{err}");
+        assert!(run_eval(&cfg, None, &path, false).is_err());
+
+        let saved = sql(&path, "SELECT clip, video_uri, COUNT(*), COUNT(DISTINCT group_id) FROM runs GROUP BY ALL ORDER BY clip");
+        let groups = sql(&path, "SELECT COUNT(DISTINCT group_id) FROM runs");
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(saved, [["a", "a.mp4", "2", "1"], ["b", "b.mp4", "1", "1"]]);
+        assert_eq!(groups, [["1"]]);
+    }
+
+    #[test]
     fn a_run_is_not_appended_to_one_from_another_runtime() {
         // E.g. CPU and CoreML builds of the same commit.
         let path = std::env::temp_dir().join(format!("streamdiff-{}.duckdb", Uuid::new_v4()));
         let run = |runner: &mut dyn Runner, append| {
-            run_loop(&test_config(), &mut fake_source(), runner, &path, append)
+            run_loop(&test_config(), None, &mut fake_source(), runner, &path, append)
         };
         run(&mut FailingRunner(vec![]), false).unwrap();
         let err = run(&mut SamplingRunner, true).unwrap_err().to_string();
@@ -521,7 +566,7 @@ mod tests {
             }
         }
         let path = std::env::temp_dir().join(format!("streamdiff-{}.duckdb", Uuid::new_v4()));
-        let summary = run_loop(&test_config(), &mut fake_source(), &mut Leaky, &path, false).unwrap();
+        let summary = run_loop(&test_config(), None, &mut fake_source(), &mut Leaky, &path, false).unwrap();
         let saved = sql(&path, "SELECT message FROM frame_errors");
         std::fs::remove_file(&path).unwrap();
         assert_eq!(summary.first_error.as_deref(), Some("http://***@a/v1 is down"));
@@ -540,7 +585,7 @@ mod tests {
         std::fs::write(&model, "weights").unwrap();
         let mut cfg = test_config();
         cfg.runner = toml::from_str(&format!("type = 'onnx_yolo'\nmodel_path = '{}'", model.display())).unwrap();
-        let run = |append| run_loop(&cfg, &mut fake_source(), &mut FailingRunner(vec![]), &db, append);
+        let run = |append| run_loop(&cfg, None, &mut fake_source(), &mut FailingRunner(vec![]), &db, append);
         let recorded = || {
             sql(&db, "SELECT tool_version, build_profile, model_sha256 FROM runs ORDER BY created_at DESC LIMIT 1").remove(0)
         };
@@ -573,7 +618,7 @@ mod tests {
             ("build_profile = 'other'", "build"),
         ] {
             let path = std::env::temp_dir().join(format!("streamdiff-{}.duckdb", Uuid::new_v4()));
-            let run = |append| run_loop(&test_config(), &mut fake_source(), &mut FailingRunner(vec![]), &path, append);
+            let run = |append| run_loop(&test_config(), None, &mut fake_source(), &mut FailingRunner(vec![]), &path, append);
             run(false).unwrap();
             duckdb::Connection::open(&path).unwrap().execute_batch(&format!("UPDATE runs SET {change}")).unwrap();
             let err = run(true).unwrap_err().to_string();
@@ -688,7 +733,7 @@ mod tests {
         let (db, copy) = (path(), path());
         let mut runner = CopyingRunner { db: db.clone(), copy: copy.clone() };
         let mut source = FakeSource { frames: 65, ..fake_source() };
-        run_loop(&test_config(), &mut source, &mut runner, &db, false).unwrap();
+        run_loop(&test_config(), None, &mut source, &mut runner, &db, false).unwrap();
 
         let saved: i64 = duckdb::Connection::open(&copy)
             .unwrap()

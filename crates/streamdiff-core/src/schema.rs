@@ -25,6 +25,8 @@ pub struct RunMeta {
     pub model_sha256: Option<String>,
     /// Shared by repeated runs of one setup, which are compared together.
     pub group_id: String,
+    /// Which clip of a set this run covers. `None` for a config with a single video.
+    pub clip: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

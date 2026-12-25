@@ -1,0 +1,22 @@
+# Runs one model over several clips. diff and gate then compare them clip by clip.
+
+clock_mode = "deterministic"
+max_frames = 300   # per clip
+# warmup_frames = 5 # per clip, since each clip loads the model again
+
+# Labels and expected answers are found by clip name, e.g. labels/street.txt for --labels labels.
+[[clips]]
+name = "street"
+video_uri = "street.mp4"
+
+[[clips]]
+video_uri = "parking.mp4" # called "parking", after the file
+
+[model]
+name = "stub-detector"
+version = "0.1.0"
+
+[runner]
+type = "stub"
+simulated_latency_ms = 8.0
+detections_per_frame = 2
