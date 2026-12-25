@@ -19,6 +19,7 @@ Implemented:
 - OpenAI-compatible local VLM runner (`openai_vlm`): JPEG base64 frame encoding, SSE streaming for true TTFT measurement, non-streaming fallback, canonical JSON extraction (including from ` ```json ` fences or surrounding text), and optional bearer token via `api_key_env`
 - Recall and precision against MOTChallenge or COCO labels
 - VLM accuracy against expected answers
+- Sets of clips, compared and gated clip by clip
 - CLI: `run`, `diff` (table / JSON / Markdown for PR comments, incl. frame-by-frame `det_agreement` with a per-class breakdown, detection flicker, track fragmentation, box IoU jitter, `vlm_ttft_p50/p95`, `vlm_total_p95`, and frame-aligned `vlm_event_agreement` scored per JSON field), `gate`, `query`
 - Custom model runner (`stdio_jsonl`): connect any program, such as a PyTorch script, through stdin and stdout
 - `stub` runner for zero-dependency smoke tests and CI checks
@@ -100,6 +101,36 @@ done
 
 - `--append` needs the same config, video, runtime, hardware, model file and streamdiff build as the runs already in the file. For models behind a VLM server or your own program, it can't tell if the model changed, so start a new file if it did.
 - Latency, drop and deadline figures are averages over the runs. Detections and VLM answers come from the latest run. For a VLM server that caches prompts, also see below.
+
+### Testing on several clips
+
+One video rarely covers everything a model has to handle. List several in the config instead of `video_uri`, as in [`examples/clips_eval.toml`](examples/clips_eval.toml):
+
+```toml
+[[clips]]
+name = "street"
+video_uri = "street.mp4"
+
+[[clips]]
+video_uri = "parking.mp4" # called "parking", after the file
+```
+
+`run`, `diff` and `gate` then work as before:
+
+```bash
+cargo run --release -- run --config examples/clips_eval.toml --out baseline.duckdb
+cargo run --release -- run --config examples/clips_eval.toml --out candidate.duckdb
+cargo run --release -- diff baseline.duckdb candidate.duckdb
+cargo run --release -- diff baseline.duckdb candidate.duckdb --clip street
+```
+
+- `diff` shows one row per clip and an average that counts every clip equally. `--clip` shows a clip in full.
+- `gate` checks every rule on every clip and passes only if they all pass, so a bad clip can't hide in the average. It also fails if either run is missing a clip. If you add a clip, record the baseline again.
+- More clips means more chances for latency to be over the limit by luck, so use `--repeat` with latency rules. Each repeat goes through all the clips.
+- `--labels` and `--answers` take a folder with a file for each clip, named after it: `street.txt` or `street.json` for labels, `street.jsonl` for answers. A clip without a file fails the rules that need one.
+- A clip can be empty on purpose, to check for false alarms. If neither run finds anything, `det_agreement_min` skips that clip, as long as the rule has data on another one. Recall and precision rules do the same if the labels say the clip is empty. That takes COCO labels, since MOT files can't be empty.
+- `max_frames` and `warmup_frames` apply to each clip. The model is loaded again for each one, so no state carries over.
+- In SQL, `runs.clip` has the clip's name. The JSON output for a set lists its clips under `clips`, or `diff.clips` and `gate.clips` for `gate`.
 
 ### Scoring against labels
 

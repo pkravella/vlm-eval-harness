@@ -1,4 +1,5 @@
 pub mod answers;
+pub mod clips;
 pub mod clock;
 pub mod config;
 pub mod detection_diff;
@@ -17,11 +18,12 @@ pub mod vlm;
 pub mod yolo;
 
 pub use answers::{AnswerReport, Answers, FieldAccuracy, VlmMatch, WrongAnswer};
-pub use config::{ClockMode, EvalConfig, GateConfig, GateThresholds, ModelConfig, RunnerConfig};
+pub use clips::{ClipDiff, ClipGate, MissingClip, SetDiff, SetGate, compute_set_diff, evaluate_set_gate, load_clip_answers, load_clip_labels};
+pub use config::{Clip, ClockMode, EvalConfig, GateConfig, GateThresholds, ModelConfig, RunnerConfig};
 pub use labels::{Accuracy, ClassAccuracy, Labels};
 pub use noise::{MIN_RUNS, Noise};
 pub use detection_diff::{ClassAgreement, DetectionAgreement, FrameDisagreement};
-pub use diff::{AccuracyReport, DiffReport, GateResult, MetricDelta, RunStats, SetupChange, WindowDelta, compute_diff, evaluate_gate};
+pub use diff::{AccuracyReport, DiffReport, GateCheck, GateResult, MetricDelta, RunStats, SetupChange, WindowDelta, compute_diff, evaluate_gate};
 pub use engine::{BUILD_PROFILE, RunSummary, TOOL_VERSION, run_eval};
 pub use redact::hide_passwords;
 pub use schema::{Detection, FrameError, FrameEvent, RunMeta, VlmEvent, WindowMetric};

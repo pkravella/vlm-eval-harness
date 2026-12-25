@@ -23,11 +23,12 @@ CREATE TABLE IF NOT EXISTS runs (
     source_height   BIGINT,
     frame_width     BIGINT,
     frame_height    BIGINT,
-    group_id        TEXT, -- shared by repeated runs of one setup
+    group_id        TEXT, -- shared by repeated runs of one setup, over all its clips
     tool_version    TEXT,
     build_profile   TEXT, -- 'debug' or 'release'
     model_sha256    TEXT, -- NULL if the runner doesn't load a model file itself
-    status          TEXT -- 'running' until the run finishes, then 'complete'
+    status          TEXT, -- 'running' until the run finishes, then 'complete'
+    clip            TEXT -- NULL if the config has a single video
 );
 
 CREATE TABLE IF NOT EXISTS frame_events (
@@ -97,6 +98,7 @@ ALTER TABLE runs ADD COLUMN IF NOT EXISTS status TEXT;
 ALTER TABLE runs ADD COLUMN IF NOT EXISTS tool_version TEXT;
 ALTER TABLE runs ADD COLUMN IF NOT EXISTS build_profile TEXT;
 ALTER TABLE runs ADD COLUMN IF NOT EXISTS model_sha256 TEXT;
+ALTER TABLE runs ADD COLUMN IF NOT EXISTS clip TEXT;
 ALTER TABLE vlm_events ADD COLUMN IF NOT EXISTS tokens_in BIGINT;
 ALTER TABLE vlm_events ADD COLUMN IF NOT EXISTS cached_tokens BIGINT;
 "#;
@@ -236,8 +238,8 @@ fn writer_loop(mut conn: Connection, rx: crossbeam_channel::Receiver<StoreMsg>) 
             StoreMsg::Run(r) => {
                 run_id = Some(r.run_id.clone());
                 conn.execute(
-                    "INSERT OR REPLACE INTO runs (run_id, model_name, model_version, runtime, clock_mode, video_uri, video_sha256, hardware_info, config_json, created_at, group_id, source_width, source_height, frame_width, frame_height, tool_version, build_profile, model_sha256, status)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, 'running')",
+                    "INSERT OR REPLACE INTO runs (run_id, model_name, model_version, runtime, clock_mode, video_uri, video_sha256, hardware_info, config_json, created_at, group_id, source_width, source_height, frame_width, frame_height, tool_version, build_profile, model_sha256, clip, status)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, 'running')",
                     params![
                         r.run_id,
                         r.model_name,
@@ -257,6 +259,7 @@ fn writer_loop(mut conn: Connection, rx: crossbeam_channel::Receiver<StoreMsg>) 
                         r.tool_version,
                         r.build_profile,
                         r.model_sha256,
+                        r.clip,
                     ],
                 )?;
             }
@@ -393,7 +396,8 @@ fn flush_batches(
 pub struct LatestRun {
     pub group_id: String,
     pub config_json: String,
-    pub video_sha256: String,
+    /// The video last used for the clip being added. `None` if the group doesn't have it yet.
+    pub video_sha256: Option<String>,
     pub runtime: String,
     pub hardware_info: String,
     /// These are `None` in files from older versions. `model_sha256` can also be `None` because
@@ -403,8 +407,8 @@ pub struct LatestRun {
     pub model_sha256: Option<String>,
 }
 
-/// `None` if the file doesn't exist or has no runs.
-pub fn latest_run(path: &Path) -> Result<Option<LatestRun>> {
+/// `None` if the file doesn't exist or has no runs. `clip` is the one about to be recorded.
+pub fn latest_run(path: &Path, clip: Option<&str>) -> Result<Option<LatestRun>> {
     if !path.exists() {
         return Ok(None);
     }
@@ -414,11 +418,15 @@ pub fn latest_run(path: &Path) -> Result<Option<LatestRun>> {
     conn.execute_batch(SCHEMA_SQL)
         .context("failed to initialize duckdb schema")?;
     let mut stmt = conn.prepare(
-        "SELECT COALESCE(group_id, run_id), config_json, video_sha256, hardware_info,
-                tool_version, build_profile, model_sha256, runtime
-         FROM runs ORDER BY created_at DESC LIMIT 1",
+        "SELECT COALESCE(group_id, run_id), config_json,
+                (SELECT video_sha256 FROM runs v
+                 WHERE COALESCE(v.group_id, v.run_id) = COALESCE(r.group_id, r.run_id)
+                   AND v.clip IS NOT DISTINCT FROM ?1
+                 ORDER BY v.created_at DESC LIMIT 1),
+                hardware_info, tool_version, build_profile, model_sha256, runtime
+         FROM runs r ORDER BY created_at DESC LIMIT 1",
     )?;
-    let mut rows = stmt.query([])?;
+    let mut rows = stmt.query([clip])?;
     Ok(match rows.next()? {
         Some(r) => Some(LatestRun {
             group_id: r.get(0)?,

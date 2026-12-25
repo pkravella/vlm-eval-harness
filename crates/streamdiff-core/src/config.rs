@@ -1,5 +1,7 @@
+use crate::video::check_exists;
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Deserializer, Serialize};
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
 
@@ -106,10 +108,24 @@ impl RunnerConfig {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Clip {
+    /// Identifies the clip in both runs. `EvalConfig::from_path` fills it in from the file name.
+    #[serde(default)]
+    pub name: String,
+    pub video_uri: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EvalConfig {
+    /// Empty when `clips` is used instead.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub video_uri: String,
+    /// Videos to run as one set, compared clip by clip.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub clips: Vec<Clip>,
     #[serde(default = "default_clock_mode")]
     pub clock_mode: ClockMode,
     #[serde(default = "default_deadline_ms")]
@@ -132,8 +148,45 @@ impl EvalConfig {
     pub fn from_path(path: &Path) -> Result<Self> {
         let raw = fs::read_to_string(path)
             .with_context(|| format!("failed to read config file {}", path.display()))?;
-        toml::from_str(&raw)
-            .with_context(|| format!("failed to parse eval config {}", path.display()))
+        let mut config: Self = toml::from_str(&raw)
+            .with_context(|| format!("failed to parse eval config {}", path.display()))?;
+        config
+            .name_clips()
+            .with_context(|| format!("invalid eval config {}", path.display()))?;
+        Ok(config)
+    }
+
+    fn name_clips(&mut self) -> Result<()> {
+        if self.video_uri.is_empty() == self.clips.is_empty() {
+            bail!("set either video_uri or [[clips]]");
+        }
+        let mut names = BTreeSet::new();
+        for clip in &mut self.clips {
+            if clip.name.is_empty() {
+                // A stream's address says little about it, and can hold a password.
+                if clip.video_uri.contains("://") {
+                    bail!("a clip that isn't a file needs a name");
+                }
+                clip.name = Path::new(&clip.video_uri)
+                    .file_stem()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .context("a clip has no video_uri")?;
+            }
+            // Names are also used to find each clip's labels and answers.
+            if clip.name.contains(['/', '\\']) {
+                bail!("clip name '{}' can't contain slashes", clip.name);
+            }
+            // Some file systems ignore case.
+            if !names.insert(clip.name.to_lowercase()) {
+                bail!("two clips are called '{}'; give each its own name", clip.name);
+            }
+        }
+        Ok(())
+    }
+
+    /// Finds missing files before the first clip runs, rather than partway through the set.
+    pub fn check_clips(&self) -> Result<()> {
+        self.clips.iter().try_for_each(|clip| check_exists(&clip.video_uri))
     }
 }
 
@@ -422,10 +475,59 @@ mod tests {
         }
     }
 
+    fn load_eval(videos: &str) -> Result<EvalConfig> {
+        let path = std::env::temp_dir().join(format!("streamdiff-{}.toml", uuid::Uuid::new_v4()));
+        let text = format!("{videos}\n[model]\nname = 'm'\nversion = '1'\n[runner]\ntype = 'stub'\n");
+        fs::write(&path, text).unwrap();
+        let result = EvalConfig::from_path(&path);
+        fs::remove_file(&path).unwrap();
+        result
+    }
+
+    #[test]
+    fn clips_are_named_after_their_files() {
+        let cfg = load_eval(
+            "[[clips]]\nvideo_uri = 'a/street.v2.mp4'\n[[clips]]\nname = 'gate'\nvideo_uri = 'rtsp://u:pw@cam/1'",
+        )
+        .unwrap();
+        let names: Vec<_> = cfg.clips.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, ["street.v2", "gate"]);
+        // A single video's config is saved as it always was.
+        let single = serde_json::to_value(load_eval("video_uri = 'v.mp4'").unwrap()).unwrap();
+        assert!(single.get("clips").is_none());
+    }
+
+    #[test]
+    fn clip_lists_that_cannot_work_are_rejected() {
+        for (videos, expected) in [
+            ("", "either video_uri or"),
+            ("clips = []", "either video_uri or"),
+            ("video_uri = 'v.mp4'\n[[clips]]\nvideo_uri = 'a.mp4'", "either video_uri or"),
+            ("[[clips]]\nvideo_uri = 'x/cam.mp4'\n[[clips]]\nvideo_uri = 'y/Cam.mp4'", "two clips"),
+            ("[[clips]]\nvideo_uri = 'rtsp://u:pw@cam'", "needs a name"),
+            ("[[clips]]\nvideo_uri = 'a.mp4'\nname = '../a'", "slashes"),
+            ("[[clips]]\nvideo_uri = ''", "no video_uri"),
+            ("[[clips]]\nvideo_url = 'a.mp4'", "unknown field"),
+        ] {
+            let err = format!("{:#}", load_eval(videos).unwrap_err());
+            assert!(err.contains(expected) && !err.contains("pw@"), "{videos}: {err}");
+        }
+    }
+
+    #[test]
+    fn a_missing_clip_is_found_before_running() {
+        let real = concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml");
+        let cfg = load_eval(&format!(
+            "[[clips]]\nvideo_uri = '{real}'\n[[clips]]\nvideo_uri = 'gone.mp4'"
+        ))
+        .unwrap();
+        assert!(cfg.check_clips().unwrap_err().to_string().contains("gone.mp4"));
+    }
+
     #[test]
     fn example_configs_load() {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples");
-        for name in ["eval", "yolo_eval", "vlm_eval", "custom_eval"] {
+        for name in ["eval", "yolo_eval", "vlm_eval", "custom_eval", "clips_eval"] {
             EvalConfig::from_path(&dir.join(format!("{name}.toml"))).unwrap();
         }
         GateConfig::from_path(&dir.join("gate.toml")).unwrap();

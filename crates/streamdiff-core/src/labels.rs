@@ -98,7 +98,7 @@ impl Labels {
         Ok(labels)
     }
 
-    fn rename(&mut self, renames: &[(String, String)]) -> Result<()> {
+    pub(crate) fn rename(&mut self, renames: &[(String, String)]) -> Result<()> {
         let renames: BTreeMap<&str, &str> =
             renames.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect();
         for from in renames.keys() {
