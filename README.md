@@ -16,8 +16,9 @@ Implemented:
 - Deterministic and real-time clock controllers (with frame dropping, deadline tracking, and `warmup_frames`)
 - Background DuckDB writer thread with normalized `runs`, `frame_events`, `detections`, `vlm_events`, `frame_errors`, and `window_metrics` tables
 - YOLO ONNX runner (`onnx_yolo`) via `ort` with aspect-preserving letterboxing, `[1, 4+C, N]` and end-to-end `[1, N, 6]` decoding, class-aware NMS, optional `labels_path`, and a built-in ByteTrack-style two-stage IoU tracker (`coreml` / `cuda` / `tensorrt` Cargo feature flags)
-- OpenAI-compatible local VLM runner (`openai_vlm`): JPEG base64 frame encoding, SSE streaming for true TTFT measurement, non-streaming fallback, canonical JSON extraction (including ` ```json ` fences), and optional bearer token via `api_key_env`
+- OpenAI-compatible local VLM runner (`openai_vlm`): JPEG base64 frame encoding, SSE streaming for true TTFT measurement, non-streaming fallback, canonical JSON extraction (including from ` ```json ` fences or surrounding text), and optional bearer token via `api_key_env`
 - Recall and precision against MOTChallenge or COCO labels
+- VLM accuracy against expected answers
 - CLI: `run`, `diff` (table / JSON / Markdown for PR comments, incl. frame-by-frame `det_agreement` with a per-class breakdown, detection flicker, track fragmentation, box IoU jitter, `vlm_ttft_p50/p95`, `vlm_total_p95`, and frame-aligned `vlm_event_agreement` scored per JSON field), `gate`, `query`
 - Custom model runner (`stdio_jsonl`): connect any program, such as a PyTorch script, through stdin and stdout
 - `stub` runner for zero-dependency smoke tests and CI checks
@@ -71,7 +72,7 @@ cargo run --release -- query candidate.duckdb "SELECT COUNT(*), AVG(latency_ms) 
 - By default `diff` and `gate` use the latest run in each file. Runs made with `--repeat` or `--append` count as one set.
 - The gate fails if a rule has no data to check, if no rules are set, or if the runs used different videos (override with `allow_video_mismatch = true`).
 - It also fails if the runs covered different frames, for example because `max_frames`, `warmup_frames` or the sampling rate changed (override with `allow_frame_mismatch = true`). Dropped and failed frames don't count here, since they have their own rules.
-- Quality rules (agreement, recall, precision and track fragmentation) fail if both runs processed fewer than 90% of the frames they should have, because of drops or failures. Scores from the few remaining frames can look better than the model is. Set `compared_frames_min` to change it, for example if you expect a realtime run to drop more.
+- Quality rules (agreement, recall, precision, answer accuracy and track fragmentation) fail if both runs processed fewer than 90% of the frames they should have, because of drops or failures. Scores from the few remaining frames can look better than the model is. Set `compared_frames_min` to change it, for example if you expect a realtime run to drop more.
 - `drop_rate_max` needs `clock_mode = "realtime"`, because deterministic runs never drop frames. `deadline_miss_rate_max`, and any rule on realtime runs, needs both runs to use the same `deadline_ms`.
 - The gate also fails if one run is realtime and the other deterministic, because realtime latency includes time spent waiting.
 - Rates and scores in gate rules are shares from 0 to 1, so 5% is `0.05`. Only `latency_p95_pct_increase` is a percentage. Limits outside that range and misspelled settings are errors.
@@ -117,9 +118,39 @@ cargo run --release -- diff baseline.duckdb candidate.duckdb --labels gt.txt
 - MOT rows flagged 0, MOT distractor classes and COCO `iscrowd` areas count neither for nor against a model. An `iscrowd` area only covers detections of its own class.
 - Scores depend on the model's confidence threshold, so compare models at the thresholds you'd use in production.
 
+### Scoring VLM answers
+
+`vlm_event_agreement` compares the two runs' answers frame by frame, one JSON field at a time. Values must be equal unless you say otherwise. These options work with `diff` and `gate`:
+
+- `--vlm-tolerance score=0.05` counts numbers as equal if they're at most that far apart.
+- `--vlm-any-order tags` ignores the order of a list. Lists inside it, such as boxes, keep theirs.
+- `--vlm-ignore-case` ignores upper and lower case in all answers.
+- `--ignore-vlm-field summary` leaves a field out. Reworded text never matches, so use this for free text.
+
+Use dots for nested fields, such as `zone.id`. A tolerance or any-order path also covers everything under it, and `(root)` means an answer that is itself a list. Except for `--vlm-ignore-case`, each option can be repeated.
+
+Agreement can't tell you which model is right. For that, write down the right answers, one line per frame:
+
+```json
+{"frame_idx": 30, "answer": {"person_present": true, "hazard": false}}
+{"frame_idx": 60, "answer": {"person_present": true, "hazard": true}}
+```
+
+```bash
+cargo run --release -- diff baseline.duckdb candidate.duckdb --answers answers.jsonl
+```
+
+- `answer_accuracy` is the share of expected fields a model got right, averaged over frames. Only fields in your answer count, so you can leave out free text. Anything extra a model says is ignored.
+- An answer can be an object, a list, or text in quotes for models that reply in plain text.
+- Frames count from the start of the video, beginning at 0. Only frames that both runs processed are scored, so skip warmup frames and pick ones that `sample_every_n_frames` keeps.
+- The gate rules are `answer_accuracy_min` and `answer_accuracy_decrease_max`.
+
+If a reply has other text around its JSON, the JSON is still used. If it has several separate JSON objects, the whole reply is compared as text.
+
 ### VLM runs
 
 - **Failed requests:** a timeout, server error, empty reply or reply cut off by `max_tokens` is saved in `frame_errors` and the run continues. It stops if warmup fails, 5 frames in a row fail, or every frame fails. Failed frames don't count towards latency. The gate allows none unless you set `error_rate_max`.
+- **Rejected settings:** if a server doesn't accept `max_tokens` or `temperature`, set it to `"none"` to leave it out of requests. The server's defaults then apply, and its default temperature usually makes answers vary between runs.
 - **Unfinished runs:** `diff` warns about a run that stopped early, and `gate` fails.
 - **Prompt caching:** servers such as Ollama reuse work for images they've already seen, so running the same video twice can look several times faster. If the server reports cached tokens, `diff` warns when the two runs used the cache differently, and `gate` fails if you set a latency rule. Not every server reports them.
 - **Avoiding the cache:** restart the server before each run, or set `avoid_prompt_cache = true` for both runs. The second option adds a unique tag to each prompt, which can change the model's answers.
