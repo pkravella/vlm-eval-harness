@@ -2,6 +2,7 @@ use crate::config::{ClockMode, GateThresholds};
 use crate::detection_diff::{DetectedBox, DetectionAgreement, FrameDetections, compare_detections};
 use crate::labels::{Accuracy, FrameSizes, Labels};
 use crate::noise::{self, Noise};
+use crate::redact::hide_passwords;
 use crate::store::open_read_only;
 use crate::tracker::box_iou;
 use anyhow::{Context, Result, bail};
@@ -106,9 +107,10 @@ pub struct SetupChange {
 #[derive(Debug, Clone, Serialize)]
 pub struct MetricDelta {
     pub name: String,
-    pub baseline: f64,
-    pub candidate: f64,
-    pub delta: f64,
+    /// `None` when that run has no data for this metric.
+    pub baseline: Option<f64>,
+    pub candidate: Option<f64>,
+    pub delta: Option<f64>,
     pub pct_change: Option<f64>,
     /// Only for latency metrics with enough repeated runs on both sides.
     pub noise: Option<Noise>,
@@ -204,6 +206,12 @@ pub fn compute_diff(
     let candidate = load_group_stats(&cand_conn, &cand_runs)?;
 
     let mut warnings = Vec::new();
+    if baseline.run_id == candidate.run_id {
+        warnings.push(
+            "the baseline and candidate are the same run, so nothing can differ; check the file paths"
+                .to_string(),
+        );
+    }
     if baseline.video_sha256 != candidate.video_sha256 {
         warnings.push(format!(
             "video mismatch: baseline={} candidate={}",
@@ -229,6 +237,12 @@ pub fn compute_diff(
         warnings.push(format!(
             "hardware mismatch: baseline={} candidate={}",
             baseline.hardware_info, candidate.hardware_info
+        ));
+    }
+    if baseline.runtime != candidate.runtime {
+        warnings.push(format!(
+            "runtime mismatch: baseline={} candidate={}, so latency differences may not come from the model",
+            baseline.runtime, candidate.runtime
         ));
     }
 
@@ -396,8 +410,8 @@ pub fn compute_diff(
         }
         deltas.push(metric_delta(
             "det_flicker_rate",
-            baseline.det_flicker_rate.unwrap_or(0.0),
-            candidate.det_flicker_rate.unwrap_or(0.0),
+            baseline.det_flicker_rate,
+            candidate.det_flicker_rate,
         ));
         if baseline.unique_tracks > 0 || candidate.unique_tracks > 0 {
             deltas.push(metric_delta(
@@ -407,18 +421,18 @@ pub fn compute_diff(
             ));
             deltas.push(metric_delta(
                 "track_frag_rate",
-                baseline.track_frag_rate.unwrap_or(0.0),
-                candidate.track_frag_rate.unwrap_or(0.0),
+                baseline.track_frag_rate,
+                candidate.track_frag_rate,
             ));
             deltas.push(metric_delta(
                 "mean_track_len_frames",
-                baseline.mean_track_len_frames.unwrap_or(0.0),
-                candidate.mean_track_len_frames.unwrap_or(0.0),
+                baseline.mean_track_len_frames,
+                candidate.mean_track_len_frames,
             ));
             deltas.push(metric_delta(
                 "box_iou_jitter",
-                baseline.box_iou_jitter.unwrap_or(0.0),
-                candidate.box_iou_jitter.unwrap_or(0.0),
+                baseline.box_iou_jitter,
+                candidate.box_iou_jitter,
             ));
         }
     }
@@ -426,18 +440,18 @@ pub fn compute_diff(
     if baseline.vlm_events_total > 0 || candidate.vlm_events_total > 0 {
         deltas.push(metric_delta(
             "vlm_ttft_p50_ms",
-            baseline.vlm_ttft_p50_ms.unwrap_or(0.0),
-            candidate.vlm_ttft_p50_ms.unwrap_or(0.0),
+            baseline.vlm_ttft_p50_ms,
+            candidate.vlm_ttft_p50_ms,
         ));
         deltas.push(metric_delta(
             "vlm_ttft_p95_ms",
-            baseline.vlm_ttft_p95_ms.unwrap_or(0.0),
-            candidate.vlm_ttft_p95_ms.unwrap_or(0.0),
+            baseline.vlm_ttft_p95_ms,
+            candidate.vlm_ttft_p95_ms,
         ));
         deltas.push(metric_delta(
             "vlm_total_p95_ms",
-            baseline.vlm_total_p95_ms.unwrap_or(0.0),
-            candidate.vlm_total_p95_ms.unwrap_or(0.0),
+            baseline.vlm_total_p95_ms,
+            candidate.vlm_total_p95_ms,
         ));
         if let Some(agree) = vlm.agreement {
             deltas.push(metric_delta("vlm_event_agreement", 1.0, agree));
@@ -517,7 +531,7 @@ fn setup_changes(baseline: &RunStats, candidate: &RunStats) -> Vec<SetupChange> 
         let mut out = BTreeMap::new();
         flatten_json(String::new(), run.config.clone(), &shown, &mut out);
         out.retain(|_, v| !v.is_null());
-        out.values_mut().for_each(hide_passwords);
+        out.values_mut().for_each(hide_passwords_in);
         out
     };
     let (mut base, mut cand) = (settings(baseline), settings(candidate));
@@ -533,18 +547,10 @@ fn setup_changes(baseline: &RunStats, candidate: &RunStats) -> Vec<SetupChange> 
         .collect()
 }
 
-/// Turns `scheme://user:password@host` into `scheme://***@host`, since reports get shared.
-fn hide_passwords(value: &mut Value) {
+fn hide_passwords_in(value: &mut Value) {
     match value {
-        Value::String(s) => {
-            if let Some(start) = s.find("://").map(|i| i + 3) {
-                let end = s[start..].find(['/', '?', '#']).map_or(s.len(), |i| start + i);
-                if let Some(at) = s[start..end].rfind('@') {
-                    s.replace_range(start..start + at, "***");
-                }
-            }
-        }
-        Value::Array(items) => items.iter_mut().for_each(hide_passwords),
+        Value::String(s) => *s = hide_passwords(s),
+        Value::Array(items) => items.iter_mut().for_each(hide_passwords_in),
         _ => {}
     }
 }
@@ -870,6 +876,20 @@ pub fn evaluate_gate(report: &DiffReport, thresholds: &GateThresholds) -> GateRe
             within_noise: false,
         });
     }
+    for (rule, allowed, same) in [
+        ("same_runtime", thresholds.allow_runtime_mismatch, base.runtime == cand.runtime),
+        ("same_hardware", thresholds.allow_hardware_mismatch, base.hardware_info == cand.hardware_info),
+    ] {
+        if has_latency_rule && !allowed {
+            checks.push(GateCheck {
+                rule: rule.to_string(),
+                limit: 1.0,
+                actual: Some(if same { 1.0 } else { 0.0 }),
+                passed: same,
+                within_noise: false,
+            });
+        }
+    }
     // Realtime latency includes time spent waiting for the model, and only realtime runs drop frames.
     let same_clock = base.clock_mode == cand.clock_mode;
     checks.push(GateCheck {
@@ -1111,6 +1131,8 @@ fn load_run_stats(conn: &Connection, run_id: &str) -> Result<RunStats> {
         } else {
             (0, None)
         };
+    // Older versions saved these as they were.
+    let first_error = first_error.map(|e| hide_passwords(&e));
     let frames_tried = frames_due - frames_dropped + frames_failed;
 
     let denom = frames_total.max(1) as f64;
@@ -1195,19 +1217,22 @@ fn load_window_stats(
     Ok(out)
 }
 
-fn metric_delta(name: &str, baseline: f64, candidate: f64) -> MetricDelta {
-    let delta = candidate - baseline;
-    let pct_change = if baseline.abs() > 1e-3 {
-        Some((delta / baseline) * 100.0)
-    } else {
-        None
-    };
+fn metric_delta(
+    name: &str,
+    baseline: impl Into<Option<f64>>,
+    candidate: impl Into<Option<f64>>,
+) -> MetricDelta {
+    let (baseline, candidate) = (baseline.into(), candidate.into());
+    let delta = baseline.zip(candidate).map(|(b, c)| c - b);
     MetricDelta {
         name: name.to_string(),
         baseline,
         candidate,
         delta,
-        pct_change,
+        pct_change: baseline
+            .filter(|b| b.abs() > 1e-3)
+            .zip(delta)
+            .map(|(b, delta)| delta / b * 100.0),
         noise: None,
     }
 }
@@ -1684,6 +1709,16 @@ mod tests {
             db
         }
 
+        /// Gives run 1 another id, since two real runs never share one.
+        fn renumber_run(&self) {
+            let conn = Connection::open(&self.0).unwrap();
+            for table in ["runs", "frame_events", "detections", "vlm_events", "frame_errors"] {
+                if has_column(&conn, table, "run_id").unwrap() {
+                    conn.execute(&format!("UPDATE {table} SET run_id = 'other' WHERE run_id = '1'"), []).unwrap();
+                }
+            }
+        }
+
         fn add_boxes(&self, class_name: &str, xs: &[f32]) {
             let store = StoreWriter::open(&self.0).unwrap();
             let dets = xs
@@ -1745,7 +1780,7 @@ mod tests {
         let swapped = compute_diff(&person.0, &chair.0, 1000.0, &[], &[]).unwrap();
         assert!(!gate(&swapped, rules));
         let delta = swapped.deltas.iter().find(|d| d.name == "det_agreement");
-        assert_eq!(delta.map(|d| d.candidate), Some(0.0));
+        assert_eq!(delta.and_then(|d| d.candidate), Some(0.0));
         assert!(swapped.warnings.iter().any(|w| w.contains("class names")));
     }
 
@@ -1858,6 +1893,7 @@ mod tests {
             db.add_run("1", "video", 10.0, &["x"; 10]);
             Connection::open(&db.0).unwrap().execute_batch(sql).unwrap();
         }
+        b.renumber_run();
         compute_diff(&a.0, &b.0, 1000.0, &[], &[]).unwrap()
     }
 
@@ -2112,6 +2148,66 @@ mod tests {
     }
 
     #[test]
+    fn different_runtimes_or_hardware_warn_and_fail_latency_rules_unless_allowed() {
+        let latency_rules =
+            ["latency_p95_pct_increase = 15.0", "deadline_miss_rate_max = 0.1", "vlm_ttft_p95_ms_max = 800.0"];
+        for (column, check, allow) in [
+            ("runtime", "same_runtime", "allow_runtime_mismatch"),
+            ("hardware_info", "same_hardware", "allow_hardware_mismatch"),
+        ] {
+            let report = diff_after_sql("", &format!("UPDATE runs SET {column} = 'other'"));
+            assert!(report.warnings.iter().any(|w| w.contains("candidate=other")), "{:?}", report.warnings);
+            for rule in latency_rules {
+                assert_eq!(failed_check(&report, rule), [check]);
+                assert!(gate(&report, &format!("{rule}\n{allow} = true")));
+            }
+            // Agreement doesn't depend on speed.
+            assert!(gate(&report, "vlm_event_agreement_min = 0.9"));
+        }
+    }
+
+    #[test]
+    fn comparing_a_run_with_itself_warns() {
+        let (a, b) = (TempDb::new(), TempDb::new());
+        a.add_run("1", "video", 10.0, &[]);
+        b.add_run("2", "video", 10.0, &[]);
+        let warns = |a: &TempDb, b: &TempDb| {
+            let report = compute_diff(&a.0, &b.0, 1000.0, &[], &[]).unwrap();
+            report.warnings.iter().any(|w| w.contains("same run"))
+        };
+        assert!(warns(&a, &a));
+        assert!(!warns(&a, &b));
+    }
+
+    #[test]
+    fn passwords_in_saved_errors_are_not_shown() {
+        // Files from older versions have them.
+        let sql = "INSERT INTO frame_errors VALUES ('1', 0, 0.0, 'request to http://me:secret@a/v1 failed')";
+        let report = diff_after_sql("", sql);
+        assert_eq!(report.candidate.first_error.as_deref(), Some("request to http://***@a/v1 failed"));
+        assert!(!serde_json::to_string(&report).unwrap().contains("secret"));
+    }
+
+    #[test]
+    fn metrics_a_run_has_no_data_for_are_missing_rather_than_zero() {
+        let tracked = TempDb::with_boxes("person", &[0.0, 0.0, 0.0]);
+        let untracked = TempDb::with_boxes("person", &[0.0, 0.0, 0.0]);
+        let conn = Connection::open(&untracked.0).unwrap();
+        conn.execute_batch("UPDATE detections SET track_id = NULL").unwrap();
+        drop(conn);
+        let report = compute_diff(&tracked.0, &untracked.0, 1000.0, &[], &[]).unwrap();
+        for name in ["track_frag_rate", "mean_track_len_frames", "box_iou_jitter"] {
+            let d = report.deltas.iter().find(|d| d.name == name).unwrap();
+            assert!(d.baseline.is_some(), "{name}");
+            assert_eq!((d.candidate, d.delta, d.pct_change), (None, None, None), "{name}");
+        }
+
+        let report = diff_runs("video", &["a"], &[], &[]);
+        let ttft = report.deltas.iter().find(|d| d.name == "vlm_ttft_p95_ms").unwrap();
+        assert_eq!((ttft.baseline, ttft.candidate), (Some(1.0), None));
+    }
+
+    #[test]
     fn two_models_with_the_same_file_warn() {
         let run = |version: &str| format!("UPDATE runs SET model_sha256 = 'abc', model_version = '{version}'");
         let warns = |a: &str, b: &str| {
@@ -2209,7 +2305,7 @@ mod tests {
         assert_eq!((acc.baseline.recall, acc.baseline.precision), (Some(1.0), Some(1.0)));
         assert_eq!((acc.candidate.recall, acc.candidate.precision), (Some(0.5), Some(0.5)));
         for name in ["recall", "precision"] {
-            assert_eq!(report.deltas.iter().find(|d| d.name == name).unwrap().delta, -0.5);
+            assert_eq!(report.deltas.iter().find(|d| d.name == name).unwrap().delta, Some(-0.5));
         }
 
         for rule in ["recall_min", "precision_min"] {
@@ -2267,6 +2363,7 @@ mod tests {
             for (db, sql) in [(&a, base_sql), (&b, cand_sql)] {
                 Connection::open(&db.0).unwrap().execute_batch(sql).unwrap();
             }
+            b.renumber_run();
             let report = compute_diff(&a.0, &b.0, 1000.0, &[], &[]).unwrap();
             (report.detection_agreement.agreement, report.warnings)
         };

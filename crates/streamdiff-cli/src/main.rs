@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use streamdiff_core::{
     AccuracyReport, DiffReport, EvalConfig, GateConfig, Labels, Noise, QueryTable, RunStats, RunSummary, SetupChange, BUILD_PROFILE, MIN_RUNS, TOOL_VERSION,
-    compute_diff, evaluate_gate, run_eval,
+    compute_diff, evaluate_gate, hide_passwords, run_eval,
     run_query,
 };
 
@@ -145,7 +145,7 @@ fn main() -> ExitCode {
     match real_main() {
         Ok(code) => code,
         Err(err) => {
-            eprintln!("error: {err:#}");
+            eprintln!("error: {}", hide_passwords(&format!("{err:#}")));
             ExitCode::from(2)
         }
     }
@@ -294,6 +294,13 @@ fn real_main() -> Result<ExitCode> {
                         println!(
                             "\ndrop_rate_max needs a run with clock_mode = \"realtime\". Deterministic runs never drop frames."
                         );
+                    }
+                    for what in ["runtime", "hardware"] {
+                        if result.checks.iter().any(|c| c.rule == format!("same_{what}") && !c.passed) {
+                            println!(
+                                "\nThe runs didn't use the same {what}, which changes latency. If that's what you're testing, set allow_{what}_mismatch = true."
+                            );
+                        }
                     }
                     if let Some(c) =
                         result.checks.iter().find(|c| c.rule == "compared_frames_min" && !c.passed)
@@ -504,8 +511,12 @@ fn print_diff_table(report: &DiffReport) {
             .unwrap_or_else(|| "-".to_string());
         let noise = d.noise.map(|n| format!("  {}", fmt_noise(n))).unwrap_or_default();
         println!(
-            "{:<22} {:>12.3} {:>12.3} {:>+12.3} {:>10}{noise}",
-            d.name, d.baseline, d.candidate, d.delta, pct
+            "{:<22} {:>12} {:>12} {:>12} {:>10}{noise}",
+            d.name,
+            fmt_opt(d.baseline, |v| format!("{v:.3}")),
+            fmt_opt(d.candidate, |v| format!("{v:.3}")),
+            fmt_opt(d.delta, |v| format!("{v:+.3}")),
+            pct
         );
     }
     if let Some(acc) = &report.accuracy {
@@ -633,11 +644,11 @@ fn print_diff_markdown(report: &DiffReport) {
             .map(|p| format!("{p:+.1}%"))
             .unwrap_or_else(|| "—".to_string());
         println!(
-            "| `{}` | {:.3} | {:.3} | {:+.3} | {pct}{} |",
+            "| `{}` | {} | {} | {} | {pct}{} |",
             d.name,
-            d.baseline,
-            d.candidate,
-            d.delta,
+            fmt_opt(d.baseline, |v| format!("{v:.3}")),
+            fmt_opt(d.candidate, |v| format!("{v:.3}")),
+            fmt_opt(d.delta, |v| format!("{v:+.3}")),
             d.noise.map(|n| format!(" ({})", fmt_noise(n))).unwrap_or_default()
         );
     }

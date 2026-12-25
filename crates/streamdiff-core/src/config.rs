@@ -161,6 +161,12 @@ pub struct GateThresholds {
     /// By default the gate fails when one run covered frames that the other skipped or never read.
     #[serde(default)]
     pub allow_frame_mismatch: bool,
+    /// By default latency rules fail when the runs used different runtimes, e.g. CPU and CUDA.
+    #[serde(default)]
+    pub allow_runtime_mismatch: bool,
+    /// By default latency rules fail when the runs used different hardware.
+    #[serde(default)]
+    pub allow_hardware_mismatch: bool,
 }
 
 impl GateThresholds {

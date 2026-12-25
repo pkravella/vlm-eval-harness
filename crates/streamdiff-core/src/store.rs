@@ -394,6 +394,7 @@ pub struct LatestRun {
     pub group_id: String,
     pub config_json: String,
     pub video_sha256: String,
+    pub runtime: String,
     pub hardware_info: String,
     /// These are `None` in files from older versions. `model_sha256` can also be `None` because
     /// the runner has no model file.
@@ -414,7 +415,7 @@ pub fn latest_run(path: &Path) -> Result<Option<LatestRun>> {
         .context("failed to initialize duckdb schema")?;
     let mut stmt = conn.prepare(
         "SELECT COALESCE(group_id, run_id), config_json, video_sha256, hardware_info,
-                tool_version, build_profile, model_sha256
+                tool_version, build_profile, model_sha256, runtime
          FROM runs ORDER BY created_at DESC LIMIT 1",
     )?;
     let mut rows = stmt.query([])?;
@@ -427,6 +428,7 @@ pub fn latest_run(path: &Path) -> Result<Option<LatestRun>> {
             tool_version: r.get(4)?,
             build_profile: r.get(5)?,
             model_sha256: r.get(6)?,
+            runtime: r.get(7)?,
         }),
         None => None,
     })

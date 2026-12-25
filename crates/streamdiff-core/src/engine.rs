@@ -1,5 +1,6 @@
 use crate::clock::{ClockController, FrameAction};
 use crate::config::{ClockMode, EvalConfig};
+use crate::redact::hide_passwords;
 use crate::runner::{Runner, build_runner};
 use crate::schema::{FrameError, FrameEvent, RunMeta, WindowMetric};
 use crate::store::{StoreWriter, latest_run};
@@ -78,6 +79,7 @@ pub(crate) fn run_loop(
             for (what, same) in [
                 ("config", last.config_json == config_json),
                 ("video", last.video_sha256 == source.meta().sha256),
+                ("runtime", last.runtime == runner.runtime_name()),
                 ("hardware", last.hardware_info == hardware_info),
                 ("streamdiff version", last.tool_version.as_deref() == Some(TOOL_VERSION)),
                 ("build", last.build_profile.as_deref() == Some(BUILD_PROFILE)),
@@ -234,6 +236,7 @@ pub(crate) fn run_loop(
                 store.write_detections(output.detections)?;
                 store.write_vlm_events(output.vlm_events)?;
                 if let Some(message) = output.error {
+                    let message = hide_passwords(&message);
                     store.write_frame_error(FrameError {
                         run_id: run_id.clone(),
                         frame_idx: frame.index,
@@ -492,6 +495,39 @@ mod tests {
         std::fs::remove_file(&path).unwrap();
     }
 
+    #[test]
+    fn a_run_is_not_appended_to_one_from_another_runtime() {
+        // E.g. CPU and CoreML builds of the same commit.
+        let path = std::env::temp_dir().join(format!("streamdiff-{}.duckdb", Uuid::new_v4()));
+        let run = |runner: &mut dyn Runner, append| {
+            run_loop(&test_config(), &mut fake_source(), runner, &path, append)
+        };
+        run(&mut FailingRunner(vec![]), false).unwrap();
+        let err = run(&mut SamplingRunner, true).unwrap_err().to_string();
+        std::fs::remove_file(&path).unwrap();
+        assert!(err.contains("different runtime"), "{err}");
+    }
+
+    #[test]
+    fn passwords_in_errors_are_not_saved_or_reported() {
+        struct Leaky;
+        impl Runner for Leaky {
+            fn runtime_name(&self) -> &'static str {
+                "leaky"
+            }
+            fn run_frame(&mut self, _run_id: &str, frame: &Frame) -> Result<RunnerOutput> {
+                let error = (frame.index == 3).then(|| "http://me:secret@a/v1 is down".to_string());
+                Ok(RunnerOutput { error, ..Default::default() })
+            }
+        }
+        let path = std::env::temp_dir().join(format!("streamdiff-{}.duckdb", Uuid::new_v4()));
+        let summary = run_loop(&test_config(), &mut fake_source(), &mut Leaky, &path, false).unwrap();
+        let saved = sql(&path, "SELECT message FROM frame_errors");
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(summary.first_error.as_deref(), Some("http://***@a/v1 is down"));
+        assert_eq!(saved, [["http://***@a/v1 is down"]]);
+    }
+
     fn sql(path: &Path, sql: &str) -> Vec<Vec<String>> {
         crate::store::run_query(path, sql).unwrap().rows
     }
@@ -553,7 +589,7 @@ mod tests {
 
         assert_eq!(summary.frames_total, 30);
         assert!(summary.latency_p50_ms >= 20.0, "{}", summary.latency_p50_ms);
-        let metric = |name: &str| report.deltas.iter().find(|d| d.name == name).unwrap().baseline;
+        let metric = |name: &str| report.deltas.iter().find(|d| d.name == name).unwrap().baseline.unwrap();
         assert!(metric("latency_p50_ms") >= 20.0);
         assert_eq!(metric("deadline_miss_rate"), 1.0);
     }

@@ -64,8 +64,10 @@ cargo run --release -- query candidate.duckdb "SELECT COUNT(*), AVG(latency_ms) 
 
 - `det_agreement` matches objects on each frame by class name and box overlap (IoU >= 0.5), allowing for runs that resized their frames differently. It's the share of all objects either run found that both found. "Missed" means only the baseline found it, "extra" means only the candidate did. `--det-class` limits this score, its breakdown and the worst frames, but not other metrics such as `detections_total`.
 - `box_iou_jitter` measures how far each tracked box lands from where its last two frames predict, so steady motion doesn't count.
-- Each run records its config, the streamdiff version, commit and build type, and a hash of the ONNX model file. `diff` lists what differs between the two runs. Passwords in URLs are hidden there, but the run file keeps the whole config, so don't put secrets in it. Use `api_key_env` for API keys.
+- Each run records its config, the streamdiff version, commit and build type, and a hash of the ONNX model file. `diff` lists what differs between the two runs. Passwords in URLs are hidden there and in error messages, but the run file keeps the whole config, so don't put secrets in it. Use `api_key_env` for API keys.
 - Use release builds (`--release`). Debug builds can make a model look twice as slow, so `diff` warns if the two runs used different builds, and `gate` fails if you set a latency rule.
+- Latency rules fail if the runs used different runtimes (such as CPU and CoreML) or different hardware. If that's what you're testing, set `allow_runtime_mismatch = true` or `allow_hardware_mismatch = true`. Hardware is only recorded as OS and CPU type, so two different Macs look the same.
+- `track_frag_rate_increase` only counts tracks of 5 frames or fewer, so it misses an object whose ID changes less often than that. Check `unique_tracks` and `mean_track_len_frames` in `diff` too.
 - By default `diff` and `gate` use the latest run in each file. Runs made with `--repeat` or `--append` count as one set.
 - The gate fails if a rule has no data to check, if no rules are set, or if the runs used different videos (override with `allow_video_mismatch = true`).
 - It also fails if the runs covered different frames, for example because `max_frames`, `warmup_frames` or the sampling rate changed (override with `allow_frame_mismatch = true`). Dropped and failed frames don't count here, since they have their own rules.
@@ -95,7 +97,7 @@ for i in 1 2 3 4 5; do
 done
 ```
 
-- `--append` needs the same config, video, hardware, model file and streamdiff build as the runs already in the file. For models behind a VLM server or your own program, it can't tell if the model changed, so start a new file if it did.
+- `--append` needs the same config, video, runtime, hardware, model file and streamdiff build as the runs already in the file. For models behind a VLM server or your own program, it can't tell if the model changed, so start a new file if it did.
 - Latency, drop and deadline figures are averages over the runs. Detections and VLM answers come from the latest run. For a VLM server that caches prompts, also see below.
 
 ### Scoring against labels
@@ -112,7 +114,7 @@ cargo run --release -- diff baseline.duckdb candidate.duckdb --labels gt.txt
 - Only labeled classes and labeled frames that both runs processed are scored. In MOT files, a frame without rows between the first and last labeled frames counts as empty.
 - If the labels and the model use different names, map them: `--label-class pedestrian=person`.
 - MOT frames count from 1 and COCO `frame_id` from 0. Use `--labels-start` if yours differ. COCO files without `frame_id` need it, and take frame numbers from file names.
-- MOT rows flagged 0, MOT distractor classes and COCO `iscrowd` areas count neither for nor against a model.
+- MOT rows flagged 0, MOT distractor classes and COCO `iscrowd` areas count neither for nor against a model. An `iscrowd` area only covers detections of its own class.
 - Scores depend on the model's confidence threshold, so compare models at the thresholds you'd use in production.
 
 ### VLM runs

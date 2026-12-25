@@ -16,7 +16,7 @@ pub enum Ignore {
     No,
     /// Detections here are neither right nor wrong, e.g. a reflection.
     Object,
-    /// An area with too many objects to label one by one.
+    /// An area with too many objects of one class to label one by one.
     Crowd,
 }
 
@@ -153,7 +153,7 @@ impl Labels {
                         });
                     }
                     Ignore::No => {}
-                    kind => ignored.push((kind, scaled(b))),
+                    kind => ignored.push((kind, &b.class_name, scaled(b))),
                 }
             }
 
@@ -172,8 +172,10 @@ impl Labels {
                 let mut keep = keep.into_iter();
                 boxes.retain(|b| {
                     keep.next().unwrap_or(true)
-                        || !ignored.iter().any(|&(kind, area)| match kind {
-                            Ignore::Crowd => share_inside(b.xyxy, area) >= MATCH_IOU,
+                        || !ignored.iter().any(|&(kind, class_name, area)| match kind {
+                            Ignore::Crowd => {
+                                b.class_name == *class_name && share_inside(b.xyxy, area) >= MATCH_IOU
+                            }
                             _ => box_iou(b.xyxy, area) >= MATCH_IOU,
                         })
                 });
@@ -514,6 +516,14 @@ mod tests {
         let l = labels(&[label("person", B, Ignore::No), label("person", [0.0, 0.0, 40.0, 40.0], Ignore::Crowd)]);
         let a = l.score(&dets(&[("person", A), ("person", B)]), None);
         assert_eq!((a.recall, a.precision), (Some(1.0), Some(1.0)));
+    }
+
+    #[test]
+    fn a_crowd_only_excuses_its_own_class() {
+        let mut l = labels(&[label("person", B, Ignore::No), label("car", [0.0, 0.0, 40.0, 40.0], Ignore::Crowd)]);
+        l.classes.insert("car".to_string());
+        let a = l.score(&dets(&[("person", A), ("person", B), ("car", A)]), None);
+        assert_eq!((a.recall, a.precision), (Some(1.0), Some(0.5)));
     }
 
     #[test]
