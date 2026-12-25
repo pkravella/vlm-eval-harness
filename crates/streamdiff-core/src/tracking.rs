@@ -225,6 +225,7 @@ mod tests {
                         class_name: "person".to_string(),
                         xyxy: [x, 0.0, x + 10.0, 10.0],
                         track_id: Some(id),
+                        score: 1.0,
                     })
                     .collect();
                 (i as i64, FrameDetections { stream_ts_ms: i as f64 * 100.0, boxes })

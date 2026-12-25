@@ -3,7 +3,7 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use streamdiff_core::{
-    AccuracyReport, AnswerReport, Answers, BUILD_PROFILE, Clip, DiffReport, EvalConfig, GateCheck, GateConfig, IdSwitch,
+    Accuracy, AccuracyReport, AnswerReport, Answers, BUILD_PROFILE, Clip, DiffReport, EvalConfig, GateCheck, GateConfig, IdSwitch,
     Labels, MIN_RUNS, MetricDelta, Noise, QueryTable, RunStats, RunSummary, SetDiff, SetGate, SetupChange,
     TOOL_VERSION, VlmMatch, WrongAnswer, compute_set_diff, evaluate_set_gate, hide_passwords, load_clip_answers,
     load_clip_labels, run_eval, run_query,
@@ -437,6 +437,13 @@ fn print_checks(checks: &[GateCheck], report: &DiffReport) {
         );
     }
     if report.accuracy.is_some()
+        && checks.iter().any(|c| c.rule.starts_with("map50") && c.actual.is_none() && !c.passed)
+    {
+        println!(
+            "\nAverage precision needs labeled objects, and detections with real confidence scores. A run where every score is the same doesn't have one."
+        );
+    }
+    if report.accuracy.is_some()
         && checks.iter().any(|c| c.rule.starts_with("id") && c.actual.is_none() && !c.passed)
     {
         println!(
@@ -470,13 +477,15 @@ fn set_json(set: &SetDiff) -> serde_json::Value {
 
 /// Metrics for the table of clips, with whether to show the baseline's value too. Agreement only
 /// has one value.
-const SET_METRICS: [(&str, bool); 11] = [
+const SET_METRICS: [(&str, bool); 13] = [
     ("latency_p95_ms", true),
     ("drop_rate", true),
     ("error_rate", true),
     ("det_agreement", false),
     ("recall", true),
     ("precision", true),
+    ("map50", true),
+    ("map50_95", true),
     ("idf1", true),
     ("id_switches", true),
     ("vlm_ttft_p95_ms", true),
@@ -688,8 +697,9 @@ fn fmt_opt(value: Option<f64>, fmt: impl Fn(f64) -> String) -> String {
     value.map(fmt).unwrap_or_else(|| "-".to_string())
 }
 
-/// `(class, labeled, baseline recall, precision, candidate recall, precision)`, with a total first.
-fn accuracy_rows(acc: &AccuracyReport) -> Vec<[String; 6]> {
+/// `(class, labeled, baseline recall, precision, AP50, then the same for the candidate)`, with a
+/// total first.
+fn accuracy_rows(acc: &AccuracyReport) -> Vec<[String; 8]> {
     let pct = |v: Option<f64>| fmt_opt(v, |v| format!("{:.1}%", v * 100.0));
     let (b, c) = (&acc.baseline, &acc.candidate);
     let mut rows = vec![[
@@ -697,8 +707,10 @@ fn accuracy_rows(acc: &AccuracyReport) -> Vec<[String; 6]> {
         (b.matches.matched + b.matches.missed).to_string(),
         pct(b.recall),
         pct(b.precision),
+        pct(b.average_precision.as_ref().map(|a| a.map50)),
         pct(c.recall),
         pct(c.precision),
+        pct(c.average_precision.as_ref().map(|a| a.map50)),
     ]];
     let names: std::collections::BTreeSet<&str> = b
         .classes
@@ -716,11 +728,29 @@ fn accuracy_rows(acc: &AccuracyReport) -> Vec<[String; 6]> {
             b.or(c).map_or(0, |x| x.labeled).to_string(),
             pct(b.and_then(|x| x.recall)),
             pct(b.and_then(|x| x.precision)),
+            pct(b.and_then(|x| x.average_precision).map(|a| a.ap50)),
             pct(c.and_then(|x| x.recall)),
             pct(c.and_then(|x| x.precision)),
+            pct(c.and_then(|x| x.average_precision).map(|a| a.ap50)),
         ]);
     }
     rows
+}
+
+/// Says so if a run's confidence threshold was too high for a full average precision.
+fn ap_note(acc: &AccuracyReport) -> Option<String> {
+    const LOW_ENOUGH: f64 = 0.05;
+    let lowest = |a: &Accuracy| a.average_precision.as_ref().and_then(|a| a.lowest_score);
+    let (b, c) = (lowest(&acc.baseline), lowest(&acc.candidate));
+    if b.into_iter().chain(c).all(|score| score <= LOW_ENOUGH) {
+        return None;
+    }
+    let show = |score| fmt_opt(score, |v| format!("{v:.3}"));
+    Some(format!(
+        "AP only covers saved detections. The lowest score is {} in the baseline and {} in the candidate; for a full AP, record with conf_threshold = 0.001.",
+        show(b),
+        show(c)
+    ))
 }
 
 /// The candidate's first few ID switches, if the runs were scored against labeled tracks.
@@ -833,11 +863,14 @@ fn print_diff_table(report: &DiffReport) {
             acc.frames_labeled
         );
         println!(
-            "{:<22} {:>8} {:>12} {:>10} {:>12} {:>10}",
-            "CLASS", "LABELED", "BASE RECALL", "PRECISION", "CAND RECALL", "PRECISION"
+            "{:<22} {:>8} {:>12} {:>10} {:>7} {:>12} {:>10} {:>7}",
+            "CLASS", "LABELED", "BASE RECALL", "PRECISION", "AP50", "CAND RECALL", "PRECISION", "AP50"
         );
-        for [name, labeled, br, bp, cr, cp] in accuracy_rows(acc) {
-            println!("{name:<22} {labeled:>8} {br:>12} {bp:>10} {cr:>12} {cp:>10}");
+        for [name, labeled, br, bp, ba, cr, cp, ca] in accuracy_rows(acc) {
+            println!("{name:<22} {labeled:>8} {br:>12} {bp:>10} {ba:>7} {cr:>12} {cp:>10} {ca:>7}");
+        }
+        if let Some(note) = ap_note(acc) {
+            println!("{note}");
         }
         if !acc.candidate.matches.worst_frames.is_empty() {
             println!("\nFrames where the candidate is most wrong:");
@@ -1004,10 +1037,13 @@ fn print_diff_markdown(report: &DiffReport) {
             acc.frames_scored,
             acc.frames_labeled
         );
-        println!("| Class | Labeled | Base recall | Base precision | Cand recall | Cand precision |");
-        println!("|---|---:|---:|---:|---:|---:|");
-        for [name, labeled, br, bp, cr, cp] in accuracy_rows(acc) {
-            println!("| `{name}` | {labeled} | {br} | {bp} | {cr} | {cp} |");
+        println!("| Class | Labeled | Base recall | Base precision | Base AP50 | Cand recall | Cand precision | Cand AP50 |");
+        println!("|---|---:|---:|---:|---:|---:|---:|---:|");
+        for [name, labeled, br, bp, ba, cr, cp, ca] in accuracy_rows(acc) {
+            println!("| `{name}` | {labeled} | {br} | {bp} | {ba} | {cr} | {cp} | {ca} |");
+        }
+        if let Some(note) = ap_note(acc) {
+            println!("\n{note}");
         }
     }
     let switches = id_switches(report);

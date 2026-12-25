@@ -16,6 +16,10 @@ deadline_miss_rate_max = 0.10
 # precision_min = 0.80
 # recall_decrease_max = 0.02        # compared with the baseline: 0.02 is 2 percentage points
 # precision_decrease_max = 0.02
+# map50_min = 0.50                 # these four need --labels and conf_threshold = 0.001 in both runs
+# map50_decrease_max = 0.02
+# map50_95_min = 0.30              # also rewards boxes that fit closely
+# map50_95_decrease_max = 0.02
 # idf1_min = 0.70                  # these three need --labels with track IDs
 # idf1_decrease_max = 0.02
 # id_switches_increase_max = 0     # extra ID switches allowed per video

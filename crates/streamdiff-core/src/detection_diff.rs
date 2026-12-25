@@ -13,6 +13,8 @@ pub struct DetectedBox {
     pub xyxy: [f32; 4],
     /// Only used to score tracking.
     pub track_id: Option<i64>,
+    /// Confidence. Only used for average precision.
+    pub score: f32,
 }
 
 /// Detections of one frame that a run actually processed; empty when it found nothing.
@@ -189,6 +191,7 @@ mod tests {
                         class_name: class_name.to_string(),
                         xyxy: *xyxy,
                         track_id: None,
+                        score: 1.0,
                     })
                     .collect();
                 let stream_ts_ms = *idx as f64 * 100.0;
