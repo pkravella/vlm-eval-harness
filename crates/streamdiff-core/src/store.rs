@@ -24,6 +24,9 @@ CREATE TABLE IF NOT EXISTS runs (
     frame_width     BIGINT,
     frame_height    BIGINT,
     group_id        TEXT, -- shared by repeated runs of one setup
+    tool_version    TEXT,
+    build_profile   TEXT, -- 'debug' or 'release'
+    model_sha256    TEXT, -- NULL if the runner doesn't load a model file itself
     status          TEXT -- 'running' until the run finishes, then 'complete'
 );
 
@@ -91,6 +94,9 @@ ALTER TABLE runs ADD COLUMN IF NOT EXISTS source_height BIGINT;
 ALTER TABLE runs ADD COLUMN IF NOT EXISTS frame_width BIGINT;
 ALTER TABLE runs ADD COLUMN IF NOT EXISTS frame_height BIGINT;
 ALTER TABLE runs ADD COLUMN IF NOT EXISTS status TEXT;
+ALTER TABLE runs ADD COLUMN IF NOT EXISTS tool_version TEXT;
+ALTER TABLE runs ADD COLUMN IF NOT EXISTS build_profile TEXT;
+ALTER TABLE runs ADD COLUMN IF NOT EXISTS model_sha256 TEXT;
 ALTER TABLE vlm_events ADD COLUMN IF NOT EXISTS tokens_in BIGINT;
 ALTER TABLE vlm_events ADD COLUMN IF NOT EXISTS cached_tokens BIGINT;
 "#;
@@ -230,8 +236,8 @@ fn writer_loop(mut conn: Connection, rx: crossbeam_channel::Receiver<StoreMsg>) 
             StoreMsg::Run(r) => {
                 run_id = Some(r.run_id.clone());
                 conn.execute(
-                    "INSERT OR REPLACE INTO runs (run_id, model_name, model_version, runtime, clock_mode, video_uri, video_sha256, hardware_info, config_json, created_at, group_id, source_width, source_height, frame_width, frame_height, status)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, 'running')",
+                    "INSERT OR REPLACE INTO runs (run_id, model_name, model_version, runtime, clock_mode, video_uri, video_sha256, hardware_info, config_json, created_at, group_id, source_width, source_height, frame_width, frame_height, tool_version, build_profile, model_sha256, status)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, 'running')",
                     params![
                         r.run_id,
                         r.model_name,
@@ -248,6 +254,9 @@ fn writer_loop(mut conn: Connection, rx: crossbeam_channel::Receiver<StoreMsg>) 
                         r.source_height,
                         r.frame_width,
                         r.frame_height,
+                        r.tool_version,
+                        r.build_profile,
+                        r.model_sha256,
                     ],
                 )?;
             }
@@ -386,6 +395,11 @@ pub struct LatestRun {
     pub config_json: String,
     pub video_sha256: String,
     pub hardware_info: String,
+    /// These are `None` in files from older versions. `model_sha256` can also be `None` because
+    /// the runner has no model file.
+    pub tool_version: Option<String>,
+    pub build_profile: Option<String>,
+    pub model_sha256: Option<String>,
 }
 
 /// `None` if the file doesn't exist or has no runs.
@@ -399,7 +413,8 @@ pub fn latest_run(path: &Path) -> Result<Option<LatestRun>> {
     conn.execute_batch(SCHEMA_SQL)
         .context("failed to initialize duckdb schema")?;
     let mut stmt = conn.prepare(
-        "SELECT COALESCE(group_id, run_id), config_json, video_sha256, hardware_info
+        "SELECT COALESCE(group_id, run_id), config_json, video_sha256, hardware_info,
+                tool_version, build_profile, model_sha256
          FROM runs ORDER BY created_at DESC LIMIT 1",
     )?;
     let mut rows = stmt.query([])?;
@@ -409,6 +424,9 @@ pub fn latest_run(path: &Path) -> Result<Option<LatestRun>> {
             config_json: r.get(1)?,
             video_sha256: r.get(2)?,
             hardware_info: r.get(3)?,
+            tool_version: r.get(4)?,
+            build_profile: r.get(5)?,
+            model_sha256: r.get(6)?,
         }),
         None => None,
     })

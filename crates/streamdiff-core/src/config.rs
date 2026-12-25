@@ -94,6 +94,16 @@ pub enum RunnerConfig {
     },
 }
 
+impl RunnerConfig {
+    /// The model file this runner loads itself, if any.
+    pub fn model_file(&self) -> Option<&Path> {
+        match self {
+            Self::OnnxYolo { model_path, .. } => Some(Path::new(model_path)),
+            Self::Stub { .. } | Self::OpenaiVlm { .. } | Self::StdioJsonl { .. } => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EvalConfig {

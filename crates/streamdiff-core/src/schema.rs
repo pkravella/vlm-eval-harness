@@ -17,6 +17,12 @@ pub struct RunMeta {
     pub hardware_info: String,
     pub config_json: String,
     pub created_at: String,
+    /// Version of streamdiff that recorded the run, with its git commit if known.
+    pub tool_version: String,
+    /// `debug` or `release`.
+    pub build_profile: String,
+    /// `None` when the runner doesn't load a model file itself.
+    pub model_sha256: Option<String>,
     /// Shared by repeated runs of one setup, which are compared together.
     pub group_id: String,
 }

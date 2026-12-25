@@ -3,7 +3,7 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use streamdiff_core::{
-    AccuracyReport, DiffReport, EvalConfig, GateConfig, Labels, Noise, QueryTable, RunStats, RunSummary, MIN_RUNS,
+    AccuracyReport, DiffReport, EvalConfig, GateConfig, Labels, Noise, QueryTable, RunStats, RunSummary, SetupChange, BUILD_PROFILE, MIN_RUNS, TOOL_VERSION,
     compute_diff, evaluate_gate, run_eval,
     run_query,
 };
@@ -11,7 +11,7 @@ use streamdiff_core::{
 #[derive(Parser)]
 #[command(
     name = "streamdiff",
-    version,
+    version = TOOL_VERSION,
     about = "Streaming regression and model-vs-model diffing harness for video perception"
 )]
 struct Cli {
@@ -177,6 +177,11 @@ fn real_main() -> Result<ExitCode> {
             }
             if let Some(w) = warmup_frames {
                 cfg.warmup_frames = w;
+            }
+            if BUILD_PROFILE == "debug" {
+                eprintln!(
+                    "warning: this is a debug build of streamdiff, so latency will be higher than normal; build with --release"
+                );
             }
             let mut p95s = Vec::new();
             for i in 0..repeat {
@@ -411,6 +416,27 @@ fn accuracy_rows(acc: &AccuracyReport) -> Vec<[String; 6]> {
     rows
 }
 
+/// `(setting, baseline, candidate)`. Long values, such as prompts, are cut to where they differ.
+fn setup_row(change: &SetupChange) -> [String; 3] {
+    const MAX: usize = 40;
+    const LEAD: usize = 10;
+    let text = |value: &Option<serde_json::Value>| match value {
+        Some(serde_json::Value::String(s)) => s.replace('\n', "\\n"),
+        Some(other) => other.to_string(),
+        None => "-".to_string(),
+    };
+    let (b, c) = (text(&change.baseline), text(&change.candidate));
+    let same = b.chars().zip(c.chars()).take_while(|(b, c)| b == c).count();
+    let start = if b.chars().count().max(c.chars().count()) > MAX { same.saturating_sub(LEAD) } else { 0 };
+    let cut = |s: &str| {
+        let shown: String = s.chars().skip(start).take(MAX).collect();
+        let before = if start > 0 { "..." } else { "" };
+        let after = if s.chars().count() > start + MAX { "..." } else { "" };
+        format!("{before}{shown}{after}")
+    };
+    [change.setting.clone(), cut(&b), cut(&c)]
+}
+
 fn fmt_noise(noise: Noise) -> String {
     let side = if noise.within_noise { "within" } else { "beyond" };
     format!("{side} noise of {:.1}%", noise.margin_pct)
@@ -460,6 +486,13 @@ fn print_diff_table(report: &DiffReport) {
         report.candidate.clock_mode,
         fmt_runs(&report.candidate)
     );
+    if !report.setup_changes.is_empty() {
+        println!("{:<30} {:<46} CANDIDATE", "SETUP DIFFERENCE", "BASELINE");
+        for [setting, b, c] in report.setup_changes.iter().map(setup_row) {
+            println!("{setting:<30} {b:<46} {c}");
+        }
+        println!();
+    }
     println!(
         "{:<22} {:>12} {:>12} {:>12} {:>10}",
         "METRIC", "BASELINE", "CANDIDATE", "DELTA", "PCT"
@@ -583,6 +616,15 @@ fn print_diff_markdown(report: &DiffReport) {
         report.candidate.clock_mode,
         fmt_runs(&report.candidate)
     );
+    if !report.setup_changes.is_empty() {
+        println!("| Setup difference | Baseline | Candidate |");
+        println!("|---|---|---|");
+        for row in report.setup_changes.iter().map(setup_row) {
+            let [setting, b, c] = row.map(|cell| cell.replace('|', "\\|").replace('`', "'"));
+            println!("| `{setting}` | `{b}` | `{c}` |");
+        }
+        println!();
+    }
     println!("| Metric | Baseline | Candidate | Delta | % |");
     println!("|---|---:|---:|---:|---:|");
     for d in &report.deltas {
@@ -702,5 +744,27 @@ fn print_query_table(table: &QueryTable) {
             .map(|(i, v)| format!("{:<width$}", v, width = widths[i]))
             .collect();
         println!("{}", cells.join(" | "));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn long_setup_values_are_cut_around_the_difference() {
+        let row = |b, c| {
+            setup_row(&SetupChange { setting: "s".to_string(), baseline: b, candidate: c })
+        };
+        assert_eq!(row(Some(json!(0.25)), None), ["s", "0.25", "-"]);
+        assert_eq!(row(Some(json!("a\nb")), Some(json!("a"))), ["s", "a\\nb", "a"]);
+
+        let long = |end: &str| Some(json!(format!("{}{end}", "é".repeat(200))));
+        let [_, b, c] = row(long("one"), long("two"));
+        assert!(b.starts_with("...") && b.ends_with("one") && b.chars().count() <= 46, "{b}");
+        assert!(c.starts_with("...") && c.ends_with("two") && c.chars().count() <= 46, "{c}");
+        let [_, b, _] = row(Some(json!(format!("x{}", "a".repeat(200)))), Some(json!("y")));
+        assert!(b.starts_with('x') && b.ends_with("...") && b.chars().count() <= 46, "{b}");
     }
 }
