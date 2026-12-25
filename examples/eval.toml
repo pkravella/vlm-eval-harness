@@ -8,7 +8,7 @@ deadline_ms = 33.3           # frame budget for deadline_miss_rate (e.g. 30 FPS 
 max_frames = 300             # optional cap; omit to read entire stream
 window_ms = 1000.0           # tumbling window size for window_metrics
 
-# Optional resize before feeding frames to the runner
+# Optional resize before feeding frames to the runner. Set only one to keep the shape.
 # target_width = 640
 # target_height = 640
 

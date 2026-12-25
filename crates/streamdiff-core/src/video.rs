@@ -1,3 +1,4 @@
+use crate::redact::hide_passwords;
 use anyhow::{Context, Result, bail};
 use crossbeam_channel::{Receiver, unbounded};
 use serde::Deserialize;
@@ -61,16 +62,21 @@ impl FfmpegVideoSource {
 
         // showinfo reports each frame's time and size, after ffmpeg has applied any rotation.
         let mut filter = "showinfo=checksum=0".to_string();
-        if target_width.is_some() || target_height.is_some() {
-            let size = |target: Option<u32>, source: &str| {
-                target.map_or(source.to_string(), |t| t.to_string())
-            };
-            filter += &format!(",scale={}:{}", size(target_width, "iw"), size(target_height, "ih"));
-        }
+        filter += &match (target_width, target_height) {
+            (Some(w), Some(h)) => format!(",scale={w}:{h}"),
+            // Keeps the shape. `other_side` below must round the same way.
+            (Some(w), None) => format!(",scale={w}:max(1\\,round({w}*ih/iw))"),
+            (None, Some(h)) => format!(",scale=max(1\\,round({h}*iw/ih)):{h}"),
+            (None, None) => String::new(),
+        };
         let mut decoder = Decoder::start(uri, is_rtsp, &filter)?;
         let first = decoder.next_info()?;
-        let out_w = target_width.unwrap_or(first.width);
-        let out_h = target_height.unwrap_or(first.height);
+        let (out_w, out_h) = match (target_width, target_height) {
+            (Some(w), Some(h)) => (w, h),
+            (Some(w), None) => (w, other_side(w, first.height, first.width)),
+            (None, Some(h)) => (other_side(h, first.width, first.height), h),
+            (None, None) => (first.width, first.height),
+        };
 
         Ok(Self {
             meta: VideoMeta {
@@ -88,6 +94,11 @@ impl FfmpegVideoSource {
             frame_bytes: (out_w as usize) * (out_h as usize) * 3,
         })
     }
+}
+
+/// The length that goes with `target` when a frame's sides are `other` and `side`.
+fn other_side(target: u32, other: u32, side: u32) -> u32 {
+    (target as f64 * other as f64 / side as f64).round().max(1.0) as u32
 }
 
 impl VideoSource for FfmpegVideoSource {
@@ -239,7 +250,7 @@ impl Decoder {
         if !self.live {
             bail!("ffmpeg couldn't decode the video cleanly: {message}");
         }
-        eprintln!("warning: ffmpeg: {message}");
+        eprintln!("warning: ffmpeg: {}", hide_passwords(message));
         Ok(())
     }
 }
@@ -430,6 +441,27 @@ mod tests {
         let m = source.meta();
         assert_eq!((m.source_width, m.source_height), (32, 64));
         assert_eq!((m.width, m.height), (20, 40));
+    }
+
+    #[test]
+    fn setting_one_side_keeps_the_shape() {
+        let clips = Clips::new();
+        let path = clips.make("wide.mp4", &["-f", "lavfi", "-i", "testsrc=s=320x180:r=10:d=0.3", "-pix_fmt", "yuv420p"]);
+        // The upright size of the rotated clip is 32x64. 101 / 320 * 180 is 56.8.
+        for (path, w, h, expected) in [
+            (path.clone(), Some(160), None, (160, 90)),
+            (path.clone(), None, Some(90), (160, 90)),
+            (path.clone(), Some(101), None, (101, 57)),
+            (path.clone(), Some(1), None, (1, 1)),
+            (path, Some(160), Some(160), (160, 160)),
+            (clips.rotated(), Some(16), None, (16, 32)),
+        ] {
+            let mut source = FfmpegVideoSource::open(&path, w, h).unwrap();
+            assert_eq!((source.meta().width, source.meta().height), expected);
+            // Frames would come out torn or cut short if ffmpeg used another size.
+            let frames = read_all(&mut source).unwrap();
+            assert!(frames.len() >= 3, "{}", frames.len());
+        }
     }
 
     #[test]
