@@ -208,6 +208,10 @@ pub struct GateThresholds {
     pub precision_min: Option<f64>,
     pub recall_decrease_max: Option<f64>,
     pub precision_decrease_max: Option<f64>,
+    /// These three need labels with track IDs. The last is a number of switches per video.
+    pub idf1_min: Option<f64>,
+    pub idf1_decrease_max: Option<f64>,
+    pub id_switches_increase_max: Option<f64>,
     /// These two need the right answers. A decrease is in points out of 1.
     pub answer_accuracy_min: Option<f64>,
     pub answer_accuracy_decrease_max: Option<f64>,
@@ -239,10 +243,12 @@ impl GateThresholds {
             ("compared_frames_min", self.compared_frames_min, 0.0),
             ("recall_min", self.recall_min, 0.0),
             ("precision_min", self.precision_min, 0.0),
+            ("idf1_min", self.idf1_min, 0.0),
             ("answer_accuracy_min", self.answer_accuracy_min, 0.0),
             // A negative decrease asks for an improvement.
             ("recall_decrease_max", self.recall_decrease_max, -1.0),
             ("precision_decrease_max", self.precision_decrease_max, -1.0),
+            ("idf1_decrease_max", self.idf1_decrease_max, -1.0),
             ("answer_accuracy_decrease_max", self.answer_accuracy_decrease_max, -1.0),
         ] {
             if let Some(v) = value
@@ -255,6 +261,7 @@ impl GateThresholds {
             ("latency_p95_pct_increase", self.latency_p95_pct_increase),
             ("track_frag_rate_increase", self.track_frag_rate_increase),
             ("vlm_ttft_p95_ms_max", self.vlm_ttft_p95_ms_max),
+            ("id_switches_increase_max", self.id_switches_increase_max),
         ] {
             if value.is_some_and(|v| !v.is_finite()) {
                 bail!("{name} must be a normal number");
@@ -409,6 +416,9 @@ mod tests {
             "precision_min = 80",
             "recall_decrease_max = 2",
             "precision_decrease_max = 2",
+            "idf1_min = 80",
+            "idf1_decrease_max = 2",
+            "id_switches_increase_max = inf",
             "answer_accuracy_min = 80",
             "answer_accuracy_decrease_max = 2",
             "latency_p95_pct_increase = inf",

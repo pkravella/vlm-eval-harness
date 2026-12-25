@@ -4,9 +4,11 @@ use crate::detection_diff::{
     DetectedBox, DetectionAgreement, FrameDetections, MATCH_IOU, compare_detections, match_boxes,
 };
 use crate::tracker::box_iou;
+use crate::tracking::{TrackAccuracy, score_tracks};
 use anyhow::{Context, Result, bail};
 use serde::de::IgnoredAny;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
@@ -25,6 +27,8 @@ pub struct LabelBox {
     pub class_name: String,
     pub xyxy: [f32; 4],
     pub ignore: Ignore,
+    /// The same for one object in every frame. `None` if the labels don't say.
+    pub track_id: Option<i64>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -58,6 +62,8 @@ pub struct Accuracy {
     pub classes: Vec<ClassAccuracy>,
     /// `missed` objects weren't found; `extra` detections match no label.
     pub matches: DetectionAgreement,
+    /// `None` unless both the run and the labels have track IDs.
+    pub tracking: Option<TrackAccuracy>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -150,6 +156,7 @@ impl Labels {
                         objects.push(DetectedBox {
                             class_name: b.class_name.clone(),
                             xyxy: scaled(b),
+                            track_id: b.track_id,
                         });
                     }
                     Ignore::No => {}
@@ -202,6 +209,7 @@ impl Labels {
                 })
                 .collect(),
             matches,
+            tracking: score_tracks(&truth, &found),
         }
     }
 }
@@ -252,6 +260,8 @@ fn parse_mot(text: &str, start: i64) -> Result<Labels> {
                 class_name,
                 xyxy: [v[2], v[3], v[2] + v[4], v[3] + v[5]].map(|n| n as f32),
                 ignore: if unscored { Ignore::Object } else { Ignore::No },
+                // Files without IDs have -1 here.
+                track_id: Some(v[1] as i64).filter(|id| *id >= 0),
             });
     }
     // The format can't list an empty frame, so gaps mean nothing was there.
@@ -290,6 +300,9 @@ struct CocoAnnotation {
     bbox: [f32; 4],
     #[serde(default)]
     iscrowd: u8,
+    /// Not part of COCO itself, but common in its video versions. Can be text.
+    #[serde(alias = "instance_id")]
+    track_id: Option<Value>,
 }
 
 #[derive(Deserialize)]
@@ -334,6 +347,7 @@ fn parse_coco(text: &str, start: Option<i64>) -> Result<Labels> {
         frame_of.insert(img.id, idx);
     }
 
+    let mut tracks: BTreeMap<String, i64> = BTreeMap::new();
     for a in &coco.annotations {
         let idx = frame_of
             .get(&a.image_id)
@@ -346,6 +360,10 @@ fn parse_coco(text: &str, start: Option<i64>) -> Result<Labels> {
             class_name: class_name.to_string(),
             xyxy: [x, y, x + w, y + h],
             ignore: if a.iscrowd != 0 { Ignore::Crowd } else { Ignore::No },
+            track_id: a.track_id.as_ref().map(|id| {
+                let next = tracks.len() as i64;
+                *tracks.entry(id.to_string()).or_insert(next)
+            }),
         });
     }
     Ok(labels)
@@ -376,7 +394,7 @@ mod tests {
     }
 
     fn label(class_name: &str, xyxy: [f32; 4], ignore: Ignore) -> LabelBox {
-        LabelBox { class_name: class_name.to_string(), xyxy, ignore }
+        LabelBox { class_name: class_name.to_string(), xyxy, ignore, track_id: None }
     }
 
     fn classes(l: &Labels) -> Vec<&str> {
@@ -388,7 +406,7 @@ mod tests {
         // Ten columns: the last three are world coordinates, not a class.
         let l = load("txt", "1,1,10,20,30,40,1,-14.0,3.0,0\n3,1,11,20,30,40,1,-1,-1,-1\n\n", None, &[]).unwrap();
         assert_eq!(classes(&l), ["person"]);
-        assert_eq!(l.frames[&0].boxes, [label("person", [10.0, 20.0, 40.0, 60.0], Ignore::No)]);
+        assert_eq!(l.frames[&0].boxes, [LabelBox { track_id: Some(1), ..label("person", [10.0, 20.0, 40.0, 60.0], Ignore::No) }]);
         // Frame 2 has no rows but lies between labeled frames, so it's labeled as empty.
         assert_eq!(l.frames.keys().copied().collect::<Vec<_>>(), [0, 1, 2]);
         assert!(l.frames[&1].boxes.is_empty());
@@ -417,6 +435,19 @@ mod tests {
         assert!(load("txt", "0,1,0,0,10,10,1,1,1", None, &[]).is_err());
         let typo = load("txt", "1,1,0,0,10,10,1,1,1", None, &[("persn", "human")]).unwrap_err();
         assert!(typo.to_string().contains("persn"), "{typo}");
+    }
+
+    #[test]
+    fn track_ids_are_read_if_the_labels_have_them() {
+        let ids = |l: &Labels| l.frames[&0].boxes.iter().map(|b| b.track_id).collect::<Vec<_>>();
+        let mot = load("txt", "1,7,0,0,9,9,1,1,1\n1,-1,0,0,9,9,1,1,1", None, &[]).unwrap();
+        assert_eq!(ids(&mot), [Some(7), None]);
+        for key in ["track_id", "instance_id"] {
+            let box_with = |id: &str| format!(r#"{{"image_id": 1, "category_id": 1, "bbox": [0,0,9,9], "{key}": {id}}}"#);
+            let boxes = ["5", "\"a\"", "5", "null"].map(box_with).join(",");
+            let text = format!(r#"{{"images": [{{"id": 1, "frame_id": 0}}], "categories": [{{"id": 1, "name": "x"}}], "annotations": [{boxes}]}}"#);
+            assert_eq!(ids(&load("json", &text, None, &[]).unwrap()), [Some(0), Some(1), Some(0), None]);
+        }
     }
 
     const COCO: &str = r#"{
@@ -478,7 +509,7 @@ mod tests {
     fn dets(boxes: &[(&str, [f32; 4])]) -> BTreeMap<i64, FrameDetections> {
         let boxes = boxes
             .iter()
-            .map(|(name, xyxy)| DetectedBox { class_name: name.to_string(), xyxy: *xyxy })
+            .map(|(name, xyxy)| DetectedBox { class_name: name.to_string(), xyxy: *xyxy, track_id: None })
             .collect();
         BTreeMap::from([(0, FrameDetections { stream_ts_ms: 0.0, boxes })])
     }

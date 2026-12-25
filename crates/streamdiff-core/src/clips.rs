@@ -278,9 +278,9 @@ fn nothing_to_check(rule: &str, diff: &DiffReport) -> bool {
         "track_frag_rate_increase" => {
             compared && diff.baseline.unique_tracks == 0 && diff.candidate.unique_tracks == 0
         }
-        "recall_min" | "recall_decrease_max" => no_labeled_objects,
+        "recall_min" | "recall_decrease_max" | "id_switches_increase_max" => no_labeled_objects,
         // If only the candidate found something here, it's wrong, so that has to fail.
-        "precision_min" | "precision_decrease_max" => {
+        "precision_min" | "precision_decrease_max" | "idf1_min" | "idf1_decrease_max" => {
             no_labeled_objects
                 && diff.accuracy.as_ref().is_some_and(|a| a.candidate.precision.is_none())
         }
@@ -568,6 +568,7 @@ mod tests {
                 class_name: "person".to_string(),
                 xyxy: [x, 0.0, x + 20.0, 20.0],
                 ignore: Ignore::No,
+                track_id: Some(1),
             })
             .into_iter()
             .collect();
@@ -610,6 +611,25 @@ mod tests {
         // The labels don't line up with the video, or are missing.
         assert_eq!(label_failures(None, None, Some(labels(None, 100))).len(), 4);
         assert_eq!(label_failures(None, None, None).len(), 4);
+    }
+
+    #[test]
+    fn tracking_rules_skip_a_clip_only_if_it_is_really_empty() {
+        const RULES: &str = "idf1_min = 0.9\nidf1_decrease_max = 0.0\nid_switches_increase_max = 0";
+        for (cand, expected) in [(None, vec![]), (Some(0.0), vec!["idf1_min", "idf1_decrease_max"])] {
+            let runs = |x| [run("busy", Some(0.0)), run("empty", x)];
+            let (dir, _) = compare(&["busy", "empty"], &runs(None), &runs(cand));
+            let (a, b) = (dir.0.join("a"), dir.0.join("b"));
+            for db in [&a, &b] {
+                Connection::open(db).unwrap().execute_batch("UPDATE detections SET track_id = 1").unwrap();
+            }
+            let mut set = diff(&dir).unwrap();
+            let all = [("busy", Some(0.0)), ("empty", None)].map(|(n, x)| (n.to_string(), labels(x, 0)));
+            set.add_labels(&a, &b, &all.into()).unwrap();
+            let result = gate(&set, RULES);
+            let failed: Vec<_> = failures(&result).into_iter().flat_map(|(_, rules)| rules).collect();
+            assert_eq!(failed, expected);
+        }
     }
 
     #[test]

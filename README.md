@@ -18,6 +18,7 @@ Implemented:
 - YOLO ONNX runner (`onnx_yolo`) via `ort` with aspect-preserving letterboxing, `[1, 4+C, N]` and end-to-end `[1, N, 6]` decoding, class-aware NMS, optional `labels_path`, and a built-in ByteTrack-style two-stage IoU tracker (`coreml` / `cuda` / `tensorrt` Cargo feature flags)
 - OpenAI-compatible local VLM runner (`openai_vlm`): JPEG base64 frame encoding, SSE streaming for true TTFT measurement, non-streaming fallback, canonical JSON extraction (including from ` ```json ` fences or surrounding text), and optional bearer token via `api_key_env`
 - Recall and precision against MOTChallenge or COCO labels
+- Tracking accuracy (IDF1 and ID switches) against labels with track IDs
 - VLM accuracy against expected answers
 - Sets of clips, compared and gated clip by clip
 - CLI: `run`, `diff` (table / JSON / Markdown for PR comments, incl. frame-by-frame `det_agreement` with a per-class breakdown, detection flicker, track fragmentation, box IoU jitter, `vlm_ttft_p50/p95`, `vlm_total_p95`, and frame-aligned `vlm_event_agreement` scored per JSON field), `gate`, `query`
@@ -69,11 +70,11 @@ cargo run --release -- query candidate.duckdb "SELECT COUNT(*), AVG(latency_ms) 
 - Each run records its config, the streamdiff version, commit and build type, and a hash of the ONNX model file. `diff` lists what differs between the two runs. Passwords in URLs are hidden there and in error messages, but the run file keeps the whole config, so don't put secrets in it. Use `api_key_env` for API keys.
 - Use release builds (`--release`). Debug builds can make a model look twice as slow, so `diff` warns if the two runs used different builds, and `gate` fails if you set a latency rule.
 - Latency rules fail if the runs used different runtimes (such as CPU and CoreML) or different hardware. If that's what you're testing, set `allow_runtime_mismatch = true` or `allow_hardware_mismatch = true`. Hardware is only recorded as OS and CPU type, so two different Macs look the same.
-- `track_frag_rate_increase` only counts tracks of 5 frames or fewer, so it misses an object whose ID changes less often than that. Check `unique_tracks` and `mean_track_len_frames` in `diff` too.
+- `track_frag_rate_increase` only counts tracks of 5 frames or fewer, so it misses an object whose ID changes less often than that. If you have labels with track IDs, use [the tracking rules](#scoring-tracking) instead. If not, check `unique_tracks` and `mean_track_len_frames` in `diff` too.
 - By default `diff` and `gate` use the latest run in each file. Runs made with `--repeat` or `--append` count as one set.
 - The gate fails if a rule has no data to check, if no rules are set, or if the runs used different videos (override with `allow_video_mismatch = true`).
 - It also fails if the runs covered different frames, for example because `max_frames`, `warmup_frames` or the sampling rate changed (override with `allow_frame_mismatch = true`). Dropped and failed frames don't count here, since they have their own rules.
-- Quality rules (agreement, recall, precision, answer accuracy and track fragmentation) fail if both runs processed fewer than 90% of the frames they should have, because of drops or failures. Scores from the few remaining frames can look better than the model is. Set `compared_frames_min` to change it, for example if you expect a realtime run to drop more.
+- Quality rules (agreement, recall, precision, answer accuracy and tracking) fail if both runs processed fewer than 90% of the frames they should have, because of drops or failures. Scores from the few remaining frames can look better than the model is. Set `compared_frames_min` to change it, for example if you expect a realtime run to drop more.
 - `drop_rate_max` needs `clock_mode = "realtime"`, because deterministic runs never drop frames. `deadline_miss_rate_max`, and any rule on realtime runs, needs both runs to use the same `deadline_ms`.
 - The gate also fails if one run is realtime and the other deterministic, because realtime latency includes time spent waiting.
 - Rates and scores in gate rules are shares from 0 to 1, so 5% is `0.05`. Only `latency_p95_pct_increase` is a percentage. Limits outside that range and misspelled settings are errors.
@@ -128,7 +129,7 @@ cargo run --release -- diff baseline.duckdb candidate.duckdb --clip street
 - `gate` checks every rule on every clip and passes only if they all pass, so a bad clip can't hide in the average. It also fails if either run is missing a clip. If you add a clip, record the baseline again.
 - More clips means more chances for latency to be over the limit by luck, so use `--repeat` with latency rules. Each repeat goes through all the clips.
 - `--labels` and `--answers` take a folder with a file for each clip, named after it: `street.txt` or `street.json` for labels, `street.jsonl` for answers. A clip without a file fails the rules that need one.
-- A clip can be empty on purpose, to check for false alarms. If neither run finds anything, `det_agreement_min` skips that clip, as long as the rule has data on another one. Recall and precision rules do the same if the labels say the clip is empty. That takes COCO labels, since MOT files can't be empty.
+- A clip can be empty on purpose, to check for false alarms. If neither run finds anything, `det_agreement_min` skips that clip, as long as the rule has data on another one. Recall, precision and tracking rules do the same if the labels say the clip is empty. That takes COCO labels, since MOT files can't be empty.
 - `max_frames` and `warmup_frames` apply to each clip. The model is loaded again for each one, so no state carries over.
 - In SQL, `runs.clip` has the clip's name. The JSON output for a set lists its clips under `clips`, or `diff.clips` and `gate.clips` for `gate`.
 
@@ -148,6 +149,17 @@ cargo run --release -- diff baseline.duckdb candidate.duckdb --labels gt.txt
 - MOT frames count from 1 and COCO `frame_id` from 0. Use `--labels-start` if yours differ. COCO files without `frame_id` need it, and take frame numbers from file names.
 - MOT rows flagged 0, MOT distractor classes and COCO `iscrowd` areas count neither for nor against a model. An `iscrowd` area only covers detections of its own class.
 - Scores depend on the model's confidence threshold, so compare models at the thresholds you'd use in production.
+
+### Scoring tracking
+
+If the labels say which boxes are the same object, `--labels` also scores the runs' track IDs. MOT files have IDs in their second column. COCO annotations need a `track_id` or `instance_id`.
+
+- **`idf1`** is how consistently each object keeps one ID, from 0 to 1. Each labeled object is paired with the one track that covers it best over the whole video. If its ID changes halfway, only one half counts. Missed and wrong boxes lower it too, so check recall and precision to see which it is.
+- **`id_switches`** counts how often a labeled object's ID changed. `diff` lists where the candidate's first few happened.
+- The gate rules are `idf1_min`, `idf1_decrease_max` and `id_switches_increase_max`. The last is a number of switches per video, not a share.
+- A model that finds more objects can have more switches just because it tracks more, so compare IDF1 as well.
+- Both follow the MOTChallenge definitions, with IoU >= 0.5. Only labeled frames that both runs processed count, so a realtime run that drops frames is scored on what's left.
+- IDs only have to be consistent, not equal to the ones in the labels. Every labeled object needs its own ID in each frame, or there's no score. Detections without a track ID are left out.
 
 ### Scoring VLM answers
 

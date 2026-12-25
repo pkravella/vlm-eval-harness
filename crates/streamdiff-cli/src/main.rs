@@ -3,7 +3,7 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use streamdiff_core::{
-    AccuracyReport, AnswerReport, Answers, BUILD_PROFILE, Clip, DiffReport, EvalConfig, GateCheck, GateConfig,
+    AccuracyReport, AnswerReport, Answers, BUILD_PROFILE, Clip, DiffReport, EvalConfig, GateCheck, GateConfig, IdSwitch,
     Labels, MIN_RUNS, MetricDelta, Noise, QueryTable, RunStats, RunSummary, SetDiff, SetGate, SetupChange,
     TOOL_VERSION, VlmMatch, WrongAnswer, compute_set_diff, evaluate_set_gate, hide_passwords, load_clip_answers,
     load_clip_labels, run_eval, run_query,
@@ -436,6 +436,13 @@ fn print_checks(checks: &[GateCheck], report: &DiffReport) {
             "\ndrop_rate_max needs a run with clock_mode = \"realtime\". Deterministic runs never drop frames."
         );
     }
+    if report.accuracy.is_some()
+        && checks.iter().any(|c| c.rule.starts_with("id") && c.actual.is_none() && !c.passed)
+    {
+        println!(
+            "\nTracking rules need a track_id on the runs' detections, and labels that give every object in a frame its own ID."
+        );
+    }
     for what in ["runtime", "hardware"] {
         if checks.iter().any(|c| c.rule == format!("same_{what}") && !c.passed) {
             println!(
@@ -463,13 +470,15 @@ fn set_json(set: &SetDiff) -> serde_json::Value {
 
 /// Metrics for the table of clips, with whether to show the baseline's value too. Agreement only
 /// has one value.
-const SET_METRICS: [(&str, bool); 9] = [
+const SET_METRICS: [(&str, bool); 11] = [
     ("latency_p95_ms", true),
     ("drop_rate", true),
     ("error_rate", true),
     ("det_agreement", false),
     ("recall", true),
     ("precision", true),
+    ("idf1", true),
+    ("id_switches", true),
     ("vlm_ttft_p95_ms", true),
     ("vlm_event_agreement", false),
     ("answer_accuracy", true),
@@ -488,7 +497,7 @@ fn set_rows(set: &SetDiff) -> Vec<Vec<String>> {
         .collect();
     let row = |name: &str, deltas: &[MetricDelta]| {
         let cells = shown.iter().map(|(metric, both)| {
-            let digits = if metric.ends_with("_ms") { 1 } else { 3 };
+            let digits = if metric.ends_with("_ms") || *metric == "id_switches" { 1 } else { 3 };
             let show = |v| fmt_opt(v, |v| format!("{v:.digits$}"));
             match deltas.iter().find(|d| d.name == *metric) {
                 Some(d) if *both => format!("{} -> {}", show(d.baseline), show(d.candidate)),
@@ -714,6 +723,12 @@ fn accuracy_rows(acc: &AccuracyReport) -> Vec<[String; 6]> {
     rows
 }
 
+/// The candidate's first few ID switches, if the runs were scored against labeled tracks.
+fn id_switches(report: &DiffReport) -> &[IdSwitch] {
+    let tracking = report.accuracy.as_ref().and_then(|a| a.candidate.tracking.as_ref());
+    tracking.map_or(&[], |t| &t.switches[..t.switches.len().min(5)])
+}
+
 /// `(setting, baseline, candidate)`. Long values, such as prompts, are cut to where they differ.
 fn setup_row(change: &SetupChange) -> [String; 3] {
     const MAX: usize = 40;
@@ -835,6 +850,20 @@ fn print_diff_table(report: &DiffReport) {
                     fmt_classes(&f.extra)
                 );
             }
+        }
+    }
+    let switches = id_switches(report);
+    if !switches.is_empty() {
+        println!("\nWhere the candidate's track IDs changed:");
+        for s in switches {
+            println!(
+                "  frame {:<6} {:>8.2}s  {} went from ID {} to {}",
+                s.frame_idx,
+                s.stream_ts_ms / 1000.0,
+                s.class_name,
+                s.from,
+                s.to
+            );
         }
     }
     if let Some(ans) = report.answers.as_ref().filter(|a| a.frames_scored > 0) {
@@ -979,6 +1008,22 @@ fn print_diff_markdown(report: &DiffReport) {
         println!("|---|---:|---:|---:|---:|---:|");
         for [name, labeled, br, bp, cr, cp] in accuracy_rows(acc) {
             println!("| `{name}` | {labeled} | {br} | {bp} | {cr} | {cp} |");
+        }
+    }
+    let switches = id_switches(report);
+    if !switches.is_empty() {
+        println!("\n#### Where The Candidate's Track IDs Changed\n");
+        println!("| Frame | Time (s) | Class | From ID | To ID |");
+        println!("|---:|---:|---|---:|---:|");
+        for s in switches {
+            println!(
+                "| {} | {:.2} | `{}` | {} | {} |",
+                s.frame_idx,
+                s.stream_ts_ms / 1000.0,
+                s.class_name,
+                s.from,
+                s.to
+            );
         }
     }
     if let Some(ans) = report.answers.as_ref().filter(|a| a.frames_scored > 0) {
