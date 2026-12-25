@@ -462,7 +462,7 @@ mod tests {
         let mut source = fake_source();
         let path = std::env::temp_dir().join(format!("streamdiff-{}.duckdb", Uuid::new_v4()));
         let summary = run_loop(cfg, &mut source, runner, &path, false);
-        let report = compute_diff(&path, &path, 1000.0, &[], &[]).unwrap();
+        let report = compute_diff(&path, &path, 1000.0, &crate::answers::VlmMatch::default(), &[]).unwrap();
         std::fs::remove_file(&path).unwrap();
         (summary, report)
     }
@@ -475,7 +475,7 @@ mod tests {
             source.meta.sha256 = video.to_string();
             run_loop(cfg, &mut source, &mut FailingRunner(vec![]), &path, append)
         };
-        let runs = || compute_diff(&path, &path, 1000.0, &[], &[]).unwrap().baseline.runs;
+        let runs = || compute_diff(&path, &path, 1000.0, &crate::answers::VlmMatch::default(), &[]).unwrap().baseline.runs;
 
         let cfg = test_config();
         run(&cfg, "a", true).unwrap(); // Nothing to append to yet, so it starts a group.

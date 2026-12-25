@@ -3,7 +3,7 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use streamdiff_core::{
-    AccuracyReport, DiffReport, EvalConfig, GateConfig, Labels, Noise, QueryTable, RunStats, RunSummary, SetupChange, BUILD_PROFILE, MIN_RUNS, TOOL_VERSION,
+    AccuracyReport, AnswerReport, Answers, DiffReport, EvalConfig, GateConfig, Labels, Noise, QueryTable, RunStats, RunSummary, SetupChange, BUILD_PROFILE, MIN_RUNS, TOOL_VERSION, VlmMatch, WrongAnswer,
     compute_diff, evaluate_gate, hide_passwords, run_eval,
     run_query,
 };
@@ -53,9 +53,8 @@ enum Commands {
         /// Tumbling window size (e.g. 500ms, 1s, 5s)
         #[arg(long, default_value = "1s")]
         window: String,
-        /// VLM JSON field to leave out of vlm_event_agreement, e.g. free text (repeatable, dotted path)
-        #[arg(long = "ignore-vlm-field", value_name = "FIELD")]
-        ignore_vlm_fields: Vec<String>,
+        #[command(flatten)]
+        vlm: VlmArgs,
         /// Only count this class in det_agreement, its breakdown and worst frames (repeatable)
         #[arg(long = "det-class", value_name = "CLASS")]
         det_classes: Vec<String>,
@@ -72,9 +71,8 @@ enum Commands {
         rules: PathBuf,
         #[arg(long, default_value = "1s")]
         window: String,
-        /// VLM JSON field to leave out of vlm_event_agreement, e.g. free text (repeatable, dotted path)
-        #[arg(long = "ignore-vlm-field", value_name = "FIELD")]
-        ignore_vlm_fields: Vec<String>,
+        #[command(flatten)]
+        vlm: VlmArgs,
         /// Only count this class in det_agreement, its breakdown and worst frames (repeatable)
         #[arg(long = "det-class", value_name = "CLASS")]
         det_classes: Vec<String>,
@@ -90,6 +88,44 @@ enum Commands {
         #[arg(long, value_enum, default_value_t = QueryFormat::Table)]
         format: QueryFormat,
     },
+}
+
+#[derive(Args)]
+struct VlmArgs {
+    /// Score both runs against the right VLM answers: JSON Lines with frame_idx and answer
+    #[arg(long, value_name = "FILE")]
+    answers: Option<PathBuf>,
+    /// VLM JSON field to leave out of the scores, e.g. free text (repeatable, dotted path)
+    #[arg(long = "ignore-vlm-field", value_name = "FIELD")]
+    ignore_vlm_fields: Vec<String>,
+    /// Count numbers in this VLM field as equal if they're at most N apart (repeatable)
+    #[arg(long = "vlm-tolerance", value_name = "FIELD=N", value_parser = parse_tolerance)]
+    vlm_tolerances: Vec<(String, f64)>,
+    /// Ignore the order of the list in this VLM field (repeatable)
+    #[arg(long = "vlm-any-order", value_name = "FIELD")]
+    vlm_any_order: Vec<String>,
+    /// Ignore upper and lower case in VLM answers
+    #[arg(long)]
+    vlm_ignore_case: bool,
+}
+
+impl VlmArgs {
+    fn matching(&self) -> VlmMatch {
+        VlmMatch {
+            ignore_fields: self.ignore_vlm_fields.clone(),
+            tolerances: self.vlm_tolerances.clone(),
+            any_order: self.vlm_any_order.clone(),
+            ignore_case: self.vlm_ignore_case,
+        }
+    }
+}
+
+fn parse_tolerance(raw: &str) -> Result<(String, f64), String> {
+    raw.rsplit_once('=')
+        .and_then(|(field, n)| Some((field, n.trim().parse::<f64>().ok()?)))
+        .filter(|(field, n)| !field.is_empty() && n.is_finite() && *n >= 0.0)
+        .map(|(field, n)| (field.to_string(), n))
+        .ok_or_else(|| "expected FIELD=N, where N is 0 or more".to_string())
 }
 
 #[derive(Args)]
@@ -203,16 +239,19 @@ fn real_main() -> Result<ExitCode> {
             baseline,
             candidate,
             window,
-            ignore_vlm_fields,
+            vlm,
             det_classes,
             labels,
             format,
         } => {
             let window_ms = parse_duration_ms(&window)?;
             let mut report =
-                compute_diff(&baseline, &candidate, window_ms, &ignore_vlm_fields, &det_classes)?;
+                compute_diff(&baseline, &candidate, window_ms, &vlm.matching(), &det_classes)?;
             if let Some(labels) = labels.load()? {
                 report.add_labels(&baseline, &candidate, &labels)?;
+            }
+            if let Some(path) = &vlm.answers {
+                report.add_answers(&baseline, &candidate, &Answers::load(path)?)?;
             }
             match format {
                 OutputFormat::Table => print_diff_table(&report),
@@ -226,7 +265,7 @@ fn real_main() -> Result<ExitCode> {
             candidate,
             rules,
             window,
-            ignore_vlm_fields,
+            vlm,
             det_classes,
             labels,
             format,
@@ -234,9 +273,12 @@ fn real_main() -> Result<ExitCode> {
             let window_ms = parse_duration_ms(&window)?;
             let gate_cfg = GateConfig::from_path(&rules)?;
             let mut report =
-                compute_diff(&baseline, &candidate, window_ms, &ignore_vlm_fields, &det_classes)?;
+                compute_diff(&baseline, &candidate, window_ms, &vlm.matching(), &det_classes)?;
             if let Some(labels) = labels.load()? {
                 report.add_labels(&baseline, &candidate, &labels)?;
+            }
+            if let Some(path) = &vlm.answers {
+                report.add_answers(&baseline, &candidate, &Answers::load(path)?)?;
             }
             let result = evaluate_gate(&report, &gate_cfg.thresholds);
 
@@ -546,6 +588,26 @@ fn print_diff_table(report: &DiffReport) {
             }
         }
     }
+    if let Some(ans) = report.answers.as_ref().filter(|a| a.frames_scored > 0) {
+        println!("\nVLM accuracy against expected answers ({}):", fmt_answer_frames(ans, &report.vlm_match));
+        println!("{:<22} {:>10} {:>10} {:>8}", "FIELD", "BASELINE", "CANDIDATE", "FRAMES");
+        for f in &ans.fields {
+            println!(
+                "{:<22} {:>9.1}% {:>9.1}% {:>8}",
+                f.field,
+                f.baseline * 100.0,
+                f.candidate * 100.0,
+                f.frames
+            );
+        }
+        if !ans.wrong.is_empty() {
+            println!("\nWrong answers from the candidate:");
+            for w in ans.wrong.iter().take(5) {
+                let [field, expected, b, c] = wrong_row(w);
+                println!("  frame {:<6} {field}: expected {expected}, got {c} (baseline: {b})", w.frame_idx);
+            }
+        }
+    }
     let det = &report.detection_agreement;
     if !det.classes.is_empty() {
         println!(
@@ -582,7 +644,7 @@ fn print_diff_table(report: &DiffReport) {
         }
     }
     if !report.vlm_field_agreement.is_empty() {
-        println!("\nVLM agreement by field:");
+        println!("\nVLM agreement by field{}:", fmt_matching(&report.vlm_match, " (", ")"));
         for f in &report.vlm_field_agreement {
             println!("{:<22} {:>6.1}%  ({} events)", f.field, f.agreement * 100.0, f.compared);
         }
@@ -666,6 +728,31 @@ fn print_diff_markdown(report: &DiffReport) {
             println!("| `{name}` | {labeled} | {br} | {bp} | {cr} | {cp} |");
         }
     }
+    if let Some(ans) = report.answers.as_ref().filter(|a| a.frames_scored > 0) {
+        println!("\n#### VLM Accuracy Against Expected Answers\n");
+        println!("{}\n", fmt_answer_frames(ans, &report.vlm_match));
+        println!("| Field | Baseline | Candidate | Frames |");
+        println!("|---|---:|---:|---:|");
+        for f in &ans.fields {
+            println!(
+                "| `{}` | {:.1}% | {:.1}% | {} |",
+                f.field,
+                f.baseline * 100.0,
+                f.candidate * 100.0,
+                f.frames
+            );
+        }
+        if !ans.wrong.is_empty() {
+            println!("\n#### Wrong Answers From The Candidate\n");
+            println!("| Frame | Field | Expected | Baseline | Candidate |");
+            println!("|---:|---|---|---|---|");
+            for w in ans.wrong.iter().take(5) {
+                let [field, expected, b, c] =
+                    wrong_row(w).map(|cell| cell.replace('|', "\\|").replace('`', "'"));
+                println!("| {} | `{field}` | `{expected}` | `{b}` | `{c}` |", w.frame_idx);
+            }
+        }
+    }
     let det = &report.detection_agreement;
     if !det.classes.is_empty() {
         println!("\n#### Detection Agreement By Class\n");
@@ -704,6 +791,7 @@ fn print_diff_markdown(report: &DiffReport) {
     }
     if !report.vlm_field_agreement.is_empty() {
         println!("\n#### VLM Agreement By Field\n");
+        print!("{}", fmt_matching(&report.vlm_match, "", "\n\n"));
         println!("| Field | Agreement | Events |");
         println!("|---|---:|---:|");
         for f in &report.vlm_field_agreement {
@@ -725,6 +813,40 @@ fn print_diff_markdown(report: &DiffReport) {
             );
         }
     }
+}
+
+/// How answers were matched, between `before` and `after`. Empty if values had to be equal.
+fn fmt_matching(m: &VlmMatch, before: &str, after: &str) -> String {
+    if m.is_exact() {
+        return String::new();
+    }
+    let mut parts: Vec<String> =
+        m.tolerances.iter().map(|(field, n)| format!("{field} within {n}")).collect();
+    parts.extend(m.any_order.iter().map(|field| format!("{field} in any order")));
+    parts.extend(m.ignore_case.then(|| "ignoring case".to_string()));
+    format!("{before}{}{after}", parts.join(", "))
+}
+
+fn fmt_answer_frames(ans: &AnswerReport, m: &VlmMatch) -> String {
+    format!(
+        "{} of {} frames with answers scored{}",
+        ans.frames_scored,
+        ans.frames_with_answers,
+        fmt_matching(m, "; ", "")
+    )
+}
+
+/// Field, expected, baseline and candidate, on one line each and cut if long.
+fn wrong_row(w: &WrongAnswer) -> [String; 4] {
+    let show = |value: Option<&serde_json::Value>| {
+        let text = value.map_or("nothing".to_string(), |v| v.to_string());
+        if text.chars().count() > 60 {
+            format!("{}...", text.chars().take(57).collect::<String>())
+        } else {
+            text
+        }
+    };
+    [w.field.clone(), show(Some(&w.expected)), show(w.baseline.as_ref()), show(w.candidate.as_ref())]
 }
 
 fn print_query_table(table: &QueryTable) {
@@ -762,6 +884,14 @@ fn print_query_table(table: &QueryTable) {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn tolerances_need_a_field_and_a_usable_number() {
+        assert_eq!(parse_tolerance("a.b=0.05"), Ok(("a.b".to_string(), 0.05)));
+        for bad in ["a", "=1", "a=", "a=x", "a=-1", "a=nan", "a=inf"] {
+            assert!(parse_tolerance(bad).is_err(), "{bad}");
+        }
+    }
 
     #[test]
     fn long_setup_values_are_cut_around_the_difference() {

@@ -1,3 +1,4 @@
+pub mod answers;
 pub mod clock;
 pub mod config;
 pub mod detection_diff;
@@ -15,6 +16,7 @@ pub mod video;
 pub mod vlm;
 pub mod yolo;
 
+pub use answers::{AnswerReport, Answers, FieldAccuracy, VlmMatch, WrongAnswer};
 pub use config::{ClockMode, EvalConfig, GateConfig, GateThresholds, ModelConfig, RunnerConfig};
 pub use labels::{Accuracy, ClassAccuracy, Labels};
 pub use noise::{MIN_RUNS, Noise};

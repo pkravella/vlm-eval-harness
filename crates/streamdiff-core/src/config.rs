@@ -1,5 +1,5 @@
 use anyhow::{Context, Result, bail};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use std::fs;
 use std::path::Path;
 
@@ -66,9 +66,11 @@ pub enum RunnerConfig {
         sample_every_n_frames: u64,
         #[serde(default = "default_true")]
         stream: bool,
-        #[serde(default = "default_max_tokens")]
+        /// `"none"` leaves it out of requests, for servers that reject it.
+        #[serde(default = "default_max_tokens", deserialize_with = "value_or_none")]
         max_tokens: Option<u32>,
-        #[serde(default = "default_temperature")]
+        /// `"none"` leaves it out of requests, for servers that reject it.
+        #[serde(default = "default_temperature", deserialize_with = "value_or_none")]
         temperature: Option<f32>,
         #[serde(default = "default_jpeg_quality")]
         jpeg_quality: u8,
@@ -153,6 +155,9 @@ pub struct GateThresholds {
     pub precision_min: Option<f64>,
     pub recall_decrease_max: Option<f64>,
     pub precision_decrease_max: Option<f64>,
+    /// These two need the right answers. A decrease is in points out of 1.
+    pub answer_accuracy_min: Option<f64>,
+    pub answer_accuracy_decrease_max: Option<f64>,
     /// Largest share of candidate frames that may fail. Defaults to 0 when any frame failed.
     pub error_rate_max: Option<f64>,
     /// By default the gate fails when the two runs used different videos.
@@ -181,9 +186,11 @@ impl GateThresholds {
             ("compared_frames_min", self.compared_frames_min, 0.0),
             ("recall_min", self.recall_min, 0.0),
             ("precision_min", self.precision_min, 0.0),
+            ("answer_accuracy_min", self.answer_accuracy_min, 0.0),
             // A negative decrease asks for an improvement.
             ("recall_decrease_max", self.recall_decrease_max, -1.0),
             ("precision_decrease_max", self.precision_decrease_max, -1.0),
+            ("answer_accuracy_decrease_max", self.answer_accuracy_decrease_max, -1.0),
         ] {
             if let Some(v) = value
                 && !(min..=1.0).contains(&v)
@@ -224,6 +231,27 @@ impl GateConfig {
             .validate()
             .with_context(|| format!("invalid gate config {}", path.display()))?;
         Ok(config)
+    }
+}
+
+/// TOML has no null, so `"none"` stands for a setting that's turned off.
+fn value_or_none<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Setting<T> {
+        Value(T),
+        Word(String),
+    }
+    match Setting::deserialize(deserializer) {
+        Ok(Setting::Value(v)) => Ok(Some(v)),
+        Ok(Setting::Word(w)) if w == "none" => Ok(None),
+        _ => Err(serde::de::Error::custom(
+            "max_tokens must be a whole number and temperature a number, or \"none\" to leave them out",
+        )),
     }
 }
 
@@ -328,6 +356,8 @@ mod tests {
             "precision_min = 80",
             "recall_decrease_max = 2",
             "precision_decrease_max = 2",
+            "answer_accuracy_min = 80",
+            "answer_accuracy_decrease_max = 2",
             "latency_p95_pct_increase = inf",
             "track_frag_rate_increase = nan",
             "vlm_ttft_p95_ms_max = 0",
@@ -369,6 +399,26 @@ mod tests {
                 Err(err) => err.to_string(),
             };
             assert!(err.contains("unknown field"), "{err}");
+        }
+    }
+
+    #[test]
+    fn vlm_request_limits_can_be_left_out() {
+        let load = |extra: &str| {
+            toml::from_str::<EvalConfig>(&format!(
+                "video_uri = \"v.mp4\"\n[model]\nname = \"m\"\nversion = \"1\"\n[runner]\ntype = \"openai_vlm\"\nendpoint = \"e\"\nmodel = \"m\"\nprompt = \"p\"\n{extra}"
+            ))
+            .map(|c| match c.runner {
+                RunnerConfig::OpenaiVlm { max_tokens, temperature, .. } => (max_tokens, temperature),
+                _ => unreachable!(),
+            })
+        };
+        assert_eq!(load("").unwrap(), (Some(256), Some(0.0)));
+        assert_eq!(load("max_tokens = 9\ntemperature = 1").unwrap(), (Some(9), Some(1.0)));
+        assert_eq!(load("max_tokens = \"none\"\ntemperature = \"none\"").unwrap(), (None, None));
+        for bad in ["temperature = \"off\"", "max_tokens = -1", "max_tokens = 1.5"] {
+            let err = load(bad).unwrap_err().to_string();
+            assert!(err.contains("\"none\""), "{err}");
         }
     }
 

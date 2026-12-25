@@ -161,7 +161,7 @@ impl OpenaiVlmRunner {
         };
         // Two models that both fail like this would otherwise agree with each other.
         match reply.finish_reason.as_deref() {
-            Some("length") => bail!("the reply was cut off at the token limit; raise max_tokens"),
+            Some("length") => bail!("the reply was cut off at the token limit; raise max_tokens, or set it if it's \"none\""),
             Some("content_filter") => bail!("the server's content filter stopped the reply"),
             _ if reply.text.trim().is_empty() => bail!("the reply has no text"),
             _ => Ok(reply),
@@ -378,27 +378,52 @@ fn parse_json_response(raw: &str, total_ms: f64) -> Result<VlmReply> {
     })
 }
 
-/// Extract compact canonical JSON if the output is raw JSON or wrapped in a ```json fence.
+/// Extract compact canonical JSON if the output is raw JSON, in a ```json fence, or has text
+/// around it.
 pub fn extract_structured_json(text: &str) -> Option<String> {
     let trimmed = text.trim();
-    if let Ok(val) = serde_json::from_str::<Value>(trimmed)
-        && (val.is_object() || val.is_array())
-    {
-        return serde_json::to_string(&val).ok();
-    }
+    let value = serde_json::from_str::<Value>(trimmed)
+        .ok()
+        .filter(|v| v.is_object() || v.is_array())
+        .or_else(|| fenced_json(trimmed))
+        .or_else(|| embedded_json(trimmed))?;
+    serde_json::to_string(&value).ok()
+}
 
-    let start_fence = trimmed.find("```json").or_else(|| trimmed.find("```"))?;
-    let after_open = &trimmed[start_fence..];
+fn fenced_json(text: &str) -> Option<Value> {
+    let start_fence = text.find("```json").or_else(|| text.find("```"))?;
+    let after_open = &text[start_fence..];
     let body_start = after_open.find('\n')? + 1;
     let rest = &after_open[body_start..];
     let end_fence = rest.find("```")?;
-    let candidate = rest[..end_fence].trim();
-    let val: Value = serde_json::from_str(candidate).ok()?;
-    if val.is_object() || val.is_array() {
-        serde_json::to_string(&val).ok()
-    } else {
-        None
+    serde_json::from_str::<Value>(rest[..end_fence].trim())
+        .ok()
+        .filter(|v| v.is_object() || v.is_array())
+}
+
+/// The object, or list of objects, somewhere in `text`. `None` if there are several, since it's
+/// unclear which one is the answer.
+fn embedded_json(text: &str) -> Option<Value> {
+    let has_fields = |v: &Value| v.as_object().is_some_and(|o| !o.is_empty());
+    let mut found = None;
+    let mut pos = 0;
+    while let Some(offset) = text[pos..].find(['{', '[']) {
+        pos += offset;
+        let mut values = serde_json::Deserializer::from_str(&text[pos..]).into_iter::<Value>();
+        match values.next() {
+            Some(Ok(value))
+                if has_fields(&value)
+                    || value.as_array().is_some_and(|a| !a.is_empty() && a.iter().all(has_fields)) =>
+            {
+                if found.replace(value).is_some() {
+                    return None;
+                }
+                pos += values.byte_offset();
+            }
+            _ => pos += 1,
+        }
     }
+    found
 }
 
 #[cfg(test)]
@@ -481,6 +506,22 @@ mod tests {
             Some(r#"{"ok":true}"#)
         );
         assert_eq!(extract_structured_json("plain caption text"), None);
+    }
+
+    #[test]
+    fn extracts_json_with_text_around_it() {
+        for (text, expected) in [
+            ("Sure! {\"ok\": true} Hope that helps {smile}.", r#"{"ok":true}"#),
+            ("Brace in text {: {\"a\": \"}\", \"b\": {\"c\": [1]}}", r#"{"a":"}","b":{"c":[1]}}"#),
+            ("Objects: [{\"id\": 1}, {\"id\": 2}]", r#"[{"id":1},{"id":2}]"#),
+            ("```\nnot json\n```\n{\"ok\": true}", r#"{"ok":true}"#),
+        ] {
+            assert_eq!(extract_structured_json(text).as_deref(), Some(expected), "{text}");
+        }
+        // With two answers there's no telling which one counts, and [1] or {} may just be prose.
+        for text in ["{\"a\": 1} or {\"a\": 2}", "see [1] and {}", "{\"a\": tru"] {
+            assert_eq!(extract_structured_json(text), None, "{text}");
+        }
     }
 
     #[test]
