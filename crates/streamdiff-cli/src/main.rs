@@ -283,6 +283,21 @@ fn real_main() -> Result<ExitCode> {
                             "\nThis could be normal variation. Record at least {MIN_RUNS} runs of each, e.g. with `run --repeat 5`, to rule that out."
                         );
                     }
+                    if result.checks.iter().any(|c| c.rule == "drop_rate_max" && c.actual.is_none())
+                        && report.candidate.clock_mode == "deterministic"
+                    {
+                        println!(
+                            "\ndrop_rate_max needs a run with clock_mode = \"realtime\". Deterministic runs never drop frames."
+                        );
+                    }
+                    if let Some(c) =
+                        result.checks.iter().find(|c| c.rule == "compared_frames_min" && !c.passed)
+                    {
+                        println!(
+                            "\nToo many frames were dropped or failed in one of the runs to judge quality. To accept fewer, set compared_frames_min (now {}).",
+                            c.limit
+                        );
+                    }
                     if !result.passed && result.checks.iter().all(|c| c.passed) {
                         println!("FAIL: the rules file sets no thresholds");
                     }

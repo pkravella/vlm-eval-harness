@@ -67,6 +67,9 @@ cargo run -- query candidate.duckdb "SELECT COUNT(*), AVG(latency_ms) FROM frame
 - By default `diff` and `gate` use the latest run in each file. Runs made with `--repeat` or `--append` count as one set.
 - The gate fails if a rule has no data to check, if no rules are set, or if the runs used different videos (override with `allow_video_mismatch = true`).
 - It also fails if the runs covered different frames, for example because `max_frames`, `warmup_frames` or the sampling rate changed (override with `allow_frame_mismatch = true`). Dropped and failed frames don't count here, since they have their own rules.
+- Quality rules (agreement, recall, precision and track fragmentation) fail if both runs processed fewer than 90% of the frames they should have, because of drops or failures. Scores from the few remaining frames can look better than the model is. Set `compared_frames_min` to change it, for example if you expect a realtime run to drop more.
+- `drop_rate_max` needs `clock_mode = "realtime"`, because deterministic runs never drop frames. `deadline_miss_rate_max`, and any rule on realtime runs, needs both runs to use the same `deadline_ms`.
+- The gate also fails if one run is realtime and the other deterministic, because realtime latency includes time spent waiting.
 - Rates and scores in gate rules are shares from 0 to 1, so 5% is `0.05`. Only `latency_p95_pct_increase` is a percentage. Limits outside that range and misspelled settings are errors.
 - Frames keep the video's own timing, counted from the first frame, and rotated videos are decoded upright. A video that ffmpeg reports errors on stops the run. If a recording was cut partway or is slightly damaged, re-encode it first: `ffmpeg -i in.ts fixed.mp4`.
 - Frames a VLM runner samples out have a NULL `latency_ms` and don't count towards latency or deadline misses.
