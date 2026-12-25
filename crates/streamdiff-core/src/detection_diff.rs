@@ -11,6 +11,8 @@ const MAX_WORST_FRAMES: usize = 10;
 pub struct DetectedBox {
     pub class_name: String,
     pub xyxy: [f32; 4],
+    /// Only used to score tracking.
+    pub track_id: Option<i64>,
 }
 
 /// Detections of one frame that a run actually processed; empty when it found nothing.
@@ -186,6 +188,7 @@ mod tests {
                     .map(|(class_name, xyxy)| DetectedBox {
                         class_name: class_name.to_string(),
                         xyxy: *xyxy,
+                        track_id: None,
                     })
                     .collect();
                 let stream_ts_ms = *idx as f64 * 100.0;

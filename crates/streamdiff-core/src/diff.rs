@@ -9,6 +9,7 @@ use crate::noise::{self, Noise};
 use crate::redact::hide_passwords;
 use crate::store::open_read_only;
 use crate::tracker::box_iou;
+use crate::tracking::TrackAccuracy;
 use crate::vlm::extract_structured_json;
 use anyhow::{Context, Result, bail};
 use duckdb::types::Value as SqlValue;
@@ -651,6 +652,15 @@ impl DiffReport {
                 self.deltas.push(metric_delta(name, b, c));
             }
         }
+        let (base, cand) = (&baseline.tracking, &candidate.tracking);
+        if base.is_some() || cand.is_some() {
+            let each = |value: fn(&TrackAccuracy) -> f64| (base.as_ref().map(value), cand.as_ref().map(value));
+            for (name, (b, c)) in
+                [("idf1", each(|t| t.idf1)), ("id_switches", each(|t| t.id_switches as f64))]
+            {
+                self.deltas.push(metric_delta(name, b, c));
+            }
+        }
         self.accuracy = Some(AccuracyReport {
             frames_labeled,
             frames_scored,
@@ -819,6 +829,9 @@ pub fn evaluate_gate(report: &DiffReport, thresholds: &GateThresholds) -> GateRe
         thresholds.precision_min,
         thresholds.recall_decrease_max,
         thresholds.precision_decrease_max,
+        thresholds.idf1_min,
+        thresholds.idf1_decrease_max,
+        thresholds.id_switches_increase_max,
         thresholds.answer_accuracy_min,
         thresholds.answer_accuracy_decrease_max,
     ]
@@ -831,6 +844,12 @@ pub fn evaluate_gate(report: &DiffReport, thresholds: &GateThresholds) -> GateRe
         ),
         None => ((None, None), (None, None)),
     };
+    let tracking = |run: fn(&AccuracyReport) -> &Accuracy, value: fn(&TrackAccuracy) -> f64| {
+        report.accuracy.as_ref().and_then(|a| run(a).tracking.as_ref()).map(value)
+    };
+    let increase = |value: fn(&TrackAccuracy) -> f64| {
+        tracking(|a| &a.baseline, value).zip(tracking(|a| &a.candidate, value)).map(|(b, c)| c - b)
+    };
     let has_latency_rule = thresholds.latency_p95_pct_increase.is_some()
         || thresholds.deadline_miss_rate_max.is_some()
         || thresholds.vlm_ttft_p95_ms_max.is_some();
@@ -839,6 +858,9 @@ pub fn evaluate_gate(report: &DiffReport, thresholds: &GateThresholds) -> GateRe
         thresholds.precision_min,
         thresholds.recall_decrease_max,
         thresholds.precision_decrease_max,
+        thresholds.idf1_min,
+        thresholds.idf1_decrease_max,
+        thresholds.id_switches_increase_max,
     ]
     .iter()
     .any(Option::is_some);
@@ -919,6 +941,13 @@ pub fn evaluate_gate(report: &DiffReport, thresholds: &GateThresholds) -> GateRe
             "precision_decrease_max",
             thresholds.precision_decrease_max,
             precision.0.zip(precision.1).map(|(b, c)| b - c),
+        ),
+        at_least("idf1_min", thresholds.idf1_min, tracking(|a| &a.candidate, |t| t.idf1)),
+        at_most("idf1_decrease_max", thresholds.idf1_decrease_max, increase(|t| t.idf1).map(|d| 0.0 - d)),
+        at_most(
+            "id_switches_increase_max",
+            thresholds.id_switches_increase_max,
+            increase(|t| t.id_switches as f64),
         ),
         at_least("answer_accuracy_min", thresholds.answer_accuracy_min, answer_accuracy.1),
         at_most(
@@ -1497,7 +1526,7 @@ fn load_frame_detections(
     run_id: &str,
 ) -> Result<BTreeMap<i64, FrameDetections>> {
     let mut stmt = conn.prepare(
-        "SELECT f.frame_idx, f.stream_ts_ms, d.class_name, d.x1, d.y1, d.x2, d.y2
+        "SELECT f.frame_idx, f.stream_ts_ms, d.class_name, d.x1, d.y1, d.x2, d.y2, d.track_id
          FROM frame_events f
          LEFT JOIN detections d
            ON f.run_id = d.run_id AND f.frame_idx = d.frame_idx
@@ -1513,6 +1542,7 @@ fn load_frame_detections(
             frame.boxes.push(DetectedBox {
                 class_name,
                 xyxy: [r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?],
+                track_id: r.get(7)?,
             });
         }
     }
@@ -2405,6 +2435,7 @@ mod tests {
                 class_name: "person".to_string(),
                 xyxy: [x * 2.0, 0.0, (x + 40.0) * 2.0, 80.0],
                 ignore: Ignore::No,
+                track_id: Some(1),
             }],
         };
         Labels {
@@ -2441,6 +2472,32 @@ mod tests {
         for rule in ["recall_decrease_max", "precision_decrease_max"] {
             assert!(gate(&report, &format!("{rule} = 0.5")));
             assert_eq!(failed_check(&report, &format!("{rule} = 0.1")), [rule]);
+        }
+    }
+
+    #[test]
+    fn a_changed_track_id_reaches_the_report_and_the_gate() {
+        let xs = [0.0, 10.0, 20.0, 30.0];
+        let (good, bad) = (TempDb::with_boxes("person", &xs), TempDb::with_boxes("person", &xs));
+        let sql = |s: &str| Connection::open(&bad.0).unwrap().execute_batch(s).unwrap();
+        sql("UPDATE detections SET track_id = 2 WHERE frame_idx >= 2");
+        let report = diff_labeled(&good, &bad, &person_labels(&xs));
+        // The boxes are right, so nothing else can tell.
+        assert_eq!(report.accuracy.as_ref().unwrap().candidate.recall, Some(1.0));
+        let delta = |name: &str| report.deltas.iter().find(|d| d.name == name).unwrap().delta;
+        assert_eq!((delta("idf1"), delta("id_switches")), (Some(-0.5), Some(1.0)));
+        for (rule, pass, fail) in
+            [("idf1_min", 0.5, 0.6), ("idf1_decrease_max", 0.5, 0.4), ("id_switches_increase_max", 1.0, 0.0)]
+        {
+            assert!(gate(&report, &format!("{rule} = {pass:?}")));
+            assert_eq!(failed_check(&report, &format!("{rule} = {fail:?}")), [rule]);
+        }
+
+        // A run without track IDs has nothing to score.
+        sql("UPDATE detections SET track_id = NULL");
+        let report = diff_labeled(&good, &bad, &person_labels(&xs));
+        for rule in ["idf1_min = 0.0", "idf1_decrease_max = 1.0", "id_switches_increase_max = 9.0"] {
+            assert_eq!(failed_check(&report, rule), [rule.split(' ').next().unwrap()]);
         }
     }
 
