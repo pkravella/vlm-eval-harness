@@ -419,6 +419,14 @@ fn print_checks(checks: &[GateCheck], report: &DiffReport) {
             c.limit
         );
     }
+    let evidence = fmt_evidence(report);
+    if !evidence.is_empty() {
+        println!("\nQuality scores rest on: {evidence}.");
+    }
+    for c in checks.iter().filter(|c| !c.too_few.is_empty()) {
+        let names: Vec<String> = c.too_few.iter().map(|n| shorten(n)).collect();
+        println!("Too few to judge for {}: {}.", c.rule, names.join("; "));
+    }
     if let Some(c) = checks.iter().find(|c| c.within_noise) {
         println!(
             "\nLatency is over the limit, but it varies too much between runs to call that a real change.{} More runs would help.",
@@ -476,6 +484,12 @@ fn print_checks(checks: &[GateCheck], report: &DiffReport) {
     if failed("different_model_file") {
         println!(
             "\nThe runs are labeled as different models but used the same model file. If only the settings changed, set allow_same_model_file = true."
+        );
+    }
+    if let Some(c) = checks.iter().find(|c| c.rule == "scored_frames_min" && !c.passed) {
+        println!(
+            "\nThe quality scores rest on fewer than {} frames, which is too few to trust. Use more frames or labels, or set scored_frames_min.",
+            c.limit
         );
     }
     if failed("same_score_cutoffs") {
@@ -638,7 +652,7 @@ fn print_set_gate(set: &SetDiff, result: &SetGate) {
     let width = set.clips.iter().filter_map(|c| c.clip.as_ref()).chain(set.missing_clips.iter().map(|m| &m.clip));
     let width = width.map(|n| n.chars().count()).max().unwrap_or(0).max(4);
     println!("{:<width$}  RESULT", "CLIP");
-    for gate in &result.clips {
+    for (gate, clip) in result.clips.iter().zip(&set.clips) {
         let failed: Vec<&str> =
             gate.checks.iter().filter(|c| !c.passed).map(|c| c.rule.as_str()).collect();
         let status = match gate.passed {
@@ -647,7 +661,9 @@ fn print_set_gate(set: &SetDiff, result: &SetGate) {
             false if failed.is_empty() => "FAIL (no rules)".to_string(),
             false => format!("FAIL: {}", failed.join(", ")),
         };
-        println!("{:<width$}  {status}", gate.clip.as_deref().unwrap_or("-"));
+        let evidence = Some(fmt_evidence(&clip.diff)).filter(|e| !e.is_empty());
+        let evidence = evidence.map_or(String::new(), |e| format!("  ({e})"));
+        println!("{:<width$}  {status}{evidence}", gate.clip.as_deref().unwrap_or("-"));
     }
     for m in &result.missing_clips {
         println!("{:<width$}  FAIL: missing", m.clip);
@@ -811,6 +827,40 @@ fn fmt_noise(noise: Noise) -> String {
     format!("{side} noise of {:.1}%", noise.margin_pct)
 }
 
+/// How much a metric varies between repeated runs, if that's known.
+fn fmt_spread(d: &MetricDelta) -> Option<String> {
+    d.noise.map(fmt_noise).or_else(|| {
+        d.candidate_range.map(|(lo, hi)| format!("candidate's repeats: {lo:.3} to {hi:.3}"))
+    })
+}
+
+const REPEATS_NOTE: &str =
+    "These metrics average all the repeats. The details below are from the latest one.";
+
+/// How much data the quality scores rest on.
+fn fmt_evidence(report: &DiffReport) -> String {
+    let mut parts = Vec::new();
+    if report.baseline.detections_total + report.candidate.detections_total > 0 {
+        parts.push(format!("{} frames compared", report.detection_agreement.frames_compared));
+    }
+    if report.vlm_aligned_events > 0 {
+        parts.push(format!("{} VLM answers compared", report.vlm_aligned_events));
+    }
+    if let Some(acc) = &report.accuracy {
+        let matches = &acc.baseline.matches;
+        let objects = matches.matched + matches.missed;
+        parts.push(format!("{} labeled frames with {objects} objects", acc.frames_scored));
+    }
+    if let Some(ans) = &report.answers {
+        parts.push(format!("{} frames with expected answers", ans.frames_scored));
+    }
+    let repeats = 1 + report.other_repeats.len();
+    if repeats > 1 && !parts.is_empty() {
+        parts.push(format!("{repeats} repeats"));
+    }
+    parts.join(", ")
+}
+
 fn fmt_runs(run: &RunStats) -> String {
     if run.runs > 1 {
         format!(", average of {} runs", run.runs)
@@ -871,15 +921,18 @@ fn print_diff_table(report: &DiffReport) {
             .pct_change
             .map(|p| format!("{p:+.1}%"))
             .unwrap_or_else(|| "-".to_string());
-        let noise = d.noise.map(|n| format!("  {}", fmt_noise(n))).unwrap_or_default();
+        let spread = fmt_spread(d).map(|s| format!("  {s}")).unwrap_or_default();
         println!(
-            "{:<22} {:>12} {:>12} {:>12} {:>10}{noise}",
+            "{:<22} {:>12} {:>12} {:>12} {:>10}{spread}",
             d.name,
             fmt_opt(d.baseline, |v| format!("{v:.3}")),
             fmt_opt(d.candidate, |v| format!("{v:.3}")),
             fmt_opt(d.delta, |v| format!("{v:+.3}")),
             pct
         );
+    }
+    if !report.other_repeats.is_empty() {
+        println!("\n{REPEATS_NOTE}");
     }
     if let Some(acc) = &report.accuracy {
         println!(
@@ -1068,8 +1121,11 @@ fn print_diff_markdown(report: &DiffReport) {
             fmt_opt(d.baseline, |v| format!("{v:.3}")),
             fmt_opt(d.candidate, |v| format!("{v:.3}")),
             fmt_opt(d.delta, |v| format!("{v:+.3}")),
-            d.noise.map(|n| format!(" ({})", fmt_noise(n))).unwrap_or_default()
+            fmt_spread(d).map(|s| format!(" ({s})")).unwrap_or_default()
         );
+    }
+    if !report.other_repeats.is_empty() {
+        println!("\n{REPEATS_NOTE}");
     }
     if let Some(acc) = &report.accuracy {
         println!("\n#### Accuracy Against Labels\n");

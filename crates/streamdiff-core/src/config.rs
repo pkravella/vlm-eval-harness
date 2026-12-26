@@ -203,6 +203,13 @@ pub struct GateThresholds {
     /// Smallest share of frames that both runs must have processed, rather than dropped or failed
     /// on. Defaults to 0.9 when a quality rule is set.
     pub compared_frames_min: Option<f64>,
+    /// Fewest frames a quality score may rest on. Defaults to 10 when a quality rule is set.
+    pub scored_frames_min: Option<u64>,
+    /// The `class_` rules leave out classes with fewer labeled objects than this, or fewer
+    /// detections for precision.
+    pub class_objects_min: Option<u64>,
+    /// The `answer_value_recall` rules leave out values expected on fewer frames than this.
+    pub answer_value_frames_min: Option<u64>,
     /// These four need labels. The `decrease` rules compare with the baseline, in points out of 1.
     pub recall_min: Option<f64>,
     pub precision_min: Option<f64>,

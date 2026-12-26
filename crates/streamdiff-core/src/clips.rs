@@ -274,15 +274,19 @@ pub fn evaluate_set_gate(set: &SetDiff, thresholds: &GateThresholds) -> SetGate 
     }
 }
 
-/// Whether a detection rule has no data because the clip is really empty, rather than because
+/// Whether a rule has no data because the clip has nothing for it, in any repeat, rather than because
 /// something went wrong.
 fn nothing_to_check(rule: &str, diff: &DiffReport) -> bool {
+    diff.repeats().all(|repeat| nothing_in_repeat(rule, repeat))
+}
+
+fn nothing_in_repeat(rule: &str, diff: &DiffReport) -> bool {
     let compared = diff.detection_agreement.frames_compared > 0;
     let no_labeled_objects = diff.accuracy.as_ref().is_some_and(|a| {
         a.frames_scored > 0 && a.baseline.matches.matched + a.baseline.matches.missed == 0
     });
     match rule {
-        "det_agreement_min" => compared,
+        "det_agreement_min" => compared && diff.detection_agreement.agreement.is_none(),
         "track_frag_rate_increase" => {
             compared && diff.baseline.unique_tracks == 0 && diff.candidate.unique_tracks == 0
         }
@@ -475,7 +479,10 @@ mod tests {
     }
 
     fn gate(set: &SetDiff, rules: &str) -> SetGate {
-        evaluate_set_gate(set, &toml::from_str(rules).unwrap())
+        let mut rules: GateThresholds = toml::from_str(rules).unwrap();
+        // The fixtures are too short for the default minimum.
+        rules.scored_frames_min.get_or_insert(0);
+        evaluate_set_gate(set, &rules)
     }
 
     /// The clips that failed, with the rules they failed.
@@ -633,6 +640,23 @@ mod tests {
         // The labels don't line up with the video, or are missing.
         assert_eq!(label_failures(None, None, Some(labels(None, 100))).len(), 4);
         assert_eq!(label_failures(None, None, None).len(), 4);
+    }
+
+    #[test]
+    fn a_false_alarm_in_any_repeat_means_there_is_something_to_check() {
+        let dir = TempDir::new();
+        let names = ["busy", "empty"];
+        let busy = || run("busy", Some(0.0));
+        save(&dir.0.join("a"), "1", &names, &[busy(), run("empty", None)]);
+        // The earlier repeat saw something in the empty clip. The latest didn't.
+        save(&dir.0.join("b"), "1", &names, &[busy(), run("empty", Some(0.0)), busy(), run("empty", None)]);
+        let mut set = diff(&dir).unwrap();
+        let all = [("busy", Some(0.0)), ("empty", None)].map(|(n, x)| (n.to_string(), labels(x, 0)));
+        set.add_labels(&dir.0.join("a"), &dir.0.join("b"), &all.into()).unwrap();
+        for rule in ["det_agreement_min = 0.9", "precision_min = 0.9", "class_precision_min = 0.9"] {
+            let name = rule.split(' ').next().unwrap();
+            assert_eq!(failures(&gate(&set, rule)), [("empty", vec![name])]);
+        }
     }
 
     #[test]

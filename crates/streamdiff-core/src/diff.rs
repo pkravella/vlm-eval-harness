@@ -30,6 +30,24 @@ const MAX_NOISE_EXCUSE: f64 = 2.0;
 /// otherwise. A model that drops most frames could otherwise score well on the few it kept.
 const DEFAULT_COMPARED_FRAMES_MIN: f64 = 0.9;
 
+/// Quality scores need this many frames, unless a rule says otherwise. A perfect score on a frame
+/// or two says nothing.
+const DEFAULT_SCORED_FRAMES_MIN: u64 = 10;
+
+/// Metrics about a run's output, as opposed to its speed.
+const OUTPUT_METRICS: [&str; 9] = [
+    "detections_total",
+    "vlm_events_total",
+    "det_agreement",
+    "vlm_event_agreement",
+    "det_flicker_rate",
+    "unique_tracks",
+    "track_frag_rate",
+    "mean_track_len_frames",
+    "box_iou_jitter",
+];
+const LABEL_METRICS: [&str; 6] = ["recall", "precision", "map50", "map50_95", "idf1", "id_switches"];
+
 /// One value per repeated run, latest first.
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct PerRunLatency {
@@ -121,6 +139,8 @@ pub struct MetricDelta {
     pub pct_change: Option<f64>,
     /// Only for latency metrics with enough repeated runs on both sides.
     pub noise: Option<Noise>,
+    /// Lowest and highest value of the candidate's repeated runs, for quality metrics that vary.
+    pub candidate_range: Option<(f64, f64)>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -161,6 +181,10 @@ pub struct DiffReport {
     /// Share of the frames due for processing that both runs processed, rather than dropped or
     /// failed on. `None` if no frames were due.
     pub compared_share: Option<f64>,
+    /// The same comparison for each earlier repeat, if there are any. Everything above is about the
+    /// latest one, except for `deltas` and latency, drop and error figures, which cover them all.
+    #[serde(skip)]
+    pub other_repeats: Vec<DiffReport>,
 }
 
 /// Both runs scored against labels, on the labeled frames that both processed.
@@ -196,6 +220,8 @@ pub struct GateCheck {
     pub nothing_to_check: bool,
     /// For rules that judge classes or answer values one by one, which one `actual` is about.
     pub worst: Option<String>,
+    /// Classes or answer values that were left out because there's too little of them.
+    pub too_few: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -224,7 +250,34 @@ pub fn compute_diff(
 }
 
 /// Compares two sets of repeated runs of one video, given their ids, latest first.
+///
+/// Repeats are compared in pairs. If one side has fewer, its runs are used more than once.
 pub(crate) fn diff_runs(
+    base_conn: &Connection,
+    cand_conn: &Connection,
+    base_runs: &[String],
+    cand_runs: &[String],
+    window_ms: f64,
+    vlm_match: &VlmMatch,
+    det_classes: &[String],
+) -> Result<DiffReport> {
+    let compare = |base: &[String], cand: &[String]| {
+        diff_latest(base_conn, cand_conn, base, cand, window_ms, vlm_match, det_classes)
+    };
+    let mut report = compare(base_runs, cand_runs)?;
+    for i in 1..base_runs.len().max(cand_runs.len()) {
+        let run = |runs: &[String]| vec![runs[i % runs.len()].clone()];
+        report.other_repeats.push(compare(&run(base_runs), &run(cand_runs))?);
+    }
+    if report.frames_mismatched == 0 && report.other_repeats.iter().any(|r| r.frames_mismatched > 0) {
+        report.warnings.push("in an earlier repeat, the runs covered different frames".to_string());
+    }
+    report.average_repeats(&OUTPUT_METRICS);
+    Ok(report)
+}
+
+/// Latency, drops and errors cover all the runs. The rest only covers the latest of each.
+fn diff_latest(
     base_conn: &Connection,
     cand_conn: &Connection,
     base_runs: &[String],
@@ -556,6 +609,7 @@ pub(crate) fn diff_runs(
         worst_windows,
         frames_mismatched,
         compared_share: compared_share(&base_use, &cand_use, |_| true),
+        other_repeats: Vec::new(),
     })
 }
 
@@ -621,6 +675,46 @@ fn hide_passwords_in(value: &mut Value) {
 }
 
 impl DiffReport {
+    /// This comparison and those of the earlier repeats.
+    pub fn repeats(&self) -> impl Iterator<Item = &DiffReport> {
+        std::iter::once(self).chain(&self.other_repeats)
+    }
+
+    /// Averages a score over the repeats. `None` if any of them doesn't have it, since an average of
+    /// the rest would hide that.
+    fn mean_over_repeats(&self, value: impl Fn(&DiffReport) -> Option<f64>) -> Option<f64> {
+        mean(&self.repeats().map(value).collect::<Option<Vec<f64>>>()?)
+    }
+
+    /// The smallest value of any repeat, ignoring those without one.
+    fn min_over_repeats(&self, value: impl Fn(&DiffReport) -> Option<f64>) -> Option<f64> {
+        self.repeats().filter_map(value).reduce(f64::min)
+    }
+
+    /// Replaces the latest repeat's values of these metrics with averages.
+    fn average_repeats(&mut self, metrics: &[&str]) {
+        if self.other_repeats.is_empty() {
+            return;
+        }
+        for i in 0..self.deltas.len() {
+            let name = self.deltas[i].name.clone();
+            if !metrics.contains(&name.as_str()) {
+                continue;
+            }
+            let each = |value: fn(&MetricDelta) -> Option<f64>| -> Option<Vec<f64>> {
+                self.repeats().map(|r| r.deltas.iter().find(|d| d.name == name).and_then(value)).collect()
+            };
+            let (baseline, candidate) = (each(|d| d.baseline), each(|d| d.candidate));
+            let range = candidate.as_ref().map(|all| {
+                all.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), v| (lo.min(*v), hi.max(*v)))
+            });
+            self.deltas[i] = MetricDelta {
+                candidate_range: range.filter(|(lo, hi)| lo < hi),
+                ..metric_delta(&name, baseline.and_then(|v| mean(&v)), candidate.and_then(|v| mean(&v)))
+            };
+        }
+    }
+
     /// Scores both runs against `labels`. Uses the same files and class filter as the diff.
     pub fn add_labels(
         &mut self,
@@ -628,6 +722,9 @@ impl DiffReport {
         candidate_db: &Path,
         labels: &Labels,
     ) -> Result<()> {
+        for repeat in &mut self.other_repeats {
+            repeat.add_labels(baseline_db, candidate_db, labels)?;
+        }
         let mut labels = labels.clone();
         if !self.det_classes.is_empty() {
             labels.classes.retain(|c| self.det_classes.contains(c));
@@ -708,6 +805,7 @@ impl DiffReport {
             baseline,
             candidate,
         });
+        self.average_repeats(&LABEL_METRICS);
         Ok(())
     }
 
@@ -718,6 +816,9 @@ impl DiffReport {
         candidate_db: &Path,
         answers: &Answers,
     ) -> Result<()> {
+        for repeat in &mut self.other_repeats {
+            repeat.add_answers(baseline_db, candidate_db, answers)?;
+        }
         let base_conn = open_read_only(baseline_db)?;
         let cand_conn = open_read_only(candidate_db)?;
         let base_use = load_frame_use(&base_conn, &self.baseline.run_id)?;
@@ -748,6 +849,7 @@ impl DiffReport {
             self.deltas.push(metric_delta("answer_accuracy", b, c));
         }
         self.answers = Some(report);
+        self.average_repeats(&["answer_accuracy"]);
         Ok(())
     }
 }
@@ -821,44 +923,92 @@ fn scale_boxes(frames: &mut BTreeMap<i64, FrameDetections>, (sx, sy): (f32, f32)
     }
 }
 
-/// Both runs' score on one class or answer value.
+/// Both sides' score on one class or answer value, averaged over repeated runs.
 struct PartScore {
+    /// Includes how much there is of it.
     name: String,
-    baseline: Option<f64>,
+    count: u64,
     candidate: Option<f64>,
+    decrease: Option<f64>,
 }
 
-fn class_scores(report: &DiffReport, value: fn(&ClassAccuracy) -> Option<f64>) -> Vec<PartScore> {
-    let Some(accuracy) = &report.accuracy else {
-        return Vec::new();
-    };
-    let mut parts: BTreeMap<&str, (u64, [Option<f64>; 2])> = BTreeMap::new();
-    for (i, run) in [&accuracy.baseline, &accuracy.candidate].into_iter().enumerate() {
-        for c in &run.classes {
-            let part = parts.entry(&c.class_name).or_default();
-            part.0 = c.labeled;
-            part.1[i] = value(c);
+#[derive(Default)]
+struct PartRepeats {
+    count: u64,
+    /// Baseline and candidate, for each repeat.
+    scores: Vec<[Option<f64>; 2]>,
+}
+
+impl PartRepeats {
+    fn average(self, name: String) -> PartScore {
+        let candidate: Vec<f64> = self.scores.iter().filter_map(|s| s[1]).collect();
+        // No precision means no detections, so none were wrong. That way, a class that only the
+        // candidate invents counts as a decrease.
+        let decreases: Vec<f64> =
+            self.scores.iter().map(|[b, c]| b.unwrap_or(1.0) - c.unwrap_or(1.0)).collect();
+        let has_data = self.scores.iter().flatten().any(Option::is_some);
+        PartScore {
+            name,
+            count: self.count,
+            candidate: mean(&candidate),
+            decrease: mean(&decreases).filter(|_| has_data),
+        }
+    }
+}
+
+/// `count` says how much of a class a run has, and `unit` what that number is.
+fn class_scores(
+    report: &DiffReport,
+    value: fn(&ClassAccuracy) -> Option<f64>,
+    count: fn(&ClassAccuracy) -> u64,
+    unit: &str,
+) -> Vec<PartScore> {
+    let mut parts: BTreeMap<&str, PartRepeats> = BTreeMap::new();
+    for accuracy in report.repeats().filter_map(|r| r.accuracy.as_ref()) {
+        let mut scores: BTreeMap<&str, [Option<f64>; 2]> = BTreeMap::new();
+        for (i, run) in [&accuracy.baseline, &accuracy.candidate].into_iter().enumerate() {
+            for c in &run.classes {
+                scores.entry(&c.class_name).or_default()[i] = value(c);
+                let part = parts.entry(&c.class_name).or_default();
+                part.count = part.count.max(count(c));
+            }
+        }
+        for (name, pair) in scores {
+            parts.entry(name).or_default().scores.push(pair);
         }
     }
     parts
         .into_iter()
-        .map(|(name, (labeled, [baseline, candidate]))| PartScore {
-            name: format!("{name}, {labeled} labeled"),
-            baseline,
-            candidate,
+        .map(|(name, part)| {
+            let name = format!("{name}, {} {unit}", part.count);
+            part.average(name)
         })
         .collect()
 }
 
 fn value_scores(report: &DiffReport) -> Vec<PartScore> {
-    let values = report.answers.iter().flat_map(|a| &a.values);
-    values
-        .map(|v| PartScore {
-            name: format!("{} = {}, {} frames", v.field, v.value, v.frames),
-            baseline: Some(v.baseline),
-            candidate: Some(v.candidate),
+    let mut parts: BTreeMap<(&str, String), PartRepeats> = BTreeMap::new();
+    for v in report.repeats().filter_map(|r| r.answers.as_ref()).flat_map(|a| &a.values) {
+        let part = parts.entry((&v.field, v.value.to_string())).or_default();
+        part.count = part.count.max(v.frames);
+        part.scores.push([Some(v.baseline), Some(v.candidate)]);
+    }
+    parts
+        .into_iter()
+        .map(|((field, value), part)| {
+            let name = format!("{field} = {value}, {} frames", part.count);
+            part.average(name)
         })
         .collect()
+}
+
+/// `None` if there are no values. Exact if they're all the same, so a perfect score stays 1.
+fn mean(values: &[f64]) -> Option<f64> {
+    let first = *values.first()?;
+    if values.iter().all(|v| *v == first) {
+        return Some(first);
+    }
+    Some(values.iter().sum::<f64>() / values.len() as f64)
 }
 
 fn yes_no_check(rule: &str, passed: bool) -> GateCheck {
@@ -870,6 +1020,7 @@ fn yes_no_check(rule: &str, passed: bool) -> GateCheck {
         within_noise: false,
         nothing_to_check: false,
         worst: None,
+        too_few: Vec::new(),
     }
 }
 
@@ -888,6 +1039,7 @@ pub fn evaluate_gate(report: &DiffReport, thresholds: &GateThresholds) -> GateRe
             within_noise: false,
             nothing_to_check: false,
             worst: None,
+            too_few: Vec::new(),
         })
     };
 
@@ -900,6 +1052,7 @@ pub fn evaluate_gate(report: &DiffReport, thresholds: &GateThresholds) -> GateRe
             within_noise: false,
             nothing_to_check: false,
             worst: None,
+            too_few: Vec::new(),
         })
     };
 
@@ -941,24 +1094,25 @@ pub fn evaluate_gate(report: &DiffReport, thresholds: &GateThresholds) -> GateRe
     ]
     .iter()
     .any(Option::is_some);
-    let (recall, precision) = match &report.accuracy {
-        Some(a) => (
-            (a.baseline.recall, a.candidate.recall),
-            (a.baseline.precision, a.candidate.precision),
-        ),
-        None => ((None, None), (None, None)),
+    type Side = fn(&AccuracyReport) -> &Accuracy;
+    let (baseline, candidate): (Side, Side) = (|a| &a.baseline, |a| &a.candidate);
+    let accuracy = |side: Side, value: fn(&Accuracy) -> Option<f64>| {
+        report.mean_over_repeats(|r| value(side(r.accuracy.as_ref()?)))
     };
-    let tracking = |run: fn(&AccuracyReport) -> &Accuracy, value: fn(&TrackAccuracy) -> f64| {
-        report.accuracy.as_ref().and_then(|a| run(a).tracking.as_ref()).map(value)
+    let accuracy_decrease = |value: fn(&Accuracy) -> Option<f64>| {
+        accuracy(baseline, value).zip(accuracy(candidate, value)).map(|(b, c)| b - c)
+    };
+    let tracking = |side: Side, value: fn(&TrackAccuracy) -> f64| {
+        report.mean_over_repeats(|r| side(r.accuracy.as_ref()?).tracking.as_ref().map(value))
     };
     let increase = |value: fn(&TrackAccuracy) -> f64| {
-        tracking(|a| &a.baseline, value).zip(tracking(|a| &a.candidate, value)).map(|(b, c)| c - b)
+        tracking(baseline, value).zip(tracking(candidate, value)).map(|(b, c)| c - b)
     };
-    let ap = |run: fn(&AccuracyReport) -> &Accuracy, value: fn(&AveragePrecision) -> f64| {
-        report.accuracy.as_ref().and_then(|a| run(a).average_precision.as_ref()).map(value)
+    let ap = |side: Side, value: fn(&AveragePrecision) -> f64| {
+        report.mean_over_repeats(|r| side(r.accuracy.as_ref()?).average_precision.as_ref().map(value))
     };
     let ap_decrease = |value: fn(&AveragePrecision) -> f64| {
-        ap(|a| &a.baseline, value).zip(ap(|a| &a.candidate, value)).map(|(b, c)| b - c)
+        ap(baseline, value).zip(ap(candidate, value)).map(|(b, c)| b - c)
     };
     let has_latency_rule = thresholds.latency_p95_pct_increase.is_some()
         || thresholds.deadline_miss_rate_max.is_some()
@@ -998,41 +1152,68 @@ pub fn evaluate_gate(report: &DiffReport, thresholds: &GateThresholds) -> GateRe
     let compared_limit = thresholds
         .compared_frames_min
         .or(has_quality_rule.then_some(DEFAULT_COMPARED_FRAMES_MIN));
-    let labeled_share = report.accuracy.as_ref().filter(|_| has_label_rule).and_then(|a| a.compared_share);
-    let answered_share = report.answers.as_ref().filter(|_| has_answer_rule).and_then(|a| a.compared_share);
-    let compared_share = report
-        .compared_share
-        .map(|all| all.min(labeled_share.unwrap_or(all)).min(answered_share.unwrap_or(all)));
-    let answer_accuracy = report.answers.as_ref().map_or((None, None), |a| (a.baseline, a.candidate));
+    let compared_share = report.min_over_repeats(|r| {
+        let labeled = r.accuracy.as_ref().filter(|_| has_label_rule).and_then(|a| a.compared_share);
+        let answered = r.answers.as_ref().filter(|_| has_answer_rule).and_then(|a| a.compared_share);
+        let all = r.compared_share?;
+        Some(all.min(labeled.unwrap_or(all)).min(answered.unwrap_or(all)))
+    });
+    // The fewest frames behind any score that a rule uses.
+    let has_box_rule =
+        thresholds.det_agreement_min.is_some() || thresholds.track_frag_rate_increase.is_some();
+    let scored_frames = report.min_over_repeats(|r| {
+        [
+            has_box_rule.then_some(r.detection_agreement.frames_compared),
+            thresholds.vlm_event_agreement_min.map(|_| r.vlm_aligned_events),
+            r.accuracy.as_ref().filter(|_| has_label_rule).map(|a| a.frames_scored),
+            r.answers.as_ref().filter(|_| has_answer_rule).map(|a| a.frames_scored),
+        ]
+        .into_iter()
+        .flatten()
+        .min()
+        .map(|n| n as f64)
+    });
+    let scored_limit = thresholds
+        .scored_frames_min
+        .or(has_quality_rule.then_some(DEFAULT_SCORED_FRAMES_MIN))
+        // The rules themselves already fail without any data.
+        .filter(|_| scored_frames.is_some_and(|n| n > 0.0))
+        .map(|n| n as f64);
+    let answer_accuracy = |value: fn(&AnswerReport) -> Option<f64>| {
+        report.mean_over_repeats(|r| value(r.answers.as_ref()?))
+    };
     let cache_gap = base
         .vlm_cached_token_share
         .zip(cand.vlm_cached_token_share)
         .map(|(b, c)| (b - c).abs())
         .filter(|_| has_latency_rule);
 
-    let recalls = class_scores(report, |c| c.recall);
-    let precisions = class_scores(report, |c| c.precision);
+    let recalls = class_scores(report, |c| c.recall, |c| c.labeled, "labeled");
+    let precisions = class_scores(report, |c| c.precision, |c| c.detected, "detected");
     let values = value_scores(report);
-    // The worst part decides, and the check says which one that is.
-    let worst_at_least = |rule: &str, limit: Option<f64>, parts: &[PartScore]| {
-        let worst = parts
-            .iter()
-            .filter_map(|p| Some((p.candidate?, &p.name)))
-            .min_by(|a, b| a.0.total_cmp(&b.0));
-        let check = at_least(rule, limit, worst.map(|w| w.0))?;
-        Some(GateCheck { worst: worst.map(|w| w.1.clone()), ..check })
+    let class_min = thresholds.class_objects_min.unwrap_or(0);
+    let value_min = thresholds.answer_value_frames_min.unwrap_or(0);
+    // The worst part decides, and the check says which one that is. `badness` picks it.
+    let judge_worst = |check: &dyn Fn(Option<f64>) -> Option<GateCheck>,
+                       parts: &[PartScore],
+                       min_count: u64,
+                       score: fn(&PartScore) -> Option<f64>,
+                       badness: fn(f64) -> f64| {
+        let scored = || parts.iter().filter_map(|p| Some((score(p)?, p)));
+        let worst = scored()
+            .filter(|(_, p)| p.count >= min_count)
+            .reduce(|a, b| if badness(b.0) > badness(a.0) { b } else { a });
+        Some(GateCheck {
+            worst: worst.map(|(_, p)| p.name.clone()),
+            too_few: scored().filter(|(_, p)| p.count < min_count).map(|(_, p)| p.name.clone()).collect(),
+            ..check(worst.map(|(value, _)| value))?
+        })
     };
-    let worst_decrease = |rule: &str, limit: Option<f64>, parts: &[PartScore]| {
-        // No precision means no detections, so none were wrong. That way, a class that only the
-        // candidate invents counts as a decrease.
-        let score = |value: Option<f64>| value.unwrap_or(1.0);
-        let worst = parts
-            .iter()
-            .filter(|p| p.baseline.is_some() || p.candidate.is_some())
-            .map(|p| (score(p.baseline) - score(p.candidate), &p.name))
-            .reduce(|a, b| if b.0 > a.0 { b } else { a });
-        let check = at_most(rule, limit, worst.map(|w| w.0))?;
-        Some(GateCheck { worst: worst.map(|w| w.1.clone()), ..check })
+    let worst_at_least = |rule: &str, limit: Option<f64>, parts: &[PartScore], min_count: u64| {
+        judge_worst(&|actual| at_least(rule, limit, actual), parts, min_count, |p| p.candidate, |v| -v)
+    };
+    let worst_decrease = |rule: &str, limit: Option<f64>, parts: &[PartScore], min_count: u64| {
+        judge_worst(&|actual| at_most(rule, limit, actual), parts, min_count, |p| p.decrease, |v| v)
     };
 
     let mut checks: Vec<GateCheck> = [
@@ -1059,8 +1240,9 @@ pub fn evaluate_gate(report: &DiffReport, thresholds: &GateThresholds) -> GateRe
         at_most(
             "track_frag_rate_increase",
             thresholds.track_frag_rate_increase,
-            base.track_frag_rate
-                .zip(cand.track_frag_rate)
+            report
+                .mean_over_repeats(|r| r.baseline.track_frag_rate)
+                .zip(report.mean_over_repeats(|r| r.candidate.track_frag_rate))
                 .map(|(b, c)| c - b),
         ),
         at_most(
@@ -1071,53 +1253,46 @@ pub fn evaluate_gate(report: &DiffReport, thresholds: &GateThresholds) -> GateRe
         at_least(
             "vlm_event_agreement_min",
             thresholds.vlm_event_agreement_min,
-            report.vlm_event_agreement,
+            report.mean_over_repeats(|r| r.vlm_event_agreement),
         ),
         at_least(
             "det_agreement_min",
             thresholds.det_agreement_min,
-            report.detection_agreement.agreement,
+            report.mean_over_repeats(|r| r.detection_agreement.agreement),
         ),
         at_least("compared_frames_min", compared_limit, compared_share),
-        at_least("recall_min", thresholds.recall_min, recall.1),
-        at_least("precision_min", thresholds.precision_min, precision.1),
-        at_most(
-            "recall_decrease_max",
-            thresholds.recall_decrease_max,
-            recall.0.zip(recall.1).map(|(b, c)| b - c),
-        ),
-        at_most(
-            "precision_decrease_max",
-            thresholds.precision_decrease_max,
-            precision.0.zip(precision.1).map(|(b, c)| b - c),
-        ),
-        worst_at_least("class_recall_min", thresholds.class_recall_min, &recalls),
-        worst_at_least("class_precision_min", thresholds.class_precision_min, &precisions),
-        worst_decrease("class_recall_decrease_max", thresholds.class_recall_decrease_max, &recalls),
-        worst_decrease("class_precision_decrease_max", thresholds.class_precision_decrease_max, &precisions),
-        at_least("map50_min", thresholds.map50_min, ap(|a| &a.candidate, |a| a.map50)),
+        at_least("scored_frames_min", scored_limit, scored_frames),
+        at_least("recall_min", thresholds.recall_min, accuracy(candidate, |a| a.recall)),
+        at_least("precision_min", thresholds.precision_min, accuracy(candidate, |a| a.precision)),
+        at_most("recall_decrease_max", thresholds.recall_decrease_max, accuracy_decrease(|a| a.recall)),
+        at_most("precision_decrease_max", thresholds.precision_decrease_max, accuracy_decrease(|a| a.precision)),
+        worst_at_least("class_recall_min", thresholds.class_recall_min, &recalls, class_min),
+        worst_at_least("class_precision_min", thresholds.class_precision_min, &precisions, class_min),
+        worst_decrease("class_recall_decrease_max", thresholds.class_recall_decrease_max, &recalls, class_min),
+        worst_decrease("class_precision_decrease_max", thresholds.class_precision_decrease_max, &precisions, class_min),
+        at_least("map50_min", thresholds.map50_min, ap(candidate, |a| a.map50)),
         at_most("map50_decrease_max", thresholds.map50_decrease_max, ap_decrease(|a| a.map50)),
-        at_least("map50_95_min", thresholds.map50_95_min, ap(|a| &a.candidate, |a| a.map50_95)),
+        at_least("map50_95_min", thresholds.map50_95_min, ap(candidate, |a| a.map50_95)),
         at_most(
             "map50_95_decrease_max",
             thresholds.map50_95_decrease_max,
             ap_decrease(|a| a.map50_95),
         ),
-        at_least("idf1_min", thresholds.idf1_min, tracking(|a| &a.candidate, |t| t.idf1)),
+        at_least("idf1_min", thresholds.idf1_min, tracking(candidate, |t| t.idf1)),
         at_most("idf1_decrease_max", thresholds.idf1_decrease_max, increase(|t| t.idf1).map(|d| 0.0 - d)),
         at_most(
             "id_switches_increase_max",
             thresholds.id_switches_increase_max,
             increase(|t| t.id_switches as f64),
         ),
-        at_least("answer_accuracy_min", thresholds.answer_accuracy_min, answer_accuracy.1),
+        at_least("answer_accuracy_min", thresholds.answer_accuracy_min, answer_accuracy(|a| a.candidate)),
         at_most(
             "answer_accuracy_decrease_max",
             thresholds.answer_accuracy_decrease_max,
-            answer_accuracy.0.zip(answer_accuracy.1).map(|(b, c)| b - c),
+            answer_accuracy(|a| a.baseline).zip(answer_accuracy(|a| a.candidate)).map(|(b, c)| b - c),
         ),
-        worst_at_least("answer_value_recall_min", thresholds.answer_value_recall_min, &values),
-        worst_decrease("answer_value_recall_decrease_max", thresholds.answer_value_recall_decrease_max, &values),
+        worst_at_least("answer_value_recall_min", thresholds.answer_value_recall_min, &values, value_min),
+        worst_decrease("answer_value_recall_decrease_max", thresholds.answer_value_recall_decrease_max, &values, value_min),
         at_most(
             "error_rate_max",
             error_limit,
@@ -1190,7 +1365,7 @@ pub fn evaluate_gate(report: &DiffReport, thresholds: &GateThresholds) -> GateRe
     }
 
     if !thresholds.allow_video_mismatch && !thresholds.allow_frame_mismatch {
-        let same = report.frames_mismatched == 0;
+        let same = report.repeats().all(|r| r.frames_mismatched == 0);
         checks.push(yes_no_check("same_frames", same));
     }
 
@@ -1470,6 +1645,7 @@ pub(crate) fn metric_delta(
             .zip(delta)
             .map(|(b, delta)| delta / b * 100.0),
         noise: None,
+        candidate_range: None,
     }
 }
 
@@ -2192,7 +2368,7 @@ mod tests {
     }
 
     fn failed_check(report: &DiffReport, rules: &str) -> Vec<String> {
-        evaluate_gate(report, &toml::from_str(rules).unwrap())
+        evaluate_gate(report, &rules_for_small_runs(rules))
             .checks
             .into_iter()
             .filter(|c| !c.passed)
@@ -2975,6 +3151,148 @@ mod tests {
         assert!(check.passed && !check.within_noise, "{check:?}");
     }
 
+    /// One run of a person on every frame per item, latest first. `false` finds nothing.
+    fn person_repeats(finds: &[bool]) -> TempDb {
+        let db = TempDb::with_boxes("person", &[0.0; 10]);
+        let conn = Connection::open(&db.0).unwrap();
+        for (i, finds) in finds.iter().enumerate().skip(1) {
+            let copy = |table: &str, change: &str| {
+                format!("INSERT INTO {table} SELECT * REPLACE ('r{i}' AS run_id{change}) FROM {table} WHERE run_id = '1';")
+            };
+            conn.execute_batch(&copy("runs", &format!(", '0{i}' AS created_at"))).unwrap();
+            conn.execute_batch(&copy("frame_events", "")).unwrap();
+            if *finds {
+                conn.execute_batch(&copy("detections", "")).unwrap();
+            }
+        }
+        if !finds[0] {
+            conn.execute_batch("DELETE FROM detections WHERE run_id = '1'").unwrap();
+        }
+        conn.execute_batch("UPDATE runs SET group_id = 'g'").unwrap();
+        db
+    }
+
+    #[test]
+    fn quality_scores_average_every_repeat() {
+        let good = person_repeats(&[true, true]);
+        // The latest run is fine, but two of four found nothing.
+        let flaky = person_repeats(&[true, false, false, true]);
+        let report = diff_labeled(&good, &flaky, &person_labels(&[0.0; 10]));
+        let delta = |name: &str| report.deltas.iter().find(|d| d.name == name).unwrap();
+        for name in ["det_agreement", "recall"] {
+            assert_eq!(delta(name).candidate, Some(0.5), "{name}");
+            assert_eq!(delta(name).candidate_range, Some((0.0, 1.0)), "{name}");
+        }
+        assert_eq!(delta("detections_total").candidate, Some(5.0));
+        for (rule, pass, fail) in [
+            ("det_agreement_min", 0.5, 0.6),
+            ("recall_min", 0.5, 0.6),
+            ("recall_decrease_max", 0.5, 0.4),
+            ("class_recall_min", 0.5, 0.6),
+            ("class_recall_decrease_max", 0.5, 0.4),
+        ] {
+            assert!(gate(&report, &format!("{rule} = {pass}")), "{rule}");
+            assert_eq!(failed_check(&report, &format!("{rule} = {fail}")), [rule]);
+        }
+        // Precision has no data in the runs that found nothing.
+        assert_eq!(failed_check(&report, "precision_min = 0.0"), ["precision_min"]);
+
+        let same = diff_labeled(&good, &person_repeats(&[true, true, true]), &person_labels(&[0.0; 10]));
+        assert!(gate(&same, "recall_min = 1.0\ndet_agreement_min = 1.0\nclass_precision_min = 1.0"));
+        assert!(same.deltas.iter().all(|d| d.candidate_range.is_none()));
+    }
+
+    #[test]
+    fn answers_from_every_repeat_count() {
+        let (a, b) = (TempDb::new(), TempDb::new());
+        a.add_run("1", "video", 10.0, &["yes"; 10]);
+        for (i, text) in ["no", "yes"].iter().enumerate() {
+            b.add_repeat("g", &(i + 1).to_string(), "video", 10.0, &[*text; 10]);
+        }
+        let mut report = compute_diff(&a.0, &b.0, 1000.0, &VlmMatch::default(), &[]).unwrap();
+        let want: Vec<_> = (0..10).map(|i| (i, Value::from("yes"))).collect();
+        report.add_answers(&a.0, &b.0, &answers(&want)).unwrap();
+        for rule in ["vlm_event_agreement_min", "answer_accuracy_min", "answer_value_recall_min"] {
+            assert!(gate(&report, &format!("{rule} = 0.5")), "{rule}");
+            assert_eq!(failed_check(&report, &format!("{rule} = 0.6")), [rule]);
+        }
+    }
+
+    #[test]
+    fn frames_missing_from_any_repeat_count() {
+        let good = person_repeats(&[true, true]);
+        for (sql, failed) in [
+            (drop_frames("frame_idx >= 4 AND run_id = 'r1'"), "compared_frames_min"),
+            ("DELETE FROM frame_events WHERE frame_idx = 9 AND run_id = 'r1'".to_string(), "same_frames"),
+        ] {
+            let bad = person_repeats(&[true, true]);
+            Connection::open(&bad.0).unwrap().execute_batch(&sql).unwrap();
+            let report = compute_diff(&good.0, &bad.0, 1000.0, &VlmMatch::default(), &[]).unwrap();
+            assert_eq!(failed_check(&report, "det_agreement_min = 0.0"), [failed]);
+        }
+    }
+
+    #[test]
+    fn quality_rules_need_a_minimum_number_of_frames() {
+        let failed = |report: &DiffReport, rules: &str| -> Vec<(String, Option<f64>)> {
+            let checks = evaluate_gate(report, &toml::from_str(rules).unwrap()).checks;
+            checks.into_iter().filter(|c| !c.passed).map(|c| (c.rule, c.actual)).collect()
+        };
+        let too_few = |n: f64| vec![("scored_frames_min".to_string(), Some(n))];
+        let run = || TempDb::with_boxes("person", &[0.0; 10]);
+        // Ten frames were compared, but only two of them have labels.
+        let report = diff_labeled(&run(), &run(), &person_labels(&[0.0; 2]));
+        assert_eq!(failed(&report, "det_agreement_min = 0.9"), []);
+        assert_eq!(failed(&report, "recall_min = 0.9"), too_few(2.0));
+        assert_eq!(failed(&report, "recall_min = 0.9\nscored_frames_min = 2"), []);
+        assert_eq!(failed(&report, "det_agreement_min = 0.9\nscored_frames_min = 11"), too_few(10.0));
+        assert_eq!(failed(&report, "drop_rate_max = 0.1"), [], "not a quality rule");
+
+        let (a, b) = vlm_runs(&["yes"; 3], &["yes"; 3]);
+        let report = compute_diff(&a.0, &b.0, 1000.0, &VlmMatch::default(), &[]).unwrap();
+        assert_eq!(failed(&report, "vlm_event_agreement_min = 0.9"), too_few(3.0));
+    }
+
+    #[test]
+    fn classes_and_values_under_the_minimum_are_named_but_not_judged() {
+        let run = |people: &[f32]| {
+            let db = TempDb::with_boxes("car", &[0.0; 10]);
+            db.add_boxes("person", people);
+            db
+        };
+        let check = |report: &DiffReport, rules: &str| {
+            let checks = evaluate_gate(report, &rules_for_small_runs(rules)).checks;
+            let rule = rules.split(' ').next().unwrap();
+            checks.into_iter().find(|c| c.rule == rule).unwrap()
+        };
+        let report = diff_labeled(&run(&[100.0; 2]), &run(&[]), &car_and_person_labels());
+        assert!(!check(&report, "class_recall_min = 0.9\nclass_objects_min = 2").passed);
+        let c = check(&report, "class_recall_min = 0.9\nclass_objects_min = 3");
+        assert!(c.passed && c.too_few == ["person, 2 labeled"], "{c:?}");
+        // With every class left out, there's nothing to go by.
+        assert_eq!(check(&report, "class_recall_min = 0.0\nclass_objects_min = 11").actual, None);
+
+        // An invented class has no labels, so its detections count instead.
+        let report = diff_labeled(&run(&[]), &run(&[500.0; 5]), &person_and_no_person_labels());
+        let c = check(&report, "class_precision_decrease_max = 0.1\nclass_objects_min = 5");
+        assert!(!c.passed && c.worst.as_deref() == Some("person, 5 detected"), "{c:?}");
+
+        let (a, b) = vlm_runs(&["yes"; 10], &["yes"; 10]);
+        let mut report = compute_diff(&a.0, &b.0, 1000.0, &VlmMatch::default(), &[]).unwrap();
+        let want: Vec<_> = (0..10).map(|i| (i, Value::from(if i == 0 { "no" } else { "yes" }))).collect();
+        report.add_answers(&a.0, &b.0, &answers(&want)).unwrap();
+        assert!(!check(&report, "answer_value_recall_min = 0.9").passed);
+        let c = check(&report, "answer_value_recall_min = 0.9\nanswer_value_frames_min = 2");
+        assert!(c.passed && c.too_few == ["(text) = \"no\", 1 frames"], "{c:?}");
+    }
+
+    /// Cars on ten frames. People were looked for, but there are none.
+    fn person_and_no_person_labels() -> Labels {
+        let mut labels = car_and_person_labels();
+        labels.frames.values_mut().for_each(|f| f.boxes.truncate(1));
+        labels
+    }
+
     #[test]
     fn problems_in_any_repeated_run_count() {
         for (sql, rule) in [
@@ -3044,8 +3362,15 @@ mod tests {
         assert!(gate(&report, "latency_p95_pct_increase = 15.0"));
     }
 
+    /// The fixtures are too short for the default minimum.
+    fn rules_for_small_runs(rules: &str) -> GateThresholds {
+        let mut rules: GateThresholds = toml::from_str(rules).unwrap();
+        rules.scored_frames_min.get_or_insert(0);
+        rules
+    }
+
     fn gate(report: &DiffReport, toml_rules: &str) -> bool {
-        evaluate_gate(report, &toml::from_str(toml_rules).unwrap()).passed
+        evaluate_gate(report, &rules_for_small_runs(toml_rules)).passed
     }
 
     #[test]

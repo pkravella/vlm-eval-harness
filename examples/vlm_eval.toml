@@ -8,7 +8,7 @@ video_uri = "sample.mp4"
 clock_mode = "deterministic" # "deterministic" | "realtime"
 deadline_ms = 2000.0
 warmup_frames = 1            # frame 0 triggers 1 unrecorded VLM warmup call
-max_frames = 90              # measured frames after warmup
+max_frames = 300             # measured frames after warmup; 10 answers with the sampling below
 window_ms = 1000.0
 
 # Downscale frames before JPEG encoding to keep token counts predictable
