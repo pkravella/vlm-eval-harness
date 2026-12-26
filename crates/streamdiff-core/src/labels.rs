@@ -75,6 +75,7 @@ pub struct Accuracy {
 pub struct ClassAccuracy {
     pub class_name: String,
     pub labeled: u64,
+    pub detected: u64,
     pub recall: Option<f64>,
     pub precision: Option<f64>,
     /// `None` if the class isn't labeled in these frames.
@@ -231,6 +232,7 @@ impl Labels {
                 .map(|c| ClassAccuracy {
                     class_name: c.class_name.clone(),
                     labeled: c.matched + c.missed,
+                    detected: c.matched + c.extra,
                     recall: ratio(c.matched, c.missed),
                     precision: ratio(c.matched, c.extra),
                     average_precision: class_ap.get(&c.class_name).copied(),

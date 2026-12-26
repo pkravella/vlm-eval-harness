@@ -77,6 +77,7 @@ cargo run --release -- query candidate.duckdb "SELECT COUNT(*), AVG(latency_ms) 
 - It also fails if the runs covered different frames, for example because `max_frames`, `warmup_frames` or the sampling rate changed (override with `allow_frame_mismatch = true`). Dropped and failed frames don't count here, since they have their own rules.
 - If `run` fails before it processes any frames, `diff` and `gate` refuse to use older results in its output file until a run into that file starts. A failed `run --append` leaves them as they were.
 - Quality rules (agreement, recall, precision, average precision, answer accuracy and tracking) fail if both runs processed fewer than 90% of the frames they should have, because of drops or failures. Scores from the few remaining frames can look better than the model is. Set `compared_frames_min` to change it, for example if you expect a realtime run to drop more.
+- Quality rules also fail if the scores rest on fewer than 10 frames, since a perfect score on a frame or two says little. That counts compared, labeled or answered frames, depending on the rule. Set `scored_frames_min` to change it. The gate prints how many frames and labels were used. Ten is only enough to catch mistakes, so use many more to judge a model.
 - `drop_rate_max` needs `clock_mode = "realtime"`, because deterministic runs never drop frames. `deadline_miss_rate_max`, and any rule on realtime runs, needs both runs to use the same `deadline_ms`.
 - The gate also fails if one run is realtime and the other deterministic, because realtime latency includes time spent waiting.
 - Rates and scores in gate rules are shares from 0 to 1, so 5% is `0.05`. Only `latency_p95_pct_increase` is a percentage. Limits outside that range and misspelled settings are errors.
@@ -103,7 +104,7 @@ done
 ```
 
 - `--append` needs the same config, video, runtime, hardware, model file and streamdiff build as the runs already in the file. For models behind a VLM server or your own program, it can't tell if the model changed, so start a new file if it did.
-- Latency, drop and deadline figures are averages over the runs. Detections and VLM answers come from the latest run. For a VLM server that caches prompts, also see below.
+- Latency, drop and deadline figures are averages over the runs. So are agreement, label scores and VLM accuracy, with the runs of each side compared in pairs. `diff` shows how much they vary if a model doesn't give the same output every time, but tables such as the worst frames are from the latest run. A quality rule fails if any repeat has no data for it, for example precision in a run that found nothing. For a VLM server that caches prompts, also see below.
 
 ### Testing on several clips
 
@@ -145,7 +146,7 @@ cargo run --release -- diff baseline.duckdb candidate.duckdb --labels gt.txt
 
 - **Recall** is the share of labeled objects a model found. **Precision** is the share of its detections that match a label. Matching uses class name and IoU >= 0.5, like `det_agreement`.
 - `gate` takes the same options, with the rules `recall_min`, `precision_min`, `recall_decrease_max` and `precision_decrease_max`.
-- Those rules count all objects together, so a model that misses every person can still pass if most objects are cars. Put `class_` in front, as in `class_recall_min`, to check each class on its own. The worst class decides, and the gate says which one it is. If a class only has a few objects, one miss changes its score a lot. Use `--det-class` to score only the classes you list.
+- Those rules count all objects together, so a model that misses every person can still pass if most objects are cars. Put `class_` in front, as in `class_recall_min`, to check each class on its own. The worst class decides, and the gate says which one it is. If a class only has a few objects, one miss changes its score a lot. Set `class_objects_min` to leave out classes with fewer labeled objects than that, or fewer detections for precision. The gate names the ones it left out. Use `--det-class` to score only the classes you list.
 - Labels can be [MOTChallenge](https://motchallenge.net/) `gt.txt` files or COCO JSON (`.json`) for one video. Boxes should be in the original video's pixels. They're scaled if the run resized its frames, but runs from older versions that did so must be recorded again.
 - Only labeled classes and labeled frames that both runs processed are scored. In MOT files, a frame without rows between the first and last labeled frames counts as empty.
 - If the labels and the model use different names, map them: `--label-class pedestrian=person`.
@@ -212,7 +213,7 @@ cargo run --release -- diff baseline.duckdb candidate.duckdb --answers answers.j
 - Frames count from the start of the video, beginning at 0. Only frames that both runs processed are scored, so skip warmup frames and pick ones that `sample_every_n_frames` keeps.
 - The gate rules are `answer_accuracy_min` and `answer_accuracy_decrease_max`.
 - Accuracy can hide rare answers. If 3 of 90 frames have a hazard, a model that never reports one is still right on 97% of them. `answer_value_recall_min` and `answer_value_recall_decrease_max` check each expected value on its own: of the frames where `hazard` should be `true`, how many were? The same goes for `false`, so constant false alarms fail too. The worst value decides.
-- Those two rules cover `true`, `false`, `null` and text, but not numbers or lists. Leave free text out of your answers, or each sentence counts as its own value. A value that's in only a few frames changes a lot with one mistake, so include enough of the ones that matter.
+- Those two rules cover `true`, `false`, `null` and text, but not numbers or lists. Leave free text out of your answers, or each sentence counts as its own value. A value that's in only a few frames changes a lot with one mistake, so include enough of the ones that matter. `answer_value_frames_min` leaves out values with fewer frames than that, and the gate names them. Check that it doesn't leave out one you care about.
 
 If a reply has other text around its JSON, the JSON is still used. If it has several separate JSON objects, the whole reply is compared as text.
 
