@@ -5,7 +5,7 @@ use std::process::ExitCode;
 use streamdiff_core::{
     Accuracy, AccuracyReport, AnswerReport, Answers, BUILD_PROFILE, Clip, DiffReport, EvalConfig, GateCheck, GateConfig, IdSwitch,
     Labels, MIN_RUNS, MetricDelta, Noise, QueryTable, RunStats, RunSummary, SetDiff, SetGate, SetupChange,
-    TOOL_VERSION, VlmMatch, WrongAnswer, compute_set_diff, evaluate_set_gate, hide_passwords, load_clip_answers,
+    TOOL_VERSION, ValueRecall, VlmMatch, WrongAnswer, compute_set_diff, evaluate_set_gate, hide_passwords, load_clip_answers,
     load_clip_labels, mark_starting, run_eval, run_query,
 };
 
@@ -397,8 +397,9 @@ fn compare(
 }
 
 fn print_checks(checks: &[GateCheck], report: &DiffReport) {
+    let width = checks.iter().map(|c| c.rule.len()).max().unwrap_or(0).max(28);
     println!(
-        "{:<28} {:>10} {:>10}  {}",
+        "{:<width$} {:>10} {:>10}  {}",
         "RULE", "ACTUAL", "LIMIT", "STATUS"
     );
     for c in checks {
@@ -410,12 +411,12 @@ fn print_checks(checks: &[GateCheck], report: &DiffReport) {
             (false, Some(_)) => "FAIL",
             (false, None) => "FAIL (no data)",
         };
+        let worst = c.worst.as_ref().map_or(String::new(), |w| format!("  (worst: {})", shorten(w)));
         println!(
-            "{:<28} {:>10} {:>10.3}  {}",
+            "{:<width$} {:>10} {:>10.3}  {status}{worst}",
             c.rule,
             fmt_opt(c.actual, |v| format!("{v:.3}")),
-            c.limit,
-            status
+            c.limit
         );
     }
     if let Some(c) = checks.iter().find(|c| c.within_noise) {
@@ -438,6 +439,13 @@ fn print_checks(checks: &[GateCheck], report: &DiffReport) {
     {
         println!(
             "\ndrop_rate_max needs a run with clock_mode = \"realtime\". Deterministic runs never drop frames."
+        );
+    }
+    if report.answers.is_some()
+        && checks.iter().any(|c| c.rule.starts_with("answer_value") && c.actual.is_none() && !c.passed)
+    {
+        println!(
+            "\nanswer_value_recall rules need expected answers that are true, false, null or text. Numbers and lists don't count."
         );
     }
     if report.accuracy.is_some()
@@ -929,6 +937,22 @@ fn print_diff_table(report: &DiffReport) {
                 f.frames
             );
         }
+        if !ans.values.is_empty() {
+            println!("\nHow often each expected value was given, worst for the candidate first:");
+            println!("{:<22} {:>10} {:>10} {:>8}", "VALUE", "BASELINE", "CANDIDATE", "FRAMES");
+            for v in ans.values.iter().take(MAX_VALUES) {
+                println!(
+                    "{:<22} {:>9.1}% {:>9.1}% {:>8}",
+                    fmt_value(v),
+                    v.baseline * 100.0,
+                    v.candidate * 100.0,
+                    v.frames
+                );
+            }
+            if ans.values.len() > MAX_VALUES {
+                println!("  and {} more", ans.values.len() - MAX_VALUES);
+            }
+        }
         if !ans.wrong.is_empty() {
             println!("\nWrong answers from the candidate:");
             for w in ans.wrong.iter().take(5) {
@@ -1094,6 +1118,23 @@ fn print_diff_markdown(report: &DiffReport) {
                 f.frames
             );
         }
+        if !ans.values.is_empty() {
+            println!("\n#### Accuracy By Expected Value\n");
+            println!("| Value | Baseline | Candidate | Frames |");
+            println!("|---|---:|---:|---:|");
+            for v in ans.values.iter().take(MAX_VALUES) {
+                println!(
+                    "| `{}` | {:.1}% | {:.1}% | {} |",
+                    fmt_value(v).replace('|', "\\|").replace('`', "'"),
+                    v.baseline * 100.0,
+                    v.candidate * 100.0,
+                    v.frames
+                );
+            }
+            if ans.values.len() > MAX_VALUES {
+                println!("\nAnd {} more.", ans.values.len() - MAX_VALUES);
+            }
+        }
         if !ans.wrong.is_empty() {
             println!("\n#### Wrong Answers From The Candidate\n");
             println!("| Frame | Field | Expected | Baseline | Candidate |");
@@ -1188,16 +1229,25 @@ fn fmt_answer_frames(ans: &AnswerReport, m: &VlmMatch) -> String {
     )
 }
 
+/// How many expected values a report lists.
+const MAX_VALUES: usize = 10;
+
+fn fmt_value(v: &ValueRecall) -> String {
+    shorten(&format!("{} = {}", v.field, v.value))
+}
+
+fn shorten(text: &str) -> String {
+    if text.chars().count() > 60 {
+        format!("{}...", text.chars().take(57).collect::<String>())
+    } else {
+        text.to_string()
+    }
+}
+
 /// Field, expected, baseline and candidate, on one line each and cut if long.
 fn wrong_row(w: &WrongAnswer) -> [String; 4] {
-    let show = |value: Option<&serde_json::Value>| {
-        let text = value.map_or("nothing".to_string(), |v| v.to_string());
-        if text.chars().count() > 60 {
-            format!("{}...", text.chars().take(57).collect::<String>())
-        } else {
-            text
-        }
-    };
+    let show =
+        |value: Option<&serde_json::Value>| value.map_or("nothing".to_string(), |v| shorten(&v.to_string()));
     [w.field.clone(), show(Some(&w.expected)), show(w.baseline.as_ref()), show(w.candidate.as_ref())]
 }
 

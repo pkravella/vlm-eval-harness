@@ -77,6 +77,15 @@ impl VlmMatch {
         }
     }
 
+    /// The value to group equal answers by, or `None` for numbers and lists, which rarely repeat.
+    fn category(&self, value: &Value) -> Option<Value> {
+        match value {
+            Value::String(s) if self.ignore_case => Some(Value::String(s.to_lowercase())),
+            Value::Bool(_) | Value::String(_) | Value::Null => Some(value.clone()),
+            _ => None,
+        }
+    }
+
     pub(crate) fn fields(&self, json: Option<&Value>) -> BTreeMap<String, Value> {
         let mut out = BTreeMap::new();
         if let Some(value) = json {
@@ -198,6 +207,9 @@ pub struct AnswerReport {
     pub baseline: Option<f64>,
     pub candidate: Option<f64>,
     pub fields: Vec<FieldAccuracy>,
+    /// Each value that `true`/`false`, text and null fields should have had. Worst for the
+    /// candidate first.
+    pub values: Vec<ValueRecall>,
     /// The candidate's first wrong answers, starting with the ones the baseline got right.
     pub wrong: Vec<WrongAnswer>,
 }
@@ -205,6 +217,16 @@ pub struct AnswerReport {
 #[derive(Debug, Clone, Serialize)]
 pub struct FieldAccuracy {
     pub field: String,
+    pub baseline: f64,
+    pub candidate: f64,
+    pub frames: u64,
+}
+
+/// Of the frames where `field` should have been `value`, the share each run got right.
+#[derive(Debug, Clone, Serialize)]
+pub struct ValueRecall {
+    pub field: String,
+    pub value: Value,
     pub baseline: f64,
     pub candidate: f64,
     pub frames: u64,
@@ -234,6 +256,7 @@ pub(crate) fn score_answers<'a>(
     let mut scores = [0.0; 2];
     let mut frames_scored = 0u64;
     let mut by_field: BTreeMap<String, ([u64; 2], u64)> = BTreeMap::new();
+    let mut by_value: BTreeMap<(String, String), (Value, [u64; 2], u64)> = BTreeMap::new();
     let mut wrong = Vec::new();
     for (frame_idx, answer) in answers {
         let is_text = answer.is_string();
@@ -262,6 +285,14 @@ pub(crate) fn score_answers<'a>(
                 counts.0[i] += right[i] as u64;
                 matched[i] += right[i] as u64;
             }
+            if let Some(value) = matching.category(&want) {
+                let key = (field.clone(), value.to_string());
+                let (_, matched, frames) = by_value.entry(key).or_insert((value, [0; 2], 0));
+                *frames += 1;
+                for i in 0..2 {
+                    matched[i] += right[i] as u64;
+                }
+            }
             if !right[1] {
                 wrong.push(WrongAnswer {
                     frame_idx,
@@ -280,6 +311,17 @@ pub(crate) fn score_answers<'a>(
     // Stable, so each half stays in frame order.
     wrong.sort_by_key(|w| !w.baseline_right);
     wrong.truncate(MAX_WRONG);
+    let mut values: Vec<ValueRecall> = by_value
+        .into_iter()
+        .map(|((field, _), (value, [b, c], frames))| ValueRecall {
+            field,
+            value,
+            baseline: b as f64 / frames as f64,
+            candidate: c as f64 / frames as f64,
+            frames,
+        })
+        .collect();
+    values.sort_by(|a, b| a.candidate.total_cmp(&b.candidate));
     let [baseline, candidate] =
         scores.map(|s| (frames_scored > 0).then(|| s / frames_scored as f64));
     AnswerReport {
@@ -297,6 +339,7 @@ pub(crate) fn score_answers<'a>(
                 frames,
             })
             .collect(),
+        values,
         wrong,
     }
 }
@@ -383,6 +426,44 @@ mod tests {
             let r = score_answers([(0, &answer)].into_iter(), &run, &run, &VlmMatch::default());
             assert_eq!(r.candidate, Some(1.0), "{n} fields");
         }
+    }
+
+    #[test]
+    fn values_are_scored_one_by_one() {
+        let answers = Answers::parse(
+            r#"{"frame_idx": 0, "answer": {"color": "Red", "n": 1, "tags": ["a"]}}
+{"frame_idx": 1, "answer": {"color": "red", "zone": null}}
+{"frame_idx": 2, "answer": {"color": "blue"}}
+{"frame_idx": 3, "answer": " Clear "}"#,
+        )
+        .unwrap();
+        let reply = |v: Value| Reply { text: v.to_string(), json: Some(v) };
+        let base = BTreeMap::from([(0, reply(json!({"color": "red"}))), (2, reply(json!({"color": "blue"})))]);
+        let cand = BTreeMap::from([
+            (0, reply(json!({"color": "red"}))),
+            (1, reply(json!({"color": "RED", "zone": null}))),
+            (3, Reply { text: "Clear".to_string(), json: None }),
+        ]);
+        let score = |ignore_case| {
+            let m = VlmMatch { ignore_case, ..Default::default() };
+            let r = score_answers(answers.frames.iter().map(|(i, a)| (*i, a)), &base, &cand, &m);
+            r.values
+                .into_iter()
+                .map(|v| (v.field, v.value.to_string(), v.frames, v.baseline, v.candidate))
+                .collect::<Vec<_>>()
+        };
+        let row = |f: &str, v: &str, n, b, c| (f.to_string(), v.to_string(), n, b, c);
+        // Numbers and lists aren't categories. The worst for the candidate come first.
+        assert_eq!(
+            score(true),
+            [
+                row("color", "\"blue\"", 1, 1.0, 0.0),
+                row("(text)", "\"clear\"", 1, 0.0, 1.0),
+                row("color", "\"red\"", 2, 0.5, 1.0),
+                row("zone", "null", 1, 0.0, 1.0),
+            ]
+        );
+        assert_eq!(score(false).len(), 5, "Red and red are different");
     }
 
     #[test]

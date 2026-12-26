@@ -145,6 +145,7 @@ cargo run --release -- diff baseline.duckdb candidate.duckdb --labels gt.txt
 
 - **Recall** is the share of labeled objects a model found. **Precision** is the share of its detections that match a label. Matching uses class name and IoU >= 0.5, like `det_agreement`.
 - `gate` takes the same options, with the rules `recall_min`, `precision_min`, `recall_decrease_max` and `precision_decrease_max`.
+- Those rules count all objects together, so a model that misses every person can still pass if most objects are cars. Put `class_` in front, as in `class_recall_min`, to check each class on its own. The worst class decides, and the gate says which one it is. If a class only has a few objects, one miss changes its score a lot. Use `--det-class` to score only the classes you list.
 - Labels can be [MOTChallenge](https://motchallenge.net/) `gt.txt` files or COCO JSON (`.json`) for one video. Boxes should be in the original video's pixels. They're scaled if the run resized its frames, but runs from older versions that did so must be recorded again.
 - Only labeled classes and labeled frames that both runs processed are scored. In MOT files, a frame without rows between the first and last labeled frames counts as empty.
 - If the labels and the model use different names, map them: `--label-class pedestrian=person`.
@@ -210,6 +211,8 @@ cargo run --release -- diff baseline.duckdb candidate.duckdb --answers answers.j
 - An answer can be an object, a list, or text in quotes for models that reply in plain text.
 - Frames count from the start of the video, beginning at 0. Only frames that both runs processed are scored, so skip warmup frames and pick ones that `sample_every_n_frames` keeps.
 - The gate rules are `answer_accuracy_min` and `answer_accuracy_decrease_max`.
+- Accuracy can hide rare answers. If 3 of 90 frames have a hazard, a model that never reports one is still right on 97% of them. `answer_value_recall_min` and `answer_value_recall_decrease_max` check each expected value on its own: of the frames where `hazard` should be `true`, how many were? The same goes for `false`, so constant false alarms fail too. The worst value decides.
+- Those two rules cover `true`, `false`, `null` and text, but not numbers or lists. Leave free text out of your answers, or each sentence counts as its own value. A value that's in only a few frames changes a lot with one mistake, so include enough of the ones that matter.
 
 If a reply has other text around its JSON, the JSON is still used. If it has several separate JSON objects, the whole reply is compared as text.
 

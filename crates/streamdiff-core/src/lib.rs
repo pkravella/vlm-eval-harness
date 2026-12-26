@@ -20,7 +20,7 @@ pub mod vlm;
 pub mod yolo;
 
 pub use average_precision::{AveragePrecision, ClassAp};
-pub use answers::{AnswerReport, Answers, FieldAccuracy, VlmMatch, WrongAnswer};
+pub use answers::{AnswerReport, Answers, FieldAccuracy, ValueRecall, VlmMatch, WrongAnswer};
 pub use clips::{ClipDiff, ClipGate, MissingClip, SetDiff, SetGate, compute_set_diff, evaluate_set_gate, load_clip_answers, load_clip_labels};
 pub use config::{Clip, ClockMode, EvalConfig, GateConfig, GateThresholds, ModelConfig, RunnerConfig};
 pub use labels::{Accuracy, ClassAccuracy, Labels};
