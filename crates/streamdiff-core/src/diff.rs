@@ -1,5 +1,5 @@
 use crate::answers::{
-    AnswerReport, Answers, Reply, TEXT_FIELD, VlmMatch, covers, flatten_json, score_answers,
+    AnswerReport, Answers, Reply, TEXT_FIELD, ValueRecall, VlmMatch, covers, flatten_json, score_answers,
 };
 use crate::average_precision::AveragePrecision;
 use crate::clips::{ClipDiff, compute_set_diff};
@@ -20,7 +20,8 @@ use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-/// Runs whose cached share of prompt tokens differs by more than this can't be timed fairly.
+/// Runs whose cached share of prompt tokens differs by more than this can't be timed fairly. That
+/// goes for repeats of the same model too.
 const MAX_CACHE_SHARE_GAP: f64 = 0.1;
 
 /// Noise never excuses a latency increase of more than this many times the limit.
@@ -104,6 +105,8 @@ pub struct RunStats {
     pub vlm_total_p95_ms: Option<f64>,
     /// Share of prompt tokens the server took from its cache. `None` if it didn't report them.
     pub vlm_cached_token_share: Option<f64>,
+    /// The same for each repeated run that reported them, latest first.
+    pub vlm_cached_token_shares: Vec<f64>,
     pub frames_failed: u64,
     /// Frames the runner attempted: not dropped or skipped.
     pub frames_tried: u64,
@@ -212,7 +215,11 @@ pub struct GateCheck {
     pub limit: f64,
     /// `None` when the runs have no data for this rule, which fails the check.
     pub actual: Option<f64>,
+    /// The baseline's own score, for rules where `actual` is the candidate's score.
+    pub baseline: Option<f64>,
     pub passed: bool,
+    /// Not in the rules file, but checked anyway.
+    pub built_in: bool,
     /// Over the limit, but the runs vary too much to call it a real change. It still fails if
     /// it's far over.
     pub within_noise: bool,
@@ -364,13 +371,14 @@ fn diff_latest(
             ));
         }
     }
-    if let (Some(b), Some(c)) = (baseline.vlm_cached_token_share, candidate.vlm_cached_token_share) {
-        let percent = format!("baseline={:.0}% candidate={:.0}%", b * 100.0, c * 100.0);
-        if (b - c).abs() > MAX_CACHE_SHARE_GAP {
+    if let Some(gap) = cache_gap(&baseline, &candidate) {
+        let (b, c) = (cache_range(&baseline), cache_range(&candidate));
+        let percent = format!("baseline={} candidate={}", fmt_percent_range(b), fmt_percent_range(c));
+        if gap > MAX_CACHE_SHARE_GAP {
             warnings.push(format!(
-                "the VLM server reused different amounts of cached prompt ({percent}), so latency isn't comparable; restart it before each run or set avoid_prompt_cache"
+                "the VLM server reused different amounts of cached prompt ({percent}), so latency isn't comparable; restart it before each run, including repeats, or set avoid_prompt_cache"
             ));
-        } else if b.min(c) > 0.5 {
+        } else if b.0.min(c.0) > 0.5 {
             warnings.push(format!(
                 "the VLM server reused most of the prompt from its cache in both runs ({percent}), so latency is lower than it would be on new frames"
             ));
@@ -613,6 +621,27 @@ fn diff_latest(
     })
 }
 
+/// Lowest and highest share of the prompt that was cached in any of the repeated runs.
+fn cache_range(run: &RunStats) -> (f64, f64) {
+    let shares = || run.vlm_cached_token_shares.iter().copied();
+    (shares().fold(f64::INFINITY, f64::min), shares().fold(f64::NEG_INFINITY, f64::max))
+}
+
+/// The biggest difference in cache use between any two runs, since a run that was mostly cached can't
+/// be averaged or compared with one that wasn't. `None` if either side didn't report its cache use.
+fn cache_gap(a: &RunStats, b: &RunStats) -> Option<f64> {
+    if a.vlm_cached_token_shares.is_empty() || b.vlm_cached_token_shares.is_empty() {
+        return None;
+    }
+    let (a, b) = (cache_range(a), cache_range(b));
+    Some(a.1.max(b.1) - a.0.min(b.0))
+}
+
+fn fmt_percent_range((low, high): (f64, f64)) -> String {
+    let [low, high] = [low, high].map(|v| format!("{:.0}%", v * 100.0));
+    if low == high { low } else { format!("{low} to {high}") }
+}
+
 /// Whether runs labeled as different models used the same model file. `None` if they have the same
 /// label, or a file wasn't recorded.
 fn relabeled_model(a: &RunStats, b: &RunStats) -> Option<bool> {
@@ -684,6 +713,28 @@ impl DiffReport {
     /// the rest would hide that.
     fn mean_over_repeats(&self, value: impl Fn(&DiffReport) -> Option<f64>) -> Option<f64> {
         mean(&self.repeats().map(value).collect::<Option<Vec<f64>>>()?)
+    }
+
+    /// Like `AnswerReport::values`, but averaged over the repeats.
+    pub(crate) fn average_values(&self) -> Vec<ValueRecall> {
+        let mut out: Vec<(ValueRecall, f64)> = Vec::new();
+        for v in self.repeats().filter_map(|r| r.answers.as_ref()).flat_map(|a| &a.values) {
+            match out.iter_mut().find(|(o, _)| o.field == v.field && o.value == v.value) {
+                Some((sum, n)) => {
+                    sum.baseline += v.baseline;
+                    sum.candidate += v.candidate;
+                    sum.frames = sum.frames.max(v.frames);
+                    *n += 1.0;
+                }
+                None => out.push((v.clone(), 1.0)),
+            }
+        }
+        let average = |(v, n): (ValueRecall, f64)| ValueRecall {
+            baseline: v.baseline / n,
+            candidate: v.candidate / n,
+            ..v
+        };
+        out.into_iter().map(average).collect()
     }
 
     /// The smallest value of any repeat, ignoring those without one.
@@ -928,6 +979,7 @@ struct PartScore {
     /// Includes how much there is of it.
     name: String,
     count: u64,
+    baseline: Option<f64>,
     candidate: Option<f64>,
     decrease: Option<f64>,
 }
@@ -941,7 +993,8 @@ struct PartRepeats {
 
 impl PartRepeats {
     fn average(self, name: String) -> PartScore {
-        let candidate: Vec<f64> = self.scores.iter().filter_map(|s| s[1]).collect();
+        let [baseline, candidate] =
+            [0, 1].map(|i| self.scores.iter().filter_map(|s| s[i]).collect::<Vec<f64>>());
         // No precision means no detections, so none were wrong. That way, a class that only the
         // candidate invents counts as a decrease.
         let decreases: Vec<f64> =
@@ -950,6 +1003,7 @@ impl PartRepeats {
         PartScore {
             name,
             count: self.count,
+            baseline: mean(&baseline),
             candidate: mean(&candidate),
             decrease: mean(&decreases).filter(|_| has_data),
         }
@@ -1016,7 +1070,9 @@ fn yes_no_check(rule: &str, passed: bool) -> GateCheck {
         rule: rule.to_string(),
         limit: 1.0,
         actual: Some(if passed { 1.0 } else { 0.0 }),
+        baseline: None,
         passed,
+        built_in: true,
         within_noise: false,
         nothing_to_check: false,
         worst: None,
@@ -1028,13 +1084,14 @@ fn yes_no_check(rule: &str, passed: bool) -> GateCheck {
 pub fn evaluate_gate(report: &DiffReport, thresholds: &GateThresholds) -> GateResult {
     let base = &report.baseline;
     let cand = &report.candidate;
-    let has_deadline_data = cand.latency_p95_ms.is_some() || cand.frames_dropped > 0;
 
     let at_most = |rule: &str, limit: Option<f64>, actual: Option<f64>| {
         limit.map(|limit| GateCheck {
             rule: rule.to_string(),
             limit,
             actual,
+            baseline: None,
+            built_in: false,
             passed: actual.is_some_and(|a| a <= limit),
             within_noise: false,
             nothing_to_check: false,
@@ -1048,6 +1105,8 @@ pub fn evaluate_gate(report: &DiffReport, thresholds: &GateThresholds) -> GateRe
             rule: rule.to_string(),
             limit,
             actual,
+            baseline: None,
+            built_in: false,
             passed: actual.is_some_and(|a| a >= limit),
             within_noise: false,
             nothing_to_check: false,
@@ -1182,11 +1241,7 @@ pub fn evaluate_gate(report: &DiffReport, thresholds: &GateThresholds) -> GateRe
     let answer_accuracy = |value: fn(&AnswerReport) -> Option<f64>| {
         report.mean_over_repeats(|r| value(r.answers.as_ref()?))
     };
-    let cache_gap = base
-        .vlm_cached_token_share
-        .zip(cand.vlm_cached_token_share)
-        .map(|(b, c)| (b - c).abs())
-        .filter(|_| has_latency_rule);
+    let cache_gap = cache_gap(base, cand).filter(|_| has_latency_rule);
 
     let recalls = class_scores(report, |c| c.recall, |c| c.labeled, "labeled");
     let precisions = class_scores(report, |c| c.precision, |c| c.detected, "detected");
@@ -1210,11 +1265,27 @@ pub fn evaluate_gate(report: &DiffReport, thresholds: &GateThresholds) -> GateRe
         })
     };
     let worst_at_least = |rule: &str, limit: Option<f64>, parts: &[PartScore], min_count: u64| {
-        judge_worst(&|actual| at_least(rule, limit, actual), parts, min_count, |p| p.candidate, |v| -v)
+        let mut check =
+            judge_worst(&|actual| at_least(rule, limit, actual), parts, min_count, |p| p.candidate, |v| -v)?;
+        let judged = parts.iter().find(|p| Some(&p.name) == check.worst.as_ref());
+        check.baseline = judged.and_then(|p| p.baseline);
+        Some(check)
     };
     let worst_decrease = |rule: &str, limit: Option<f64>, parts: &[PartScore], min_count: u64| {
         judge_worst(&|actual| at_most(rule, limit, actual), parts, min_count, |p| p.decrease, |v| v)
     };
+
+    let with_baseline = |check: Option<GateCheck>, baseline: Option<f64>| {
+        check.map(|c| GateCheck { baseline, ..c })
+    };
+    let drop_rate = |run: &RunStats| {
+        // Deterministic runs wait for the model, so their drop rate of 0 means nothing.
+        (run.frames_total > 0 && run.clock_mode != ClockMode::Deterministic.as_str()).then_some(run.drop_rate)
+    };
+    let deadline_miss_rate = |run: &RunStats| {
+        (run.latency_p95_ms.is_some() || run.frames_dropped > 0).then_some(run.deadline_miss_rate)
+    };
+    let error_rate = |run: &RunStats| (run.frames_total > 0).then_some(run.error_rate);
 
     let mut checks: Vec<GateCheck> = [
         at_most(
@@ -1225,17 +1296,10 @@ pub fn evaluate_gate(report: &DiffReport, thresholds: &GateThresholds) -> GateRe
                 .zip(cand.latency_p95_ms)
                 .map(|(b, c)| (c - b) / b * 100.0),
         ),
-        at_most(
-            "drop_rate_max",
-            thresholds.drop_rate_max,
-            // Deterministic runs wait for the model, so their drop rate of 0 means nothing.
-            (cand.frames_total > 0 && cand.clock_mode != ClockMode::Deterministic.as_str())
-                .then_some(cand.drop_rate),
-        ),
-        at_most(
-            "deadline_miss_rate_max",
-            thresholds.deadline_miss_rate_max,
-            has_deadline_data.then_some(cand.deadline_miss_rate),
+        with_baseline(at_most("drop_rate_max", thresholds.drop_rate_max, drop_rate(cand)), drop_rate(base)),
+        with_baseline(
+            at_most("deadline_miss_rate_max", thresholds.deadline_miss_rate_max, deadline_miss_rate(cand)),
+            deadline_miss_rate(base),
         ),
         at_most(
             "track_frag_rate_increase",
@@ -1245,10 +1309,9 @@ pub fn evaluate_gate(report: &DiffReport, thresholds: &GateThresholds) -> GateRe
                 .zip(report.mean_over_repeats(|r| r.candidate.track_frag_rate))
                 .map(|(b, c)| c - b),
         ),
-        at_most(
-            "vlm_ttft_p95_ms_max",
-            thresholds.vlm_ttft_p95_ms_max,
-            cand.vlm_ttft_p95_ms,
+        with_baseline(
+            at_most("vlm_ttft_p95_ms_max", thresholds.vlm_ttft_p95_ms_max, cand.vlm_ttft_p95_ms),
+            base.vlm_ttft_p95_ms,
         ),
         at_least(
             "vlm_event_agreement_min",
@@ -1262,30 +1325,48 @@ pub fn evaluate_gate(report: &DiffReport, thresholds: &GateThresholds) -> GateRe
         ),
         at_least("compared_frames_min", compared_limit, compared_share),
         at_least("scored_frames_min", scored_limit, scored_frames),
-        at_least("recall_min", thresholds.recall_min, accuracy(candidate, |a| a.recall)),
-        at_least("precision_min", thresholds.precision_min, accuracy(candidate, |a| a.precision)),
+        with_baseline(
+            at_least("recall_min", thresholds.recall_min, accuracy(candidate, |a| a.recall)),
+            accuracy(baseline, |a| a.recall),
+        ),
+        with_baseline(
+            at_least("precision_min", thresholds.precision_min, accuracy(candidate, |a| a.precision)),
+            accuracy(baseline, |a| a.precision),
+        ),
         at_most("recall_decrease_max", thresholds.recall_decrease_max, accuracy_decrease(|a| a.recall)),
         at_most("precision_decrease_max", thresholds.precision_decrease_max, accuracy_decrease(|a| a.precision)),
         worst_at_least("class_recall_min", thresholds.class_recall_min, &recalls, class_min),
         worst_at_least("class_precision_min", thresholds.class_precision_min, &precisions, class_min),
         worst_decrease("class_recall_decrease_max", thresholds.class_recall_decrease_max, &recalls, class_min),
         worst_decrease("class_precision_decrease_max", thresholds.class_precision_decrease_max, &precisions, class_min),
-        at_least("map50_min", thresholds.map50_min, ap(candidate, |a| a.map50)),
+        with_baseline(
+            at_least("map50_min", thresholds.map50_min, ap(candidate, |a| a.map50)),
+            ap(baseline, |a| a.map50),
+        ),
         at_most("map50_decrease_max", thresholds.map50_decrease_max, ap_decrease(|a| a.map50)),
-        at_least("map50_95_min", thresholds.map50_95_min, ap(candidate, |a| a.map50_95)),
+        with_baseline(
+            at_least("map50_95_min", thresholds.map50_95_min, ap(candidate, |a| a.map50_95)),
+            ap(baseline, |a| a.map50_95),
+        ),
         at_most(
             "map50_95_decrease_max",
             thresholds.map50_95_decrease_max,
             ap_decrease(|a| a.map50_95),
         ),
-        at_least("idf1_min", thresholds.idf1_min, tracking(candidate, |t| t.idf1)),
+        with_baseline(
+            at_least("idf1_min", thresholds.idf1_min, tracking(candidate, |t| t.idf1)),
+            tracking(baseline, |t| t.idf1),
+        ),
         at_most("idf1_decrease_max", thresholds.idf1_decrease_max, increase(|t| t.idf1).map(|d| 0.0 - d)),
         at_most(
             "id_switches_increase_max",
             thresholds.id_switches_increase_max,
             increase(|t| t.id_switches as f64),
         ),
-        at_least("answer_accuracy_min", thresholds.answer_accuracy_min, answer_accuracy(|a| a.candidate)),
+        with_baseline(
+            at_least("answer_accuracy_min", thresholds.answer_accuracy_min, answer_accuracy(|a| a.candidate)),
+            answer_accuracy(|a| a.baseline),
+        ),
         at_most(
             "answer_accuracy_decrease_max",
             thresholds.answer_accuracy_decrease_max,
@@ -1293,11 +1374,7 @@ pub fn evaluate_gate(report: &DiffReport, thresholds: &GateThresholds) -> GateRe
         ),
         worst_at_least("answer_value_recall_min", thresholds.answer_value_recall_min, &values, value_min),
         worst_decrease("answer_value_recall_decrease_max", thresholds.answer_value_recall_decrease_max, &values, value_min),
-        at_most(
-            "error_rate_max",
-            error_limit,
-            (cand.frames_total > 0).then_some(cand.error_rate),
-        ),
+        with_baseline(at_most("error_rate_max", error_limit, error_rate(cand)), error_rate(base)),
         at_most(
             "vlm_cache_match",
             cache_gap.map(|_| MAX_CACHE_SHARE_GAP),
@@ -1309,6 +1386,13 @@ pub fn evaluate_gate(report: &DiffReport, thresholds: &GateThresholds) -> GateRe
     .collect();
 
     for check in &mut checks {
+        check.built_in = match check.rule.as_str() {
+            "error_rate_max" => thresholds.error_rate_max.is_none(),
+            "compared_frames_min" => thresholds.compared_frames_min.is_none(),
+            "scored_frames_min" => thresholds.scored_frames_min.is_none(),
+            "vlm_cache_match" => true,
+            _ => false,
+        };
         if check.rule == "latency_p95_pct_increase"
             && !check.passed
             && check.actual.is_some()
@@ -1407,6 +1491,7 @@ fn load_group_stats(conn: &Connection, run_ids: &[String]) -> Result<RunStats> {
         vlm_total_p95_ms: combine(&per_run.vlm_total_p95_ms),
         vlm_cached_token_share: (!cached.is_empty())
             .then(|| cached.iter().sum::<f64>() / cached.len() as f64),
+        vlm_cached_token_shares: cached,
         frames_failed,
         frames_tried,
         error_rate: frames_failed as f64 / frames_tried.max(1) as f64,
@@ -1575,6 +1660,7 @@ fn load_run_stats(conn: &Connection, run_id: &str) -> Result<RunStats> {
         vlm_ttft_p95_ms,
         vlm_total_p95_ms,
         vlm_cached_token_share,
+        vlm_cached_token_shares: Vec::new(),
         frames_failed: frames_failed as u64,
         frames_tried: frames_tried as u64,
         error_rate: frames_failed as f64 / frames_tried.max(1) as f64,
@@ -3360,6 +3446,87 @@ mod tests {
         let report = diff_after_sql(&cached(990), &cached(990));
         assert!(report.warnings.iter().any(|w| w.contains("cache")), "{:?}", report.warnings);
         assert!(gate(&report, "latency_p95_pct_increase = 15.0"));
+    }
+
+    /// One run per share of the prompt that was cached, in tokens out of 1000, all in the same group.
+    fn repeated_with_cache(tokens: &[i64]) -> TempDb {
+        let db = repeated(&vec![10.0; tokens.len()]);
+        for (i, n) in tokens.iter().enumerate() {
+            let sql = format!("{} WHERE run_id LIKE '%{i}'", cached(*n));
+            Connection::open(&db.0).unwrap().execute_batch(&sql).unwrap();
+        }
+        db
+    }
+
+    #[test]
+    fn repeats_that_used_the_cache_differently_fail_latency_rules_only() {
+        let report = |base: &[i64], cand: &[i64]| {
+            let (a, b) = (repeated_with_cache(base), repeated_with_cache(cand));
+            compute_diff(&a.0, &b.0, 1000.0, &VlmMatch::default(), &[]).unwrap()
+        };
+        // The server saw every frame for the first time in the first run only. Both sides have the
+        // same average, so comparing those isn't enough.
+        let first_run_cold = report(&[30, 990, 990], &[30, 990, 990]);
+        assert_eq!(first_run_cold.baseline.vlm_cached_token_shares, [0.99, 0.99, 0.03]);
+        let warning = first_run_cold.warnings.iter().find(|w| w.contains("cache")).unwrap();
+        assert!(warning.contains("baseline=3% to 99%") && warning.contains("isn't comparable"), "{warning}");
+        for rule in ["latency_p95_pct_increase = 15.0", "vlm_ttft_p95_ms_max = 800.0"] {
+            assert_eq!(failed_check(&first_run_cold, rule), ["vlm_cache_match"]);
+        }
+        assert!(gate(&first_run_cold, "vlm_event_agreement_min = 0.9"));
+        // One side is enough.
+        assert_eq!(failed_check(&report(&[30, 30], &[30, 300]), "vlm_ttft_p95_ms_max = 800.0"), ["vlm_cache_match"]);
+        // The server was restarted before every run.
+        let restarted = report(&[30, 30, 30], &[90, 90, 90]);
+        assert!(gate(&restarted, "latency_p95_pct_increase = 15.0"));
+        assert!(!restarted.warnings.iter().any(|w| w.contains("cache")), "{:?}", restarted.warnings);
+    }
+
+    #[test]
+    fn score_rules_give_the_baselines_score_too() {
+        // The baseline is right on 4 of 10 frames, and the candidate on 6.
+        let replies = |n: usize| (0..10).map(|i| if i < n { "yes" } else { "no" }).collect::<Vec<_>>();
+        let (a, b) = vlm_runs(&replies(4), &replies(6));
+        let mut report = compute_diff(&a.0, &b.0, 1000.0, &VlmMatch::default(), &[]).unwrap();
+        let want: Vec<_> = (0..10).map(|i| (i, Value::from("yes"))).collect();
+        report.add_answers(&a.0, &b.0, &answers(&want)).unwrap();
+        let check = |report: &DiffReport, rule: &str| {
+            let checks = evaluate_gate(report, &rules_for_small_runs(&format!("{rule} = 0.9"))).checks;
+            checks.into_iter().find(|c| c.rule == rule).unwrap()
+        };
+        for rule in ["answer_accuracy_min", "answer_value_recall_min"] {
+            let c = check(&report, rule);
+            assert_eq!((c.baseline, c.actual), (Some(0.4), Some(0.6)), "{rule}");
+        }
+        // These are about the change, or have no baseline to speak of.
+        for rule in ["answer_accuracy_decrease_max", "answer_value_recall_decrease_max", "vlm_event_agreement_min"] {
+            assert_eq!(check(&report, rule).baseline, None, "{rule}");
+        }
+
+        let (half, all) = (TempDb::with_boxes("person", &[0.0; 5]), TempDb::with_boxes("person", &[0.0; 10]));
+        let report = diff_labeled(&half, &all, &person_labels(&[0.0; 10]));
+        for rule in ["recall_min", "class_recall_min"] {
+            let c = check(&report, rule);
+            assert_eq!((c.baseline, c.actual), (Some(0.5), Some(1.0)), "{rule}");
+        }
+    }
+
+    #[test]
+    fn checks_that_arent_in_the_rules_file_are_marked() {
+        let report = diff_after_sql(&cached(20), &cached(20));
+        let own = |rules: &str| -> Vec<String> {
+            let checks = evaluate_gate(&report, &toml::from_str(rules).unwrap()).checks;
+            assert!(checks.iter().any(|c| c.built_in && c.rule == "complete_runs"));
+            checks.into_iter().filter(|c| !c.built_in).map(|c| c.rule).collect()
+        };
+        assert_eq!(own("latency_p95_pct_increase = 15.0"), ["latency_p95_pct_increase"]);
+        assert_eq!(own("vlm_event_agreement_min = 0.9"), ["vlm_event_agreement_min"]);
+        let all = "error_rate_max = 0.1\ncompared_frames_min = 0.5\nscored_frames_min = 5\nvlm_event_agreement_min = 0.9";
+        assert_eq!(own(all).len(), 4);
+        // Failed frames are checked even without a rule.
+        let failed = diff_after_sql("", ONE_FAILED_FRAME);
+        let checks = evaluate_gate(&failed, &toml::from_str("latency_p95_pct_increase = 15.0").unwrap()).checks;
+        assert!(checks.iter().find(|c| c.rule == "error_rate_max").unwrap().built_in);
     }
 
     /// The fixtures are too short for the default minimum.
