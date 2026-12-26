@@ -234,6 +234,9 @@ pub struct GateThresholds {
     /// By default latency rules fail when the runs used different hardware.
     #[serde(default)]
     pub allow_hardware_mismatch: bool,
+    /// By default the gate fails when runs labeled as different models used the same model file.
+    #[serde(default)]
+    pub allow_same_model_file: bool,
 }
 
 impl GateThresholds {

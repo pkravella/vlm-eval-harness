@@ -27,7 +27,7 @@ CREATE TABLE IF NOT EXISTS runs (
     tool_version    TEXT,
     build_profile   TEXT, -- 'debug' or 'release'
     model_sha256    TEXT, -- NULL if the runner doesn't load a model file itself
-    status          TEXT, -- 'running' until the run finishes, then 'complete'
+    status          TEXT, -- 'running' until the run finishes, then 'complete'. 'starting' isn't a run; see mark_starting
     clip            TEXT -- NULL if the config has a single video
 );
 
@@ -262,6 +262,7 @@ fn writer_loop(mut conn: Connection, rx: crossbeam_channel::Receiver<StoreMsg>) 
                         r.clip,
                     ],
                 )?;
+                conn.execute("DELETE FROM runs WHERE status = ?1", [STARTING])?;
             }
             StoreMsg::Frame(f) => {
                 frames.push(f);
@@ -392,6 +393,26 @@ fn flush_batches(
     Ok(())
 }
 
+/// `runs.status` of the mark left by `mark_starting`.
+pub(crate) const STARTING: &str = "starting";
+
+/// Notes that a new set of runs is about to be recorded in `path`, so that if it never starts, the
+/// older results can't be mistaken for it. The first run that starts removes the note.
+///
+/// Does nothing if the file doesn't exist or has no runs.
+pub fn mark_starting(path: &Path) -> Result<()> {
+    if latest_run(path, None)?.is_none() {
+        return Ok(());
+    }
+    let conn = Connection::open(path)
+        .with_context(|| format!("failed to open duckdb file {}", path.display()))?;
+    conn.execute(
+        "INSERT OR REPLACE INTO runs (run_id, created_at, status) VALUES (?1, ?2, ?1)",
+        params![STARTING, chrono::Utc::now().to_rfc3339()],
+    )?;
+    Ok(())
+}
+
 /// The setup of the latest run in a file, to check that another run can join its group.
 pub struct LatestRun {
     pub group_id: String,
@@ -424,9 +445,9 @@ pub fn latest_run(path: &Path, clip: Option<&str>) -> Result<Option<LatestRun>> 
                    AND v.clip IS NOT DISTINCT FROM ?1
                  ORDER BY v.created_at DESC LIMIT 1),
                 hardware_info, tool_version, build_profile, model_sha256, runtime
-         FROM runs r ORDER BY created_at DESC LIMIT 1",
+         FROM runs r WHERE status IS DISTINCT FROM ?2 ORDER BY created_at DESC LIMIT 1",
     )?;
-    let mut rows = stmt.query([clip])?;
+    let mut rows = stmt.query(params![clip, STARTING])?;
     Ok(match rows.next()? {
         Some(r) => Some(LatestRun {
             group_id: r.get(0)?,

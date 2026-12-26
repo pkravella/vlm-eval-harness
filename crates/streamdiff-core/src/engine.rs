@@ -384,6 +384,7 @@ mod tests {
     use crate::config::{ModelConfig, RunnerConfig};
     use crate::diff::{DiffReport, compute_diff};
     use crate::runner::RunnerOutput;
+    use crate::store::mark_starting;
     use crate::video::{Frame, VideoMeta};
     use std::time::Duration;
 
@@ -506,6 +507,35 @@ mod tests {
 
         run(&cfg, "a", false).unwrap();
         assert_eq!(runs(), 1);
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn a_run_that_never_starts_hides_older_results() {
+        let path = std::env::temp_dir().join(format!("streamdiff-{}.duckdb", Uuid::new_v4()));
+        let run = |append| {
+            run_loop(&test_config(), None, &mut fake_source(), &mut FailingRunner(vec![]), &path, append).unwrap()
+        };
+        let diff = || compute_diff(&path, &path, 1000.0, &crate::answers::VlmMatch::default(), &[]);
+
+        mark_starting(&path).unwrap();
+        assert!(!path.exists(), "there are no older results to hide");
+
+        run(false);
+        mark_starting(&path).unwrap();
+        let err = diff().unwrap_err().to_string();
+        assert!(err.contains("didn't start") && err.contains(path.to_str().unwrap()), "{err}");
+        // Trying again and failing changes nothing.
+        mark_starting(&path).unwrap();
+        assert!(diff().is_err());
+
+        // A run that does start replaces the mark.
+        run(false);
+        assert_eq!(diff().unwrap().baseline.runs, 1);
+        mark_starting(&path).unwrap();
+        run(true);
+        assert_eq!(diff().unwrap().baseline.runs, 2);
+        assert_eq!(sql(&path, "SELECT COUNT(*) FROM runs"), [["3"]]);
         std::fs::remove_file(&path).unwrap();
     }
 

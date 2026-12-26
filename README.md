@@ -73,8 +73,10 @@ cargo run --release -- query candidate.duckdb "SELECT COUNT(*), AVG(latency_ms) 
 - `track_frag_rate_increase` only counts tracks of 5 frames or fewer, so it misses an object whose ID changes less often than that. If you have labels with track IDs, use [the tracking rules](#scoring-tracking) instead. If not, check `unique_tracks` and `mean_track_len_frames` in `diff` too.
 - By default `diff` and `gate` use the latest run in each file. Runs made with `--repeat` or `--append` count as one set.
 - The gate fails if a rule has no data to check, if no rules are set, or if the runs used different videos (override with `allow_video_mismatch = true`).
+- It also fails if the same recorded run is in both files, or if runs labeled as different models used the same model file. If you only changed the settings, set `allow_same_model_file = true`. This is only known for `onnx_yolo`, since streamdiff doesn't see the model file of a VLM server or your own program.
 - It also fails if the runs covered different frames, for example because `max_frames`, `warmup_frames` or the sampling rate changed (override with `allow_frame_mismatch = true`). Dropped and failed frames don't count here, since they have their own rules.
-- Quality rules (agreement, recall, precision, answer accuracy and tracking) fail if both runs processed fewer than 90% of the frames they should have, because of drops or failures. Scores from the few remaining frames can look better than the model is. Set `compared_frames_min` to change it, for example if you expect a realtime run to drop more.
+- If `run` fails before it processes any frames, `diff` and `gate` refuse to use older results in its output file until a run into that file starts. A failed `run --append` leaves them as they were.
+- Quality rules (agreement, recall, precision, average precision, answer accuracy and tracking) fail if both runs processed fewer than 90% of the frames they should have, because of drops or failures. Scores from the few remaining frames can look better than the model is. Set `compared_frames_min` to change it, for example if you expect a realtime run to drop more.
 - `drop_rate_max` needs `clock_mode = "realtime"`, because deterministic runs never drop frames. `deadline_miss_rate_max`, and any rule on realtime runs, needs both runs to use the same `deadline_ms`.
 - The gate also fails if one run is realtime and the other deterministic, because realtime latency includes time spent waiting.
 - Rates and scores in gate rules are shares from 0 to 1, so 5% is `0.05`. Only `latency_p95_pct_increase` is a percentage. Limits outside that range and misspelled settings are errors.
@@ -166,7 +168,7 @@ conf_threshold = 0.001
 enable_tracking = false # the tracker throws away weak detections it can't match
 ```
 
-Don't judge anything else from those runs. All the extra detections lower precision and agreement, and add to latency. `diff` shows how low each run's scores go, and warns if the two thresholds differ.
+Don't judge anything else from those runs. All the extra detections lower precision and agreement, and add to latency. `diff` shows how low each run's scores go. If the runs used a different `conf_threshold` or different tracking settings, `diff` warns and the two `decrease` rules fail.
 
 - A custom model has to send a `score` with each detection. If all of a run's scores are the same, it gets no AP.
 - In a set of clips, each clip gets its own AP and `diff` averages them. That isn't the same as one AP over all the frames, which is what COCO reports for a dataset.
