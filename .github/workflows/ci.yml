@@ -54,6 +54,20 @@ jobs:
           $bin run --config examples/custom_eval.toml --video sample.mp4 --out custom2.duckdb
           printf '[thresholds]\ndet_agreement_min = 1.0\n' > custom-gate.toml
           $bin gate custom1.duckdb custom2.duckdb --rules custom-gate.toml
+      - name: The gate must fail when there's no new model to judge
+        run: |
+          bin=target/debug/streamdiff
+          code=0
+          $bin gate baseline.duckdb baseline.duckdb --rules ci-gate.toml || code=$?
+          test "$code" -eq 1
+          # A run that can't start must not leave older results to be judged in its place.
+          cp candidate.duckdb stale.duckdb
+          code=0
+          $bin run --config examples/eval.toml --video missing.mp4 --out stale.duckdb || code=$?
+          test "$code" -eq 2
+          code=0
+          $bin gate baseline.duckdb stale.duckdb --rules ci-gate.toml || code=$?
+          test "$code" -eq 2
       - name: The gate must fail a model that can't keep up
         run: |
           bin=target/debug/streamdiff

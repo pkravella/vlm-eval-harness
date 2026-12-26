@@ -138,6 +138,8 @@ pub struct WindowDelta {
 #[derive(Debug, Clone, Serialize)]
 pub struct DiffReport {
     pub warnings: Vec<String>,
+    /// At least one recorded run is in both the baseline and the candidate.
+    pub shared_runs: bool,
     pub baseline: RunStats,
     pub candidate: RunStats,
     pub setup_changes: Vec<SetupChange>,
@@ -233,9 +235,10 @@ pub(crate) fn diff_runs(
     let candidate = load_group_stats(cand_conn, cand_runs)?;
 
     let mut warnings = Vec::new();
-    if baseline.run_id == candidate.run_id {
+    let shared_runs = base_runs.iter().any(|id| cand_runs.contains(id));
+    if shared_runs {
         warnings.push(
-            "the baseline and candidate are the same run, so nothing can differ; check the file paths"
+            "the baseline and candidate include the same run, so they aren't separate recordings; check the file paths"
                 .to_string(),
         );
     }
@@ -287,11 +290,7 @@ pub(crate) fn diff_runs(
             "different versions of streamdiff recorded these runs: baseline={b} candidate={c}"
         ));
     }
-    let label = |run: &RunStats| (run.model_name.clone(), run.model_version.clone());
-    if baseline.model_sha256.is_some()
-        && baseline.model_sha256 == candidate.model_sha256
-        && label(&baseline) != label(&candidate)
-    {
+    if relabeled_model(&baseline, &candidate) == Some(true) {
         warnings.push(
             "the runs are labeled as different models but used the same model file; check model_path"
                 .to_string(),
@@ -539,6 +538,7 @@ pub(crate) fn diff_runs(
 
     Ok(DiffReport {
         warnings,
+        shared_runs,
         setup_changes: setup_changes(&baseline, &candidate),
         baseline,
         candidate,
@@ -555,6 +555,30 @@ pub(crate) fn diff_runs(
         frames_mismatched,
         compared_share: compared_share(&base_use, &cand_use, |_| true),
     })
+}
+
+/// Whether runs labeled as different models used the same model file. `None` if they have the same
+/// label, or a file wasn't recorded.
+fn relabeled_model(a: &RunStats, b: &RunStats) -> Option<bool> {
+    let same_label = (&a.model_name, &a.model_version) == (&b.model_name, &b.model_version);
+    let files = a.model_sha256.as_ref().zip(b.model_sha256.as_ref());
+    files.filter(|_| !same_label).map(|(a, b)| a == b)
+}
+
+/// Settings that differ and decide which low-scoring detections are saved, with both values. `None`
+/// if either runner doesn't have them.
+fn cutoff_changes(a: &RunStats, b: &RunStats) -> Option<Vec<(&'static str, Value, Value)>> {
+    let (a, b) = (&a.config["runner"], &b.config["runner"]);
+    if a["conf_threshold"].is_null() || b["conf_threshold"].is_null() {
+        return None;
+    }
+    let mut names = vec!["conf_threshold", "enable_tracking"];
+    // The tracker's own limits only matter if both runs use it.
+    if a["enable_tracking"] == true && b["enable_tracking"] == true {
+        names.extend(["track_high_thresh", "track_low_thresh"]);
+    }
+    names.retain(|name| a[*name] != b[*name]);
+    Some(names.into_iter().map(|name| (name, a[name].clone(), b[name].clone())).collect())
 }
 
 fn setup_changes(baseline: &RunStats, candidate: &RunStats) -> Vec<SetupChange> {
@@ -660,12 +684,9 @@ impl DiffReport {
             for (name, (b, c)) in [("map50", each(|a| a.map50)), ("map50_95", each(|a| a.map50_95))] {
                 self.deltas.push(metric_delta(name, b, c));
             }
-            let threshold = |run: &RunStats| run.config["runner"]["conf_threshold"].as_f64();
-            if let (Some(b), Some(c)) = (threshold(&self.baseline), threshold(&self.candidate))
-                && b != c
-            {
+            for (name, b, c) in cutoff_changes(&self.baseline, &self.candidate).unwrap_or_default() {
                 self.warnings.push(format!(
-                    "conf_threshold mismatch: baseline={b} candidate={c}, so map50 and map50_95 aren't comparable; the higher one leaves out more detections"
+                    "{name} mismatch: baseline={b} candidate={c}, so map50 and map50_95 aren't comparable; it decides which weak detections are saved"
                 ));
             }
         }
@@ -1017,6 +1038,27 @@ pub fn evaluate_gate(report: &DiffReport, thresholds: &GateThresholds) -> GateRe
         {
             check.within_noise = true;
             check.passed = check.actual.is_some_and(|a| a <= check.limit * MAX_NOISE_EXCUSE);
+        }
+    }
+
+    let different_model = relabeled_model(base, cand).map(|same| !same);
+    let same_cutoffs = cutoff_changes(base, cand).map(|changes| changes.is_empty());
+    let has_ap_decrease_rule =
+        thresholds.map50_decrease_max.is_some() || thresholds.map50_95_decrease_max.is_some();
+    for (rule, passed) in [
+        ("different_runs", Some(!report.shared_runs)),
+        ("different_model_file", different_model.filter(|_| !thresholds.allow_same_model_file)),
+        ("same_score_cutoffs", same_cutoffs.filter(|_| has_ap_decrease_rule)),
+    ] {
+        if let Some(passed) = passed {
+            checks.push(GateCheck {
+                rule: rule.to_string(),
+                limit: 1.0,
+                actual: Some(if passed { 1.0 } else { 0.0 }),
+                passed,
+                within_noise: false,
+                nothing_to_check: false,
+            });
         }
     }
 
@@ -1805,6 +1847,24 @@ mod tests {
         }
     }
 
+    /// The fixtures reuse run ids, but two real recordings never share one.
+    fn compute_diff(a: &Path, b: &Path, window_ms: f64, matching: &VlmMatch, classes: &[String]) -> Result<DiffReport> {
+        if a != b && a.exists() && b.exists() {
+            give_new_ids(b);
+        }
+        super::compute_diff(a, b, window_ms, matching, classes)
+    }
+
+    fn give_new_ids(path: &Path) {
+        let conn = Connection::open(path).unwrap();
+        let id = Uuid::new_v4();
+        for table in ["runs", "frame_events", "detections", "vlm_events", "frame_errors"] {
+            if has_column(&conn, table, "run_id").unwrap() {
+                conn.execute(&format!("UPDATE {table} SET run_id = '{id}-' || run_id"), []).unwrap();
+            }
+        }
+    }
+
     impl TempDb {
         /// A run of ten frames with one tracked `class_name` box per given x position.
         fn with_boxes(class_name: &str, xs: &[f32]) -> Self {
@@ -1812,16 +1872,6 @@ mod tests {
             db.add_run("1", "video", 10.0, &[]);
             db.add_boxes(class_name, xs);
             db
-        }
-
-        /// Gives run 1 another id, since two real runs never share one.
-        fn renumber_run(&self) {
-            let conn = Connection::open(&self.0).unwrap();
-            for table in ["runs", "frame_events", "detections", "vlm_events", "frame_errors"] {
-                if has_column(&conn, table, "run_id").unwrap() {
-                    conn.execute(&format!("UPDATE {table} SET run_id = 'other' WHERE run_id = '1'"), []).unwrap();
-                }
-            }
         }
 
         fn add_boxes(&self, class_name: &str, xs: &[f32]) {
@@ -1876,10 +1926,11 @@ mod tests {
     #[test]
     fn detection_agreement_reaches_the_report_and_the_gate() {
         let person = TempDb::with_boxes("person", &[0.0, 0.0]);
+        let again = TempDb::with_boxes("person", &[0.0, 0.0]);
         let chair = TempDb::with_boxes("chair", &[0.0, 0.0]);
         let rules = "det_agreement_min = 0.9";
 
-        let same = compute_diff(&person.0, &person.0, 1000.0, &VlmMatch::default(), &[]).unwrap();
+        let same = compute_diff(&person.0, &again.0, 1000.0, &VlmMatch::default(), &[]).unwrap();
         assert!(gate(&same, rules));
 
         let swapped = compute_diff(&person.0, &chair.0, 1000.0, &VlmMatch::default(), &[]).unwrap();
@@ -1946,7 +1997,6 @@ mod tests {
         let (a, b) = (TempDb::new(), TempDb::new());
         a.add_run("1", "video", 10.0, base);
         b.add_run("1", "video", 10.0, cand);
-        b.renumber_run();
         (a, b)
     }
 
@@ -2089,7 +2139,6 @@ mod tests {
             db.add_run("1", "video", 10.0, &["x"; 10]);
             Connection::open(&db.0).unwrap().execute_batch(sql).unwrap();
         }
-        b.renumber_run();
         compute_diff(&a.0, &b.0, 1000.0, &VlmMatch::default(), &[]).unwrap()
     }
 
@@ -2404,14 +2453,69 @@ mod tests {
     }
 
     #[test]
-    fn two_models_with_the_same_file_warn() {
+    fn two_models_with_the_same_file_fail_the_gate_unless_allowed() {
         let run = |version: &str| format!("UPDATE runs SET model_sha256 = 'abc', model_version = '{version}'");
-        let warns = |a: &str, b: &str| {
-            let report = diff_after_sql(&run(a), &run(b));
-            report.warnings.iter().any(|w| w.contains("same model file"))
+        let report = diff_after_sql(&run("v1"), &run("v2"));
+        assert!(report.warnings.iter().any(|w| w.contains("same model file")));
+        assert_eq!(failed_check(&report, "drop_rate_max = 0.1"), ["different_model_file"]);
+        assert!(gate(&report, "drop_rate_max = 0.1\nallow_same_model_file = true"));
+
+        // The same label says nothing about a new model, so there's no mix-up.
+        let report = diff_after_sql(&run("v1"), &run("v1"));
+        assert!(!report.warnings.iter().any(|w| w.contains("same model file")));
+        assert!(gate(&report, "drop_rate_max = 0.1"));
+    }
+
+    #[test]
+    fn comparing_a_run_with_itself_fails_the_gate() {
+        let (a, b) = (TempDb::new(), TempDb::new());
+        a.add_run("1", "video", 10.0, &[]);
+        std::fs::copy(&a.0, &b.0).unwrap();
+        for other in [&a, &b] {
+            let report = super::compute_diff(&a.0, &other.0, 1000.0, &VlmMatch::default(), &[]).unwrap();
+            assert_eq!(failed_check(&report, "drop_rate_max = 0.1"), ["different_runs"]);
+        }
+
+        // A copy that gained another repeat still counts the baseline's run as the candidate's.
+        b.add_repeat("1", "2", "video", 10.0, &[]);
+        let report = super::compute_diff(&a.0, &b.0, 1000.0, &VlmMatch::default(), &[]).unwrap();
+        assert!(report.warnings.iter().any(|w| w.contains("same run")));
+        assert_eq!(failed_check(&report, "drop_rate_max = 0.1"), ["different_runs"]);
+    }
+
+    #[test]
+    fn average_precision_decreases_need_the_same_score_cutoffs() {
+        let xs = [0.0, 10.0];
+        let run = |settings: &str| {
+            let db = TempDb::with_boxes("person", &xs);
+            let sql = format!(
+                "UPDATE detections SET score = 0.9 - frame_idx * 0.1;
+                 UPDATE runs SET config_json = '{{\"runner\": {{{settings}}}}}'"
+            );
+            Connection::open(&db.0).unwrap().execute_batch(&sql).unwrap();
+            db
         };
-        assert!(warns("v1", "v2"));
-        assert!(!warns("v1", "v1"));
+        let base = r#""conf_threshold": 0.25, "enable_tracking": false, "track_low_thresh": 0.1"#;
+        let tracked = |low: f64| format!(r#""conf_threshold": 0.25, "enable_tracking": true, "track_low_thresh": {low}"#);
+        let labels = person_labels(&xs);
+        for (a, b, setting) in [
+            (base.to_string(), base.replace("0.25", "0.001"), "conf_threshold"),
+            // The tracker throws away weak detections it can't match.
+            (base.to_string(), tracked(0.1), "enable_tracking"),
+            (tracked(0.1), tracked(0.2), "track_low_thresh"),
+        ] {
+            let report = diff_labeled(&run(&a), &run(&b), &labels);
+            let expected = format!("{setting} mismatch");
+            assert!(report.warnings.iter().any(|w| w.contains(&expected)), "{:?}", report.warnings);
+            for rule in ["map50_decrease_max = 1.0", "map50_95_decrease_max = 1.0"] {
+                assert_eq!(failed_check(&report, rule), ["same_score_cutoffs"], "{setting}");
+            }
+            // These don't compare the runs' average precision.
+            assert!(gate(&report, "map50_min = 0.0\nrecall_decrease_max = 1.0"));
+        }
+        // Tracker settings do nothing while tracking is off.
+        let report = diff_labeled(&run(base), &run(&base.replace("0.1", "0.2")), &labels);
+        assert!(gate(&report, "map50_decrease_max = 1.0"));
     }
 
     #[test]
@@ -2550,11 +2654,10 @@ mod tests {
         }
 
         // A custom model that doesn't report scores has 1.0 everywhere.
-        let report = diff_labeled(&good, &run("1.0", 0.5), &labels);
+        let report = diff_labeled(&good, &run("1.0", 0.25), &labels);
         for rule in ["map50_min = 0.0", "map50_decrease_max = 1.0", "map50_95_min = 0.0", "map50_95_decrease_max = 1.0"] {
             assert_eq!(failed_check(&report, rule), [rule.split(' ').next().unwrap()]);
         }
-        assert!(report.warnings.iter().any(|w| w.contains("conf_threshold mismatch")), "{:?}", report.warnings);
     }
 
     #[test]
@@ -2585,8 +2688,8 @@ mod tests {
 
     #[test]
     fn label_rules_fail_without_labels() {
-        let db = TempDb::with_boxes("person", &[0.0]);
-        let report = compute_diff(&db.0, &db.0, 1000.0, &VlmMatch::default(), &[]).unwrap();
+        let [a, b] = [(); 2].map(|_| TempDb::with_boxes("person", &[0.0]));
+        let report = compute_diff(&a.0, &b.0, 1000.0, &VlmMatch::default(), &[]).unwrap();
         for rule in ["recall_min", "precision_min", "recall_decrease_max", "precision_decrease_max"] {
             assert_eq!(failed_check(&report, &format!("{rule} = 0.0")), [rule]);
         }
@@ -2628,7 +2731,6 @@ mod tests {
             for (db, sql) in [(&a, base_sql), (&b, cand_sql)] {
                 Connection::open(&db.0).unwrap().execute_batch(sql).unwrap();
             }
-            b.renumber_run();
             let report = compute_diff(&a.0, &b.0, 1000.0, &VlmMatch::default(), &[]).unwrap();
             (report.detection_agreement.agreement, report.warnings)
         };
@@ -2746,7 +2848,8 @@ mod tests {
         ] {
             let db = repeated(&[10.0, 10.0]);
             Connection::open(&db.0).unwrap().execute_batch(sql).unwrap();
-            let report = compute_diff(&db.0, &db.0, 1000.0, &VlmMatch::default(), &[]).unwrap();
+            let good = repeated(&[10.0, 10.0]);
+            let report = compute_diff(&good.0, &db.0, 1000.0, &VlmMatch::default(), &[]).unwrap();
             assert_eq!(failed_check(&report, "drop_rate_max = 0.1"), [rule]);
         }
     }

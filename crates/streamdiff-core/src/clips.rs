@@ -4,7 +4,7 @@ use crate::answers::{Answers, VlmMatch};
 use crate::config::GateThresholds;
 use crate::diff::{DiffReport, GateCheck, MetricDelta, diff_runs, evaluate_gate, has_column, metric_delta};
 use crate::labels::Labels;
-use crate::store::open_read_only;
+use crate::store::{STARTING, open_read_only};
 use anyhow::{Context, Result, bail};
 use duckdb::Connection;
 use serde::Serialize;
@@ -58,8 +58,8 @@ pub fn compute_set_diff(
 ) -> Result<SetDiff> {
     let base_conn = open_read_only(baseline_db)?;
     let cand_conn = open_read_only(candidate_db)?;
-    let base = LatestRuns::load(&base_conn)?;
-    let cand = LatestRuns::load(&cand_conn)?;
+    let base = LatestRuns::load(&base_conn, baseline_db)?;
+    let cand = LatestRuns::load(&cand_conn, candidate_db)?;
     let is_set = |runs: &LatestRuns| !runs.by_clip.contains_key(&None);
     if is_set(&base) != is_set(&cand) {
         bail!(
@@ -102,7 +102,15 @@ struct LatestRuns {
 }
 
 impl LatestRuns {
-    fn load(conn: &Connection) -> Result<Self> {
+    fn load(conn: &Connection, path: &Path) -> Result<Self> {
+        if has_column(conn, "runs", "status")?
+            && conn.query_row("SELECT COUNT(*) > 0 FROM runs WHERE status = ?1", [STARTING], |r| r.get(0))?
+        {
+            bail!(
+                "the last run into {} didn't start, so the results in it are from an earlier one; run it again",
+                path.display()
+            );
+        }
         // Files from older versions have no groups, so every run is on its own, and no clips.
         let group = if has_column(conn, "runs", "group_id")? {
             "COALESCE(group_id, run_id)"

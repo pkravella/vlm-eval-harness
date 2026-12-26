@@ -6,7 +6,7 @@ use streamdiff_core::{
     Accuracy, AccuracyReport, AnswerReport, Answers, BUILD_PROFILE, Clip, DiffReport, EvalConfig, GateCheck, GateConfig, IdSwitch,
     Labels, MIN_RUNS, MetricDelta, Noise, QueryTable, RunStats, RunSummary, SetDiff, SetGate, SetupChange,
     TOOL_VERSION, VlmMatch, WrongAnswer, compute_set_diff, evaluate_set_gate, hide_passwords, load_clip_answers,
-    load_clip_labels, run_eval, run_query,
+    load_clip_labels, mark_starting, run_eval, run_query,
 };
 
 #[derive(Parser)]
@@ -198,6 +198,10 @@ fn real_main() -> Result<ExitCode> {
             repeat,
             append,
         } => {
+            // Before anything can fail, so a gate after a failed run can't judge older results.
+            if !append {
+                mark_starting(&out)?;
+            }
             let mut cfg = EvalConfig::from_path(&config)?;
             if let Some(v) = video {
                 if !cfg.clips.is_empty() {
@@ -456,6 +460,20 @@ fn print_checks(checks: &[GateCheck], report: &DiffReport) {
                 "\nThe runs didn't use the same {what}, which changes latency. If that's what you're testing, set allow_{what}_mismatch = true."
             );
         }
+    }
+    let failed = |rule: &str| checks.iter().any(|c| c.rule == rule && !c.passed);
+    if failed("different_runs") {
+        println!("\nThe same recorded run is in both files, so this doesn't test a new model. Check the file paths.");
+    }
+    if failed("different_model_file") {
+        println!(
+            "\nThe runs are labeled as different models but used the same model file. If only the settings changed, set allow_same_model_file = true."
+        );
+    }
+    if failed("same_score_cutoffs") {
+        println!(
+            "\nThe runs saved detections down to different scores, which changes average precision. Record both with the same conf_threshold and tracking settings."
+        );
     }
     if let Some(c) =
         checks.iter().find(|c| c.rule == "compared_frames_min" && !c.passed)

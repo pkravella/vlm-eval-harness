@@ -28,4 +28,5 @@ deadline_miss_rate_max = 0.10
 # allow_video_mismatch = true
 # allow_runtime_mismatch = true    # latency rules may compare e.g. CPU with CoreML
 # allow_hardware_mismatch = true
+# allow_same_model_file = true     # the runs have different model labels but only the settings changed
 # allow_frame_mismatch = true      # the runs may use different max_frames, warmup or sampling
