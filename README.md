@@ -73,6 +73,7 @@ cargo run --release -- query candidate.duckdb "SELECT COUNT(*), AVG(latency_ms) 
 - `track_frag_rate_increase` only counts tracks of 5 frames or fewer, so it misses an object whose ID changes less often than that. If you have labels with track IDs, use [the tracking rules](#scoring-tracking) instead. If not, check `unique_tracks` and `mean_track_len_frames` in `diff` too.
 - By default `diff` and `gate` use the latest run in each file. Runs made with `--repeat` or `--append` count as one set.
 - The gate fails if a rule has no data to check, if no rules are set, or if the runs used different videos (override with `allow_video_mismatch = true`).
+- For rules that judge a score, the gate shows the baseline's score too, and says if the baseline would fail as well. Built-in checks that passed are only counted. `--format json` lists them all.
 - It also fails if the same recorded run is in both files, or if runs labeled as different models used the same model file. If you only changed the settings, set `allow_same_model_file = true`. This is only known for `onnx_yolo`, since streamdiff doesn't see the model file of a VLM server or your own program.
 - It also fails if the runs covered different frames, for example because `max_frames`, `warmup_frames` or the sampling rate changed (override with `allow_frame_mismatch = true`). Dropped and failed frames don't count here, since they have their own rules.
 - If `run` fails before it processes any frames, `diff` and `gate` refuse to use older results in its output file until a run into that file starts. A failed `run --append` leaves them as they were.
@@ -128,7 +129,7 @@ cargo run --release -- diff baseline.duckdb candidate.duckdb
 cargo run --release -- diff baseline.duckdb candidate.duckdb --clip street
 ```
 
-- `diff` shows one row per clip and an average that counts every clip equally. `--clip` shows a clip in full.
+- `diff` shows one row per clip and an average that counts every clip equally. With `--answers`, it also shows how often each expected value was given over all the clips, and which clip dropped the most. `--clip` shows a clip in full.
 - `gate` checks every rule on every clip and passes only if they all pass, so a bad clip can't hide in the average. It also fails if either run is missing a clip. If you add a clip, record the baseline again.
 - More clips means more chances for latency to be over the limit by luck, so use `--repeat` with latency rules. Each repeat goes through all the clips.
 - `--labels` and `--answers` take a folder with a file for each clip, named after it: `street.txt` or `street.json` for labels, `street.jsonl` for answers. A clip without a file fails the rules that need one.
@@ -222,8 +223,8 @@ If a reply has other text around its JSON, the JSON is still used. If it has sev
 - **Failed requests:** a timeout, server error, empty reply or reply cut off by `max_tokens` is saved in `frame_errors` and the run continues. It stops if warmup fails, 5 frames in a row fail, or every frame fails. Failed frames don't count towards latency. The gate allows none unless you set `error_rate_max`.
 - **Rejected settings:** if a server doesn't accept `max_tokens` or `temperature`, set it to `"none"` to leave it out of requests. The server's defaults then apply, and its default temperature usually makes answers vary between runs.
 - **Unfinished runs:** `diff` warns about a run that stopped early, and `gate` fails.
-- **Prompt caching:** servers such as Ollama reuse work for images they've already seen, so running the same video twice can look several times faster. If the server reports cached tokens, `diff` warns when the two runs used the cache differently, and `gate` fails if you set a latency rule. Not every server reports them.
-- **Avoiding the cache:** restart the server before each run, or set `avoid_prompt_cache = true` for both runs. The second option adds a unique tag to each prompt, which can change the model's answers.
+- **Prompt caching:** servers such as Ollama reuse work for images they've already seen, so running the same video twice can look several times faster. If the server reports cached tokens, `diff` warns when any of the runs used the cache differently, and `gate` fails if you set a latency rule. That includes repeats: with `--repeat 3`, the second and third runs see frames the server already knows. Not every server reports them.
+- **Avoiding the cache:** restart the server before each run, using `--append` instead of `--repeat`, or set `avoid_prompt_cache = true` for both runs. The second option adds a unique tag to each prompt, which can change the model's answers.
 
 ## Try it with a real model
 

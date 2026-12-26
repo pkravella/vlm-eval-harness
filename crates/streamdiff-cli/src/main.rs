@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use streamdiff_core::{
     Accuracy, AccuracyReport, AnswerReport, Answers, BUILD_PROFILE, Clip, DiffReport, EvalConfig, GateCheck, GateConfig, IdSwitch,
-    Labels, MIN_RUNS, MetricDelta, Noise, QueryTable, RunStats, RunSummary, SetDiff, SetGate, SetupChange,
+    Labels, MIN_RUNS, MetricDelta, Noise, QueryTable, RunStats, RunSummary, SetDiff, SetGate, SetValueRecall, SetupChange,
     TOOL_VERSION, ValueRecall, VlmMatch, WrongAnswer, compute_set_diff, evaluate_set_gate, hide_passwords, load_clip_answers,
     load_clip_labels, mark_starting, run_eval, run_query,
 };
@@ -396,28 +396,39 @@ fn compare(
     Ok(set)
 }
 
-fn print_checks(checks: &[GateCheck], report: &DiffReport) {
-    let width = checks.iter().map(|c| c.rule.len()).max().unwrap_or(0).max(28);
-    println!(
-        "{:<width$} {:>10} {:>10}  {}",
-        "RULE", "ACTUAL", "LIMIT", "STATUS"
-    );
-    for c in checks {
+/// The rules to show, and how many built-in checks are left out because they passed.
+fn check_rows(checks: &[GateCheck]) -> (Vec<[String; 5]>, usize) {
+    let shown: Vec<&GateCheck> = checks.iter().filter(|c| !c.built_in || !c.passed).collect();
+    let rows = shown.iter().map(|c| {
+        let baseline_fails =
+            c.baseline.is_some_and(|b| if c.rule.ends_with("_min") { b < c.limit } else { b > c.limit });
         let status = match (c.passed, c.actual) {
             (true, _) if c.nothing_to_check => "PASS (nothing to check)",
             (true, _) if c.within_noise => "PASS (within noise)",
             (true, _) => "PASS",
             (false, _) if c.within_noise => "FAIL (within noise)",
+            (false, Some(_)) if baseline_fails => "FAIL (baseline fails too)",
             (false, Some(_)) => "FAIL",
             (false, None) => "FAIL (no data)",
         };
         let worst = c.worst.as_ref().map_or(String::new(), |w| format!("  (worst: {})", shorten(w)));
-        println!(
-            "{:<width$} {:>10} {:>10.3}  {status}{worst}",
-            c.rule,
-            fmt_opt(c.actual, |v| format!("{v:.3}")),
-            c.limit
-        );
+        let show = |v| fmt_opt(v, |v| format!("{v:.3}"));
+        [c.rule.clone(), show(c.baseline), show(c.actual), format!("{:.3}", c.limit), format!("{status}{worst}")]
+    });
+    (rows.collect(), checks.len() - shown.len())
+}
+
+fn print_checks(checks: &[GateCheck], report: &DiffReport) {
+    let (rows, hidden) = check_rows(checks);
+    if !rows.is_empty() {
+        let width = rows.iter().map(|r| r[0].len()).max().unwrap_or(0).max(28);
+        println!("{:<width$} {:>10} {:>10} {:>10}  STATUS", "RULE", "BASELINE", "ACTUAL", "LIMIT");
+        for [rule, baseline, actual, limit, status] in rows {
+            println!("{rule:<width$} {baseline:>10} {actual:>10} {limit:>10}  {status}");
+        }
+    }
+    if hidden > 0 {
+        println!("{hidden} built-in checks passed. To list them, use --format json.");
     }
     let evidence = fmt_evidence(report);
     if !evidence.is_empty() {
@@ -427,13 +438,19 @@ fn print_checks(checks: &[GateCheck], report: &DiffReport) {
         let names: Vec<String> = c.too_few.iter().map(|n| shorten(n)).collect();
         println!("Too few to judge for {}: {}.", c.rule, names.join("; "));
     }
-    if let Some(c) = checks.iter().find(|c| c.within_noise) {
+    let failed = |rule: &str| checks.iter().any(|c| c.rule == rule && !c.passed);
+    if failed("vlm_cache_match") {
+        println!(
+            "\nSome runs reused more of the VLM server's cache than others, so their latency can't be compared. More repeats won't help. Restart the server before each run, or set avoid_prompt_cache = true for both."
+        );
+    } else if let Some(c) = checks.iter().find(|c| c.within_noise) {
         println!(
             "\nLatency is over the limit, but it varies too much between runs to call that a real change.{} More runs would help.",
             if c.passed { "" } else { " It fails because it's more than twice the limit." }
         );
     }
     if report.baseline.runs.min(report.candidate.runs) < MIN_RUNS
+        && !failed("vlm_cache_match")
         && checks
             .iter()
             .any(|c| c.rule == "latency_p95_pct_increase" && !c.passed && c.actual.is_some())
@@ -477,7 +494,6 @@ fn print_checks(checks: &[GateCheck], report: &DiffReport) {
             );
         }
     }
-    let failed = |rule: &str| checks.iter().any(|c| c.rule == rule && !c.passed);
     if failed("different_runs") {
         println!("\nThe same recorded run is in both files, so this doesn't test a new model. Check the file paths.");
     }
@@ -511,6 +527,7 @@ fn set_json(set: &SetDiff) -> serde_json::Value {
     serde_json::json!({
         "missing_clips": set.missing_clips,
         "average": set.average(),
+        "values": set.values(),
         "clips": set.clips,
     })
 }
@@ -584,6 +601,20 @@ fn set_warnings(set: &SetDiff) -> Vec<String> {
     missing.chain(rest).collect()
 }
 
+/// Value, baseline, candidate, frames and the clip with the biggest drop.
+fn set_value_rows(values: &[SetValueRecall]) -> Vec<[String; 5]> {
+    let percent = |v: f64| format!("{:.1}%", v * 100.0);
+    values
+        .iter()
+        .map(|SetValueRecall { total: v, biggest_drop }| {
+            let drop = biggest_drop.as_ref().map_or("-".to_string(), |d| {
+                format!("{} ({} -> {})", d.clip, percent(d.baseline), percent(d.candidate))
+            });
+            [fmt_value(v), percent(v.baseline), percent(v.candidate), v.frames.to_string(), drop]
+        })
+        .collect()
+}
+
 fn print_set_table(set: &SetDiff) {
     for w in set_warnings(set) {
         println!("warning: {w}");
@@ -619,6 +650,17 @@ fn print_set_table(set: &SetDiff) {
             .collect();
         println!("{}", cells.join("  "));
     }
+    let values = set_value_rows(&set.values());
+    if !values.is_empty() {
+        println!("\nHow often each expected value was given over all clips, worst for the candidate first:");
+        println!("{:<22} {:>10} {:>10} {:>8}  BIGGEST DROP", "VALUE", "BASELINE", "CANDIDATE", "FRAMES");
+        for [value, b, c, frames, drop] in values.iter().take(MAX_VALUES) {
+            println!("{value:<22} {b:>10} {c:>10} {frames:>8}  {drop}");
+        }
+        if values.len() > MAX_VALUES {
+            println!("  and {} more", values.len() - MAX_VALUES);
+        }
+    }
     println!("\nTo see one clip in full, add --clip NAME.");
 }
 
@@ -641,6 +683,19 @@ fn print_set_markdown(set: &SetDiff) {
         println!("| {} |", cells.join(" | "));
         if i == 0 {
             println!("|---{}|", "|---:".repeat(row.len() - 1));
+        }
+    }
+    let values = set_value_rows(&set.values());
+    if !values.is_empty() {
+        println!("\n#### Accuracy By Expected Value, All Clips\n");
+        println!("| Value | Baseline | Candidate | Frames | Biggest drop |");
+        println!("|---|---:|---:|---:|---|");
+        for row in values.iter().take(MAX_VALUES) {
+            let [value, b, c, frames, drop] = row.each_ref().map(|cell| cell.replace('|', "\\|").replace('`', "'"));
+            println!("| `{value}` | {b} | {c} | {frames} | {drop} |");
+        }
+        if values.len() > MAX_VALUES {
+            println!("\nAnd {} more.", values.len() - MAX_VALUES);
         }
     }
 }
@@ -1342,6 +1397,69 @@ fn print_query_table(table: &QueryTable) {
 mod tests {
     use super::*;
     use serde_json::json;
+    use streamdiff_core::ClipDrop;
+
+    fn check(rule: &str, baseline: Option<f64>, actual: f64, limit: f64, passed: bool) -> GateCheck {
+        GateCheck {
+            rule: rule.to_string(),
+            limit,
+            actual: Some(actual),
+            baseline,
+            passed,
+            built_in: false,
+            within_noise: false,
+            nothing_to_check: false,
+            worst: None,
+            too_few: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn the_gate_shows_the_baseline_and_hides_built_in_checks_that_passed() {
+        let built_in = |rule, passed| GateCheck { built_in: true, ..check(rule, None, 1.0, 1.0, passed) };
+        let checks = [
+            check("recall_min", Some(0.95), 0.5, 0.9, false),
+            GateCheck { worst: Some("car, 9 labeled".to_string()), ..check("class_recall_min", Some(0.1), 0.2, 0.9, false) },
+            check("vlm_ttft_p95_ms_max", Some(900.0), 950.0, 800.0, false),
+            check("precision_min", Some(0.1), 0.95, 0.9, true),
+            check("recall_decrease_max", None, 0.45, 0.02, false),
+            built_in("same_video", true),
+            built_in("same_frames", false),
+            built_in("complete_runs", true),
+        ];
+        let (rows, hidden) = check_rows(&checks);
+        let rows: Vec<Vec<&str>> = rows.iter().map(|r| r.iter().map(String::as_str).collect()).collect();
+        assert_eq!(
+            rows,
+            [
+                ["recall_min", "0.950", "0.500", "0.900", "FAIL"],
+                ["class_recall_min", "0.100", "0.200", "0.900", "FAIL (baseline fails too)  (worst: car, 9 labeled)"],
+                ["vlm_ttft_p95_ms_max", "900.000", "950.000", "800.000", "FAIL (baseline fails too)"],
+                ["precision_min", "0.100", "0.950", "0.900", "PASS"],
+                ["recall_decrease_max", "-", "0.450", "0.020", "FAIL"],
+                ["same_frames", "-", "1.000", "1.000", "FAIL"],
+            ]
+        );
+        assert_eq!(hidden, 2);
+    }
+
+    #[test]
+    fn answers_over_all_clips_name_the_clip_that_dropped_most() {
+        let value = |value, baseline, candidate| ValueRecall {
+            field: "car".to_string(),
+            value,
+            baseline,
+            candidate,
+            frames: 85,
+        };
+        let drop = ClipDrop { clip: "plaza".to_string(), baseline: 2.0 / 3.0, candidate: 0.0 };
+        let rows = set_value_rows(&[
+            SetValueRecall { total: value(json!(true), 0.576, 0.247), biggest_drop: Some(drop) },
+            SetValueRecall { total: value(json!(false), 1.0, 1.0), biggest_drop: None },
+        ]);
+        assert_eq!(rows[0], ["car = true", "57.6%", "24.7%", "85", "plaza (66.7% -> 0.0%)"]);
+        assert_eq!(rows[1], ["car = false", "100.0%", "100.0%", "85", "-"]);
+    }
 
     #[test]
     fn tolerances_need_a_field_and_a_usable_number() {

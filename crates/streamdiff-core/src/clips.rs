@@ -1,6 +1,6 @@
 //! Compares and gates sets of clips, one clip at a time.
 
-use crate::answers::{Answers, VlmMatch};
+use crate::answers::{Answers, ValueRecall, VlmMatch};
 use crate::config::GateThresholds;
 use crate::diff::{DiffReport, GateCheck, MetricDelta, diff_runs, evaluate_gate, has_column, metric_delta};
 use crate::labels::Labels;
@@ -91,6 +91,22 @@ pub fn compute_set_diff(
         bail!("the runs have no clips in common");
     }
     Ok(SetDiff { clips, missing_clips })
+}
+
+/// How often both runs gave an expected value, over the frames of every clip.
+#[derive(Debug, Clone, Serialize)]
+pub struct SetValueRecall {
+    #[serde(flatten)]
+    pub total: ValueRecall,
+    /// The clip where the candidate lost the most against the baseline, if it lost any.
+    pub biggest_drop: Option<ClipDrop>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ClipDrop {
+    pub clip: String,
+    pub baseline: f64,
+    pub candidate: f64,
 }
 
 /// The latest group of runs in a file.
@@ -210,6 +226,42 @@ impl SetDiff {
                 metric_delta(name, b / n, c / n)
             })
             .collect()
+    }
+
+    /// Each expected answer value over all the clips, worst for the candidate first.
+    ///
+    /// Every frame counts equally here, unlike in `average`, so a clip with more of them counts for
+    /// more.
+    pub fn values(&self) -> Vec<SetValueRecall> {
+        let mut out: BTreeMap<(String, String), SetValueRecall> = BTreeMap::new();
+        for ClipDiff { clip, diff } in &self.clips {
+            for v in diff.average_values() {
+                let drop = (v.candidate < v.baseline).then(|| ClipDrop {
+                    clip: clip.clone().unwrap_or_default(),
+                    baseline: v.baseline,
+                    candidate: v.candidate,
+                });
+                let sum = out.entry((v.field.clone(), v.value.to_string())).or_insert_with(|| SetValueRecall {
+                    total: ValueRecall { baseline: 0.0, candidate: 0.0, frames: 0, ..v.clone() },
+                    biggest_drop: None,
+                });
+                // Counts of right answers for now.
+                sum.total.baseline += v.baseline * v.frames as f64;
+                sum.total.candidate += v.candidate * v.frames as f64;
+                sum.total.frames += v.frames;
+                let size = |d: &Option<ClipDrop>| d.as_ref().map_or(0.0, |d| d.baseline - d.candidate);
+                if size(&drop) > size(&sum.biggest_drop) {
+                    sum.biggest_drop = drop;
+                }
+            }
+        }
+        let mut out: Vec<SetValueRecall> = out.into_values().collect();
+        for SetValueRecall { total, .. } in &mut out {
+            total.baseline /= total.frames as f64;
+            total.candidate /= total.frames as f64;
+        }
+        out.sort_by(|a, b| a.total.candidate.total_cmp(&b.total.candidate));
+        out
     }
 
     /// Warnings with the clips they're about, or no clips if they apply to all of them.
@@ -712,6 +764,42 @@ mod tests {
         };
         assert!(failed(all(true.into(), 3.into())).is_empty());
         assert_eq!(failed(all(4.into(), 3.into())), ["a", "b"]);
+    }
+
+    #[test]
+    fn answer_values_are_added_up_over_clips_and_repeats() {
+        let names = ["street", "plaza"];
+        let dir = TempDir::new();
+        let clips = || names.map(|n| run(n, None));
+        save(&dir.0.join("a"), "1", &names, &clips());
+        // Two repeats of each clip.
+        save(&dir.0.join("b"), "1", &names, &names.repeat(2).iter().map(|n| run(n, None)).collect::<Vec<_>>());
+        // The baseline always sees the car. The candidate doesn't in the plaza, and in the street
+        // only its latest repeat does.
+        for (db, sees_car) in [("a", "TRUE"), ("b", "video_sha256 = 'street' AND created_at LIKE '%-002'")] {
+            let sql = format!(
+                "INSERT INTO vlm_events (run_id, event_id, frame_start_idx, frame_end_idx, stream_ts_ms, ttft_ms, total_ms, event_type, text, structured_json)
+                 SELECT run_id, run_id || frame_idx, frame_idx, frame_idx, 0, 1, 1, 'alert', json, json FROM (
+                     SELECT run_id, frame_idx, '{{\"car\": ' || ({sees_car}) || ', \"bike\": false}}' AS json
+                     FROM frame_events JOIN runs USING (run_id))"
+            );
+            Connection::open(dir.0.join(db)).unwrap().execute_batch(&sql).unwrap();
+        }
+        let mut set = diff(&dir).unwrap();
+        // Four frames of the street have answers, but only one of the plaza.
+        let want = |n: i64| Answers {
+            frames: (0..n).map(|i| (i, serde_json::json!({ "car": true, "bike": false }))).collect(),
+        };
+        let all = BTreeMap::from([("street".to_string(), want(4)), ("plaza".to_string(), want(1))]);
+        set.add_answers(&dir.0.join("a"), &dir.0.join("b"), &all).unwrap();
+
+        let values = set.values();
+        let rows: Vec<_> =
+            values.iter().map(|v| (v.total.field.as_str(), v.total.baseline, v.total.candidate, v.total.frames)).collect();
+        assert_eq!(rows, [("car", 1.0, 0.4, 5), ("bike", 1.0, 1.0, 5)]);
+        let drop = ClipDrop { clip: "plaza".to_string(), baseline: 1.0, candidate: 0.0 };
+        assert_eq!(values[0].biggest_drop, Some(drop));
+        assert_eq!(values[1].biggest_drop, None);
     }
 
     #[test]
