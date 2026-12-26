@@ -48,7 +48,7 @@ jobs:
           $bin diff baseline.duckdb candidate.duckdb --format markdown >> "$GITHUB_STEP_SUMMARY"
           # No latency rule: timing on shared runners is too noisy.
           printf '[thresholds]\ndet_agreement_min = 1.0\n' > ci-gate.toml
-          $bin gate baseline.duckdb candidate.duckdb --rules ci-gate.toml
+          $bin gate baseline.duckdb candidate.duckdb --rules ci-gate.toml --format markdown >> "$GITHUB_STEP_SUMMARY"
           # The custom model example must run and give the same detections twice.
           $bin run --config examples/custom_eval.toml --video sample.mp4 --out custom1.duckdb
           $bin run --config examples/custom_eval.toml --video sample.mp4 --out custom2.duckdb

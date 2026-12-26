@@ -1,3 +1,5 @@
+mod gate_markdown;
+
 use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use std::path::{Path, PathBuf};
@@ -334,7 +336,8 @@ fn real_main() -> Result<ExitCode> {
                     let payload = serde_json::json!({ "gate": result, "diff": set_json(&set) });
                     println!("{}", serde_json::to_string_pretty(&payload)?);
                 }
-                (_, Some(report)) => {
+                (OutputFormat::Markdown, _) => print!("{}", gate_markdown::gate_markdown(&set, &result)),
+                (OutputFormat::Table, Some(report)) => {
                     for w in &report.warnings {
                         eprintln!("warning: {w}");
                     }
@@ -343,7 +346,7 @@ fn real_main() -> Result<ExitCode> {
                         println!("FAIL: the rules file sets no thresholds");
                     }
                 }
-                (_, None) => print_set_gate(&set, &result),
+                (OutputFormat::Table, None) => print_set_gate(&set, &result),
             }
 
             if result.passed {
@@ -396,8 +399,8 @@ fn compare(
     Ok(set)
 }
 
-/// The rules to show, and how many built-in checks are left out because they passed.
-fn check_rows(checks: &[GateCheck]) -> (Vec<[String; 5]>, usize) {
+/// The rules to show, as rule, baseline, actual, limit, status and worst part, and how many built-in checks are left out because they passed.
+fn check_rows(checks: &[GateCheck]) -> (Vec<[String; 6]>, usize) {
     let shown: Vec<&GateCheck> = checks.iter().filter(|c| !c.built_in || !c.passed).collect();
     let rows = shown.iter().map(|c| {
         let baseline_fails =
@@ -411,9 +414,9 @@ fn check_rows(checks: &[GateCheck]) -> (Vec<[String; 5]>, usize) {
             (false, Some(_)) => "FAIL",
             (false, None) => "FAIL (no data)",
         };
-        let worst = c.worst.as_ref().map_or(String::new(), |w| format!("  (worst: {})", shorten(w)));
+        let worst = c.worst.as_deref().map_or(String::new(), shorten);
         let show = |v| fmt_opt(v, |v| format!("{v:.3}"));
-        [c.rule.clone(), show(c.baseline), show(c.actual), format!("{:.3}", c.limit), format!("{status}{worst}")]
+        [c.rule.clone(), show(c.baseline), show(c.actual), format!("{:.3}", c.limit), status.to_string(), worst]
     });
     (rows.collect(), checks.len() - shown.len())
 }
@@ -423,31 +426,44 @@ fn print_checks(checks: &[GateCheck], report: &DiffReport) {
     if !rows.is_empty() {
         let width = rows.iter().map(|r| r[0].len()).max().unwrap_or(0).max(28);
         println!("{:<width$} {:>10} {:>10} {:>10}  STATUS", "RULE", "BASELINE", "ACTUAL", "LIMIT");
-        for [rule, baseline, actual, limit, status] in rows {
-            println!("{rule:<width$} {baseline:>10} {actual:>10} {limit:>10}  {status}");
+        for [rule, baseline, actual, limit, status, worst] in rows {
+            let worst = if worst.is_empty() { worst } else { format!("  (worst: {worst})") };
+            println!("{rule:<width$} {baseline:>10} {actual:>10} {limit:>10}  {status}{worst}");
         }
     }
     if hidden > 0 {
         println!("{hidden} built-in checks passed. To list them, use --format json.");
     }
+    for note in check_notes(checks, report) {
+        println!("\n{note}");
+    }
+}
+
+/// How much data the scores rest on, then what to do about checks that need explaining.
+fn check_notes(checks: &[GateCheck], report: &DiffReport) -> Vec<String> {
     let evidence = fmt_evidence(report);
+    let mut data = Vec::new();
     if !evidence.is_empty() {
-        println!("\nQuality scores rest on: {evidence}.");
+        data.push(format!("Quality scores rest on: {evidence}."));
     }
     for c in checks.iter().filter(|c| !c.too_few.is_empty()) {
         let names: Vec<String> = c.too_few.iter().map(|n| shorten(n)).collect();
-        println!("Too few to judge for {}: {}.", c.rule, names.join("; "));
+        data.push(format!("Too few to judge for {}: {}.", c.rule, names.join("; ")));
+    }
+    let mut notes = Vec::new();
+    if !data.is_empty() {
+        notes.push(data.join("\n"));
     }
     let failed = |rule: &str| checks.iter().any(|c| c.rule == rule && !c.passed);
     if failed("vlm_cache_match") {
-        println!(
-            "\nSome runs reused more of the VLM server's cache than others, so their latency can't be compared. More repeats won't help. Restart the server before each run, or set avoid_prompt_cache = true for both."
+        notes.push(
+            "Some runs reused more of the VLM server's cache than others, so their latency can't be compared. More repeats won't help. Restart the server before each run, or set avoid_prompt_cache = true for both.".to_string()
         );
     } else if let Some(c) = checks.iter().find(|c| c.within_noise) {
-        println!(
-            "\nLatency is over the limit, but it varies too much between runs to call that a real change.{} More runs would help.",
+        notes.push(format!(
+            "Latency is over the limit, but it varies too much between runs to call that a real change.{} More runs would help.",
             if c.passed { "" } else { " It fails because it's more than twice the limit." }
-        );
+        ));
     }
     if report.baseline.runs.min(report.candidate.runs) < MIN_RUNS
         && !failed("vlm_cache_match")
@@ -455,72 +471,73 @@ fn print_checks(checks: &[GateCheck], report: &DiffReport) {
             .iter()
             .any(|c| c.rule == "latency_p95_pct_increase" && !c.passed && c.actual.is_some())
     {
-        println!(
-            "\nThis could be normal variation. Record at least {MIN_RUNS} runs of each, e.g. with `run --repeat 5`, to rule that out."
-        );
+        notes.push(format!(
+            "This could be normal variation. Record at least {MIN_RUNS} runs of each, e.g. with `run --repeat 5`, to rule that out."
+        ));
     }
     if checks.iter().any(|c| c.rule == "drop_rate_max" && c.actual.is_none())
         && report.candidate.clock_mode == "deterministic"
     {
-        println!(
-            "\ndrop_rate_max needs a run with clock_mode = \"realtime\". Deterministic runs never drop frames."
+        notes.push(
+            "drop_rate_max needs a run with clock_mode = \"realtime\". Deterministic runs never drop frames.".to_string()
         );
     }
     if report.answers.is_some()
         && checks.iter().any(|c| c.rule.starts_with("answer_value") && c.actual.is_none() && !c.passed)
     {
-        println!(
-            "\nanswer_value_recall rules need expected answers that are true, false, null or text. Numbers and lists don't count."
+        notes.push(
+            "answer_value_recall rules need expected answers that are true, false, null or text. Numbers and lists don't count.".to_string()
         );
     }
     if report.accuracy.is_some()
         && checks.iter().any(|c| c.rule.starts_with("map50") && c.actual.is_none() && !c.passed)
     {
-        println!(
-            "\nAverage precision needs labeled objects, and detections with real confidence scores. A run where every score is the same doesn't have one."
+        notes.push(
+            "Average precision needs labeled objects, and detections with real confidence scores. A run where every score is the same doesn't have one.".to_string()
         );
     }
     if report.accuracy.is_some()
         && checks.iter().any(|c| c.rule.starts_with("id") && c.actual.is_none() && !c.passed)
     {
-        println!(
-            "\nTracking rules need a track_id on the runs' detections, and labels that give every object in a frame its own ID."
+        notes.push(
+            "Tracking rules need a track_id on the runs' detections, and labels that give every object in a frame its own ID.".to_string()
         );
     }
     for what in ["runtime", "hardware"] {
         if checks.iter().any(|c| c.rule == format!("same_{what}") && !c.passed) {
-            println!(
-                "\nThe runs didn't use the same {what}, which changes latency. If that's what you're testing, set allow_{what}_mismatch = true."
-            );
+            notes.push(format!(
+                "The runs didn't use the same {what}, which changes latency. If that's what you're testing, set allow_{what}_mismatch = true."
+            ));
         }
     }
     if failed("different_runs") {
-        println!("\nThe same recorded run is in both files, so this doesn't test a new model. Check the file paths.");
+        notes.push("The same recorded run is in both files, so this doesn't test a new model. Check the file paths.".to_string());
     }
     if failed("different_model_file") {
-        println!(
-            "\nThe runs are labeled as different models but used the same model file. If only the settings changed, set allow_same_model_file = true."
+        notes.push(
+            "The runs are labeled as different models but used the same model file. If only the settings changed, set allow_same_model_file = true.".to_string()
         );
     }
     if let Some(c) = checks.iter().find(|c| c.rule == "scored_frames_min" && !c.passed) {
-        println!(
-            "\nThe quality scores rest on fewer than {} frames, which is too few to trust. Use more frames or labels, or set scored_frames_min.",
+        notes.push(format!(
+            "The quality scores rest on fewer than {} frames, which is too few to trust. Use more frames or labels, or set scored_frames_min.",
             c.limit
-        );
+        ));
     }
     if failed("same_score_cutoffs") {
-        println!(
-            "\nThe runs saved detections down to different scores, which changes average precision. Record both with the same conf_threshold and tracking settings."
+        notes.push(
+            "The runs saved detections down to different scores, which changes average precision. Record both with the same conf_threshold and tracking settings.".to_string()
         );
     }
     if let Some(c) =
         checks.iter().find(|c| c.rule == "compared_frames_min" && !c.passed)
     {
-        println!(
-            "\nToo many frames were dropped or failed in one of the runs to judge quality. To accept fewer, set compared_frames_min (now {}).",
+        notes.push(format!(
+            "Too many frames were dropped or failed in one of the runs to judge quality. To accept fewer, set compared_frames_min (now {}).",
             c.limit
-        );
+        ));
     }
+    notes
 }
 
 fn set_json(set: &SetDiff) -> serde_json::Value {
@@ -677,7 +694,7 @@ fn print_set_markdown(set: &SetDiff) {
         );
     }
     println!();
-    print_setup_markdown(first);
+    print!("{}", setup_markdown(first));
     for (i, row) in set_rows(set).iter().enumerate() {
         let cells: Vec<String> = row.iter().map(|c| c.replace('|', "\\|")).collect();
         println!("| {} |", cells.join(" | "));
@@ -685,19 +702,25 @@ fn print_set_markdown(set: &SetDiff) {
             println!("|---{}|", "|---:".repeat(row.len() - 1));
         }
     }
+    print!("{}", set_values_markdown(set));
+}
+
+/// How often each expected answer was given over all the clips. Empty without expected answers.
+fn set_values_markdown(set: &SetDiff) -> String {
     let values = set_value_rows(&set.values());
-    if !values.is_empty() {
-        println!("\n#### Accuracy By Expected Value, All Clips\n");
-        println!("| Value | Baseline | Candidate | Frames | Biggest drop |");
-        println!("|---|---:|---:|---:|---|");
-        for row in values.iter().take(MAX_VALUES) {
-            let [value, b, c, frames, drop] = row.each_ref().map(|cell| cell.replace('|', "\\|").replace('`', "'"));
-            println!("| `{value}` | {b} | {c} | {frames} | {drop} |");
-        }
-        if values.len() > MAX_VALUES {
-            println!("\nAnd {} more.", values.len() - MAX_VALUES);
-        }
+    if values.is_empty() {
+        return String::new();
     }
+    let mut out = "\n#### Accuracy By Expected Value, All Clips\n\n".to_string();
+    out += "| Value | Baseline | Candidate | Frames | Biggest drop |\n|---|---:|---:|---:|---|\n";
+    for [value, b, c, frames, drop] in values.iter().take(MAX_VALUES) {
+        let (value, drop) = (md_code(value), md_text(drop).replace('|', "\\|"));
+        out += &format!("| {value} | {b} | {c} | {frames} | {drop} |\n");
+    }
+    if values.len() > MAX_VALUES {
+        out += &format!("\nAnd {} more.\n", values.len() - MAX_VALUES);
+    }
+    out
 }
 
 fn print_set_gate(set: &SetDiff, result: &SetGate) {
@@ -1129,16 +1152,28 @@ fn print_diff_table(report: &DiffReport) {
     }
 }
 
-fn print_setup_markdown(report: &DiffReport) {
-    if !report.setup_changes.is_empty() {
-        println!("| Setup difference | Baseline | Candidate |");
-        println!("|---|---|---|");
-        for row in report.setup_changes.iter().map(setup_row) {
-            let [setting, b, c] = row.map(|cell| cell.replace('|', "\\|").replace('`', "'"));
-            println!("| `{setting}` | `{b}` | `{c}` |");
-        }
-        println!();
+/// Settings that differ, as a Markdown table. Empty if there are none.
+fn setup_markdown(report: &DiffReport) -> String {
+    if report.setup_changes.is_empty() {
+        return String::new();
     }
+    let mut out = "| Setup difference | Baseline | Candidate |\n|---|---|---|\n".to_string();
+    for row in report.setup_changes.iter().map(setup_row) {
+        let [setting, b, c] = row.map(|cell| md_code(&cell));
+        out += &format!("| {setting} | {b} | {c} |\n");
+    }
+    out + "\n"
+}
+
+/// Text for a Markdown table cell, as code.
+fn md_code(text: &str) -> String {
+    format!("`{}`", text.replace('|', "\\|").replace('`', "'"))
+}
+
+/// Text that mustn't be read as HTML, on one line.
+fn md_text(text: &str) -> String {
+    let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    text.replace('&', "&amp;").replace('<', "&lt;")
 }
 
 fn print_diff_markdown(report: &DiffReport) {
@@ -1162,7 +1197,7 @@ fn print_diff_markdown(report: &DiffReport) {
         report.candidate.clock_mode,
         fmt_runs(&report.candidate)
     );
-    print_setup_markdown(report);
+    print!("{}", setup_markdown(report));
     println!("| Metric | Baseline | Candidate | Delta | % |");
     println!("|---|---:|---:|---:|---:|");
     for d in &report.deltas {
@@ -1432,12 +1467,12 @@ mod tests {
         assert_eq!(
             rows,
             [
-                ["recall_min", "0.950", "0.500", "0.900", "FAIL"],
-                ["class_recall_min", "0.100", "0.200", "0.900", "FAIL (baseline fails too)  (worst: car, 9 labeled)"],
-                ["vlm_ttft_p95_ms_max", "900.000", "950.000", "800.000", "FAIL (baseline fails too)"],
-                ["precision_min", "0.100", "0.950", "0.900", "PASS"],
-                ["recall_decrease_max", "-", "0.450", "0.020", "FAIL"],
-                ["same_frames", "-", "1.000", "1.000", "FAIL"],
+                ["recall_min", "0.950", "0.500", "0.900", "FAIL", ""],
+                ["class_recall_min", "0.100", "0.200", "0.900", "FAIL (baseline fails too)", "car, 9 labeled"],
+                ["vlm_ttft_p95_ms_max", "900.000", "950.000", "800.000", "FAIL (baseline fails too)", ""],
+                ["precision_min", "0.100", "0.950", "0.900", "PASS", ""],
+                ["recall_decrease_max", "-", "0.450", "0.020", "FAIL", ""],
+                ["same_frames", "-", "1.000", "1.000", "FAIL", ""],
             ]
         );
         assert_eq!(hidden, 2);
