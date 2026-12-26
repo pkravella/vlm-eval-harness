@@ -21,13 +21,13 @@ Implemented:
 - Tracking accuracy (IDF1 and ID switches) against labels with track IDs
 - VLM accuracy against expected answers
 - Sets of clips, compared and gated clip by clip
-- CLI: `run`, `diff` (table / JSON / Markdown for PR comments, incl. frame-by-frame `det_agreement` with a per-class breakdown, detection flicker, track fragmentation, box IoU jitter, `vlm_ttft_p50/p95`, `vlm_total_p95`, and frame-aligned `vlm_event_agreement` scored per JSON field), `gate`, `query`
+- CLI: `run`, `diff` (table / JSON / Markdown for PR comments, incl. frame-by-frame `det_agreement` with a per-class breakdown, detection flicker, track fragmentation, box IoU jitter, `vlm_ttft_p50/p95`, `vlm_total_p95`, and frame-aligned `vlm_event_agreement` scored per JSON field), `gate` (same formats), `query`
 - Custom model runner (`stdio_jsonl`): connect any program, such as a PyTorch script, through stdin and stdout
 - `stub` runner for zero-dependency smoke tests and CI checks
 
 Next up:
 - RTSP live tests + Mac/Ubuntu performance benchmarks (CPU vs CoreML vs CUDA)
-- Sample GitHub Action workflow posting `streamdiff diff --format markdown` on PRs
+- Sample GitHub Action workflow posting `streamdiff gate --format markdown` on PRs
 
 ## Requirements
 
@@ -50,7 +50,7 @@ cargo run --release -- run --config examples/eval.toml --video sample.mp4 --out 
 # Diff runs (also supports --format json and --format markdown)
 cargo run --release -- diff baseline.duckdb candidate.duckdb --window 1s
 
-# Gate in CI (exits non-zero on regression)
+# Gate in CI (exits non-zero on regression). --format markdown gives a report for a PR comment.
 cargo run --release -- gate baseline.duckdb candidate.duckdb --rules examples/gate.toml
 
 # Leave free-text VLM fields out of the agreement score
@@ -74,6 +74,7 @@ cargo run --release -- query candidate.duckdb "SELECT COUNT(*), AVG(latency_ms) 
 - By default `diff` and `gate` use the latest run in each file. Runs made with `--repeat` or `--append` count as one set.
 - The gate fails if a rule has no data to check, if no rules are set, or if the runs used different videos (override with `allow_video_mismatch = true`).
 - For rules that judge a score, the gate shows the baseline's score too, and says if the baseline would fail as well. Built-in checks that passed are only counted. `--format json` lists them all.
+- In GitHub Actions, `gate ... --format markdown >> "$GITHUB_STEP_SUMMARY"` puts the report on the job's page. It covers the warnings, what changed in the setup, every rule and, for a set of clips, each clip that failed. The exit code is the same as for the other formats.
 - It also fails if the same recorded run is in both files, or if runs labeled as different models used the same model file. If you only changed the settings, set `allow_same_model_file = true`. This is only known for `onnx_yolo`, since streamdiff doesn't see the model file of a VLM server or your own program.
 - It also fails if the runs covered different frames, for example because `max_frames`, `warmup_frames` or the sampling rate changed (override with `allow_frame_mismatch = true`). Dropped and failed frames don't count here, since they have their own rules.
 - If `run` fails before it processes any frames, `diff` and `gate` refuse to use older results in its output file until a run into that file starts. A failed `run --append` leaves them as they were.
