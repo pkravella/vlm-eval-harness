@@ -12,10 +12,16 @@ deadline_miss_rate_max = 0.10
 # vlm_event_agreement_min = 0.85   # pass --ignore-vlm-field for free-text fields
 # answer_accuracy_min = 0.90        # these two need --answers
 # answer_accuracy_decrease_max = 0.02
+# answer_value_recall_min = 0.80    # each expected value on its own, e.g. how many real hazards were caught
+# answer_value_recall_decrease_max = 0.05
 # recall_min = 0.80                # these four need --labels
 # precision_min = 0.80
 # recall_decrease_max = 0.02        # compared with the baseline: 0.02 is 2 percentage points
 # precision_decrease_max = 0.02
+# class_recall_min = 0.70           # the same four for each class on its own; the worst class decides
+# class_precision_min = 0.70
+# class_recall_decrease_max = 0.05
+# class_precision_decrease_max = 0.05
 # map50_min = 0.50                 # these four need --labels and conf_threshold = 0.001 in both runs
 # map50_decrease_max = 0.02
 # map50_95_min = 0.30              # also rewards boxes that fit closely

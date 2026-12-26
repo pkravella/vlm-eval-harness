@@ -286,12 +286,17 @@ fn nothing_to_check(rule: &str, diff: &DiffReport) -> bool {
         "track_frag_rate_increase" => {
             compared && diff.baseline.unique_tracks == 0 && diff.candidate.unique_tracks == 0
         }
-        "recall_min" | "recall_decrease_max" | "id_switches_increase_max" | "map50_min"
+        "recall_min" | "recall_decrease_max" | "class_recall_min" | "class_recall_decrease_max" | "id_switches_increase_max" | "map50_min"
         | "map50_decrease_max" | "map50_95_min" | "map50_95_decrease_max" => no_labeled_objects,
         // If only the candidate found something here, it's wrong, so that has to fail.
-        "precision_min" | "precision_decrease_max" | "idf1_min" | "idf1_decrease_max" => {
+        "precision_min" | "precision_decrease_max" | "class_precision_min"
+        | "class_precision_decrease_max" | "idf1_min" | "idf1_decrease_max" => {
             no_labeled_objects
                 && diff.accuracy.as_ref().is_some_and(|a| a.candidate.precision.is_none())
+        }
+        // The answers here are all numbers or lists.
+        "answer_value_recall_min" | "answer_value_recall_decrease_max" => {
+            diff.answers.as_ref().is_some_and(|a| a.frames_scored > 0 && a.values.is_empty())
         }
         _ => false,
     }
@@ -592,6 +597,9 @@ mod tests {
     const LABEL_RULES: &str =
         "recall_min = 0.9\nprecision_min = 0.9\nrecall_decrease_max = 0.0\nprecision_decrease_max = 0.0";
 
+    const CLASS_RULES: &str =
+        "class_recall_min = 0.9\nclass_precision_min = 0.9\nclass_recall_decrease_max = 0.0\nclass_precision_decrease_max = 0.0";
+
     /// Failures when clip "busy" is perfect and clip "other" is as given.
     fn label_failures(base: Option<f32>, cand: Option<f32>, other: Option<Labels>) -> Vec<String> {
         let runs = |x| [run("busy", Some(0.0)), run("other", x)];
@@ -601,6 +609,11 @@ mod tests {
         set.add_labels(&dir.0.join("a"), &dir.0.join("b"), &all).unwrap();
         let result = gate(&set, LABEL_RULES);
         let failed = failures(&result);
+        // With one class, the class rules have to agree with the totals.
+        let by_class = gate(&set, CLASS_RULES);
+        let by_class: Vec<_> = failures(&by_class).into_iter().flat_map(|(_, rules)| rules).collect();
+        let expected: Vec<_> = failed.iter().flat_map(|(_, rules)| rules).map(|r| format!("class_{r}")).collect();
+        assert_eq!(by_class, expected);
         assert_eq!(result.passed, failed.is_empty());
         assert!(failed.iter().all(|(clip, _)| *clip == "other"));
         failed.into_iter().flat_map(|(_, rules)| rules).map(str::to_string).collect()
@@ -660,6 +673,21 @@ mod tests {
         }
         assert!(passes(None));
         assert!(!passes(Some(0.0)), "both runs missed what's there");
+    }
+
+    #[test]
+    fn value_rules_skip_a_clip_whose_answers_are_only_numbers() {
+        let runs = || [run("a", None), run("b", None)];
+        let (dir, mut set) = compare(&["a", "b"], &runs(), &runs());
+        let answers = |value: Value| Answers { frames: [(0, serde_json::json!({ "x": value }))].into() };
+        let all = |a: Value, b: Value| BTreeMap::from([("a".to_string(), answers(a)), ("b".to_string(), answers(b))]);
+        let mut failed = |all| {
+            set.add_answers(&dir.0.join("a"), &dir.0.join("b"), &all).unwrap();
+            let result = gate(&set, "answer_value_recall_decrease_max = 0.0");
+            failures(&result).into_iter().map(|(clip, _)| clip.to_string()).collect::<Vec<_>>()
+        };
+        assert!(failed(all(true.into(), 3.into())).is_empty());
+        assert_eq!(failed(all(4.into(), 3.into())), ["a", "b"]);
     }
 
     #[test]

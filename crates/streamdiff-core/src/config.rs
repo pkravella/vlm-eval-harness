@@ -208,6 +208,11 @@ pub struct GateThresholds {
     pub precision_min: Option<f64>,
     pub recall_decrease_max: Option<f64>,
     pub precision_decrease_max: Option<f64>,
+    /// The same four for each labeled class on its own. The worst class decides.
+    pub class_recall_min: Option<f64>,
+    pub class_precision_min: Option<f64>,
+    pub class_recall_decrease_max: Option<f64>,
+    pub class_precision_decrease_max: Option<f64>,
     /// These need labels and confidence scores.
     pub map50_min: Option<f64>,
     pub map50_decrease_max: Option<f64>,
@@ -220,6 +225,10 @@ pub struct GateThresholds {
     /// These two need the right answers. A decrease is in points out of 1.
     pub answer_accuracy_min: Option<f64>,
     pub answer_accuracy_decrease_max: Option<f64>,
+    /// Of the frames where a field should have had a certain value, such as `hazard = true`, the
+    /// share that did. The worst value decides.
+    pub answer_value_recall_min: Option<f64>,
+    pub answer_value_recall_decrease_max: Option<f64>,
     /// Largest share of candidate frames that may fail. Defaults to 0 when any frame failed.
     pub error_rate_max: Option<f64>,
     /// By default the gate fails when the two runs used different videos.
@@ -255,6 +264,9 @@ impl GateThresholds {
             ("map50_95_min", self.map50_95_min, 0.0),
             ("idf1_min", self.idf1_min, 0.0),
             ("answer_accuracy_min", self.answer_accuracy_min, 0.0),
+            ("class_recall_min", self.class_recall_min, 0.0),
+            ("class_precision_min", self.class_precision_min, 0.0),
+            ("answer_value_recall_min", self.answer_value_recall_min, 0.0),
             // A negative decrease asks for an improvement.
             ("recall_decrease_max", self.recall_decrease_max, -1.0),
             ("precision_decrease_max", self.precision_decrease_max, -1.0),
@@ -262,6 +274,9 @@ impl GateThresholds {
             ("map50_95_decrease_max", self.map50_95_decrease_max, -1.0),
             ("idf1_decrease_max", self.idf1_decrease_max, -1.0),
             ("answer_accuracy_decrease_max", self.answer_accuracy_decrease_max, -1.0),
+            ("class_recall_decrease_max", self.class_recall_decrease_max, -1.0),
+            ("class_precision_decrease_max", self.class_precision_decrease_max, -1.0),
+            ("answer_value_recall_decrease_max", self.answer_value_recall_decrease_max, -1.0),
         ] {
             if let Some(v) = value
                 && !(min..=1.0).contains(&v)

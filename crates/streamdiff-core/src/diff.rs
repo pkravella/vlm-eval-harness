@@ -5,7 +5,7 @@ use crate::average_precision::AveragePrecision;
 use crate::clips::{ClipDiff, compute_set_diff};
 use crate::config::{ClockMode, GateThresholds};
 use crate::detection_diff::{DetectedBox, DetectionAgreement, FrameDetections, compare_detections};
-use crate::labels::{Accuracy, FrameSizes, Labels};
+use crate::labels::{Accuracy, ClassAccuracy, FrameSizes, Labels};
 use crate::noise::{self, Noise};
 use crate::redact::hide_passwords;
 use crate::store::open_read_only;
@@ -194,6 +194,8 @@ pub struct GateCheck {
     pub within_noise: bool,
     /// Passed without data, because this clip of a set has nothing in it for the rule to judge.
     pub nothing_to_check: bool,
+    /// For rules that judge classes or answer values one by one, which one `actual` is about.
+    pub worst: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -819,6 +821,58 @@ fn scale_boxes(frames: &mut BTreeMap<i64, FrameDetections>, (sx, sy): (f32, f32)
     }
 }
 
+/// Both runs' score on one class or answer value.
+struct PartScore {
+    name: String,
+    baseline: Option<f64>,
+    candidate: Option<f64>,
+}
+
+fn class_scores(report: &DiffReport, value: fn(&ClassAccuracy) -> Option<f64>) -> Vec<PartScore> {
+    let Some(accuracy) = &report.accuracy else {
+        return Vec::new();
+    };
+    let mut parts: BTreeMap<&str, (u64, [Option<f64>; 2])> = BTreeMap::new();
+    for (i, run) in [&accuracy.baseline, &accuracy.candidate].into_iter().enumerate() {
+        for c in &run.classes {
+            let part = parts.entry(&c.class_name).or_default();
+            part.0 = c.labeled;
+            part.1[i] = value(c);
+        }
+    }
+    parts
+        .into_iter()
+        .map(|(name, (labeled, [baseline, candidate]))| PartScore {
+            name: format!("{name}, {labeled} labeled"),
+            baseline,
+            candidate,
+        })
+        .collect()
+}
+
+fn value_scores(report: &DiffReport) -> Vec<PartScore> {
+    let values = report.answers.iter().flat_map(|a| &a.values);
+    values
+        .map(|v| PartScore {
+            name: format!("{} = {}, {} frames", v.field, v.value, v.frames),
+            baseline: Some(v.baseline),
+            candidate: Some(v.candidate),
+        })
+        .collect()
+}
+
+fn yes_no_check(rule: &str, passed: bool) -> GateCheck {
+    GateCheck {
+        rule: rule.to_string(),
+        limit: 1.0,
+        actual: Some(if passed { 1.0 } else { 0.0 }),
+        passed,
+        within_noise: false,
+        nothing_to_check: false,
+        worst: None,
+    }
+}
+
 /// Fails closed: a rule whose metric is missing fails, and so does a gate with no rules.
 pub fn evaluate_gate(report: &DiffReport, thresholds: &GateThresholds) -> GateResult {
     let base = &report.baseline;
@@ -833,6 +887,7 @@ pub fn evaluate_gate(report: &DiffReport, thresholds: &GateThresholds) -> GateRe
             passed: actual.is_some_and(|a| a <= limit),
             within_noise: false,
             nothing_to_check: false,
+            worst: None,
         })
     };
 
@@ -844,6 +899,7 @@ pub fn evaluate_gate(report: &DiffReport, thresholds: &GateThresholds) -> GateRe
             passed: actual.is_some_and(|a| a >= limit),
             within_noise: false,
             nothing_to_check: false,
+            worst: None,
         })
     };
 
@@ -867,6 +923,10 @@ pub fn evaluate_gate(report: &DiffReport, thresholds: &GateThresholds) -> GateRe
         thresholds.precision_min,
         thresholds.recall_decrease_max,
         thresholds.precision_decrease_max,
+        thresholds.class_recall_min,
+        thresholds.class_precision_min,
+        thresholds.class_recall_decrease_max,
+        thresholds.class_precision_decrease_max,
         thresholds.map50_min,
         thresholds.map50_decrease_max,
         thresholds.map50_95_min,
@@ -876,6 +936,8 @@ pub fn evaluate_gate(report: &DiffReport, thresholds: &GateThresholds) -> GateRe
         thresholds.id_switches_increase_max,
         thresholds.answer_accuracy_min,
         thresholds.answer_accuracy_decrease_max,
+        thresholds.answer_value_recall_min,
+        thresholds.answer_value_recall_decrease_max,
     ]
     .iter()
     .any(Option::is_some);
@@ -906,6 +968,10 @@ pub fn evaluate_gate(report: &DiffReport, thresholds: &GateThresholds) -> GateRe
         thresholds.precision_min,
         thresholds.recall_decrease_max,
         thresholds.precision_decrease_max,
+        thresholds.class_recall_min,
+        thresholds.class_precision_min,
+        thresholds.class_recall_decrease_max,
+        thresholds.class_precision_decrease_max,
         thresholds.map50_min,
         thresholds.map50_decrease_max,
         thresholds.map50_95_min,
@@ -916,8 +982,14 @@ pub fn evaluate_gate(report: &DiffReport, thresholds: &GateThresholds) -> GateRe
     ]
     .iter()
     .any(Option::is_some);
-    let has_answer_rule = thresholds.answer_accuracy_min.is_some()
-        || thresholds.answer_accuracy_decrease_max.is_some();
+    let has_answer_rule = [
+        thresholds.answer_accuracy_min,
+        thresholds.answer_accuracy_decrease_max,
+        thresholds.answer_value_recall_min,
+        thresholds.answer_value_recall_decrease_max,
+    ]
+    .iter()
+    .any(Option::is_some);
     let has_quality_rule = has_label_rule
         || has_answer_rule
         || thresholds.det_agreement_min.is_some()
@@ -937,6 +1009,31 @@ pub fn evaluate_gate(report: &DiffReport, thresholds: &GateThresholds) -> GateRe
         .zip(cand.vlm_cached_token_share)
         .map(|(b, c)| (b - c).abs())
         .filter(|_| has_latency_rule);
+
+    let recalls = class_scores(report, |c| c.recall);
+    let precisions = class_scores(report, |c| c.precision);
+    let values = value_scores(report);
+    // The worst part decides, and the check says which one that is.
+    let worst_at_least = |rule: &str, limit: Option<f64>, parts: &[PartScore]| {
+        let worst = parts
+            .iter()
+            .filter_map(|p| Some((p.candidate?, &p.name)))
+            .min_by(|a, b| a.0.total_cmp(&b.0));
+        let check = at_least(rule, limit, worst.map(|w| w.0))?;
+        Some(GateCheck { worst: worst.map(|w| w.1.clone()), ..check })
+    };
+    let worst_decrease = |rule: &str, limit: Option<f64>, parts: &[PartScore]| {
+        // No precision means no detections, so none were wrong. That way, a class that only the
+        // candidate invents counts as a decrease.
+        let score = |value: Option<f64>| value.unwrap_or(1.0);
+        let worst = parts
+            .iter()
+            .filter(|p| p.baseline.is_some() || p.candidate.is_some())
+            .map(|p| (score(p.baseline) - score(p.candidate), &p.name))
+            .reduce(|a, b| if b.0 > a.0 { b } else { a });
+        let check = at_most(rule, limit, worst.map(|w| w.0))?;
+        Some(GateCheck { worst: worst.map(|w| w.1.clone()), ..check })
+    };
 
     let mut checks: Vec<GateCheck> = [
         at_most(
@@ -994,6 +1091,10 @@ pub fn evaluate_gate(report: &DiffReport, thresholds: &GateThresholds) -> GateRe
             thresholds.precision_decrease_max,
             precision.0.zip(precision.1).map(|(b, c)| b - c),
         ),
+        worst_at_least("class_recall_min", thresholds.class_recall_min, &recalls),
+        worst_at_least("class_precision_min", thresholds.class_precision_min, &precisions),
+        worst_decrease("class_recall_decrease_max", thresholds.class_recall_decrease_max, &recalls),
+        worst_decrease("class_precision_decrease_max", thresholds.class_precision_decrease_max, &precisions),
         at_least("map50_min", thresholds.map50_min, ap(|a| &a.candidate, |a| a.map50)),
         at_most("map50_decrease_max", thresholds.map50_decrease_max, ap_decrease(|a| a.map50)),
         at_least("map50_95_min", thresholds.map50_95_min, ap(|a| &a.candidate, |a| a.map50_95)),
@@ -1015,6 +1116,8 @@ pub fn evaluate_gate(report: &DiffReport, thresholds: &GateThresholds) -> GateRe
             thresholds.answer_accuracy_decrease_max,
             answer_accuracy.0.zip(answer_accuracy.1).map(|(b, c)| b - c),
         ),
+        worst_at_least("answer_value_recall_min", thresholds.answer_value_recall_min, &values),
+        worst_decrease("answer_value_recall_decrease_max", thresholds.answer_value_recall_decrease_max, &values),
         at_most(
             "error_rate_max",
             error_limit,
@@ -1051,62 +1154,27 @@ pub fn evaluate_gate(report: &DiffReport, thresholds: &GateThresholds) -> GateRe
         ("same_score_cutoffs", same_cutoffs.filter(|_| has_ap_decrease_rule)),
     ] {
         if let Some(passed) = passed {
-            checks.push(GateCheck {
-                rule: rule.to_string(),
-                limit: 1.0,
-                actual: Some(if passed { 1.0 } else { 0.0 }),
-                passed,
-                within_noise: false,
-                nothing_to_check: false,
-            });
+            checks.push(yes_no_check(rule, passed));
         }
     }
 
     let complete = base.complete != Some(false) && cand.complete != Some(false);
-    checks.push(GateCheck {
-        rule: "complete_runs".to_string(),
-        limit: 1.0,
-        actual: Some(if complete { 1.0 } else { 0.0 }),
-        passed: complete,
-        within_noise: false,
-        nothing_to_check: false,
-    });
+    checks.push(yes_no_check("complete_runs", complete));
     // A debug build slows down every frame. Older files don't say which build they used.
     if let (true, Some(b), Some(c)) = (has_latency_rule, &base.build_profile, &cand.build_profile) {
-        checks.push(GateCheck {
-            rule: "same_build".to_string(),
-            limit: 1.0,
-            actual: Some(if b == c { 1.0 } else { 0.0 }),
-            passed: b == c,
-            within_noise: false,
-            nothing_to_check: false,
-        });
+        checks.push(yes_no_check("same_build", b == c));
     }
     for (rule, allowed, same) in [
         ("same_runtime", thresholds.allow_runtime_mismatch, base.runtime == cand.runtime),
         ("same_hardware", thresholds.allow_hardware_mismatch, base.hardware_info == cand.hardware_info),
     ] {
         if has_latency_rule && !allowed {
-            checks.push(GateCheck {
-                rule: rule.to_string(),
-                limit: 1.0,
-                actual: Some(if same { 1.0 } else { 0.0 }),
-                passed: same,
-                within_noise: false,
-                nothing_to_check: false,
-            });
+            checks.push(yes_no_check(rule, same));
         }
     }
     // Realtime latency includes time spent waiting for the model, and only realtime runs drop frames.
     let same_clock = base.clock_mode == cand.clock_mode;
-    checks.push(GateCheck {
-        rule: "same_clock_mode".to_string(),
-        limit: 1.0,
-        actual: Some(if same_clock { 1.0 } else { 0.0 }),
-        passed: same_clock,
-        within_noise: false,
-        nothing_to_check: false,
-    });
+    checks.push(yes_no_check("same_clock_mode", same_clock));
     // In realtime the deadline also decides which frames are dropped, which affects every metric.
     let realtime = ClockMode::Realtime.as_str();
     if thresholds.deadline_miss_rate_max.is_some()
@@ -1114,37 +1182,16 @@ pub fn evaluate_gate(report: &DiffReport, thresholds: &GateThresholds) -> GateRe
         || cand.clock_mode == realtime
     {
         let same = base.deadline_ms == cand.deadline_ms;
-        checks.push(GateCheck {
-            rule: "same_deadline".to_string(),
-            limit: 1.0,
-            actual: Some(if same { 1.0 } else { 0.0 }),
-            passed: same,
-            within_noise: false,
-            nothing_to_check: false,
-        });
+        checks.push(yes_no_check("same_deadline", same));
     }
     if !thresholds.allow_video_mismatch {
         let same = base.video_sha256 == cand.video_sha256;
-        checks.push(GateCheck {
-            rule: "same_video".to_string(),
-            limit: 1.0,
-            actual: Some(if same { 1.0 } else { 0.0 }),
-            passed: same,
-            within_noise: false,
-            nothing_to_check: false,
-        });
+        checks.push(yes_no_check("same_video", same));
     }
 
     if !thresholds.allow_video_mismatch && !thresholds.allow_frame_mismatch {
         let same = report.frames_mismatched == 0;
-        checks.push(GateCheck {
-            rule: "same_frames".to_string(),
-            limit: 1.0,
-            actual: Some(if same { 1.0 } else { 0.0 }),
-            passed: same,
-            within_noise: false,
-            nothing_to_check: false,
-        });
+        checks.push(yes_no_check("same_frames", same));
     }
 
     let passed = has_rules && checks.iter().all(|c| c.passed);
@@ -2070,7 +2117,9 @@ mod tests {
         // Frame 0 was dropped, and the candidate processed frame 1 without answering.
         let scored = report.answers.as_ref().unwrap();
         assert_eq!((scored.frames_scored, scored.candidate), (2, Some(0.5)));
-        assert_eq!(failed_check(&report, "answer_accuracy_min = 0.5"), ["compared_frames_min"]);
+        for rule in ["answer_accuracy_min = 0.5", "answer_value_recall_min = 0.5"] {
+            assert_eq!(failed_check(&report, rule), ["compared_frames_min"]);
+        }
     }
 
     #[test]
@@ -2245,6 +2294,10 @@ mod tests {
             "precision_min = 0.0",
             "recall_decrease_max = 1.0",
             "precision_decrease_max = 1.0",
+            "class_recall_min = 0.0",
+            "class_precision_min = 0.0",
+            "class_recall_decrease_max = 1.0",
+            "class_precision_decrease_max = 1.0",
             "track_frag_rate_increase = 100.0",
         ] {
             assert_eq!(failed_check(&report, rule), ["compared_frames_min"], "{rule}");
@@ -2617,6 +2670,92 @@ mod tests {
             assert!(gate(&report, &format!("{rule} = 0.5")));
             assert_eq!(failed_check(&report, &format!("{rule} = 0.1")), [rule]);
         }
+    }
+
+    /// Cars on ten frames, and people on the first two.
+    fn car_and_person_labels() -> Labels {
+        let mut labels = person_labels(&[0.0; 10]);
+        for (idx, frame) in &mut labels.frames {
+            let mut person = frame.boxes[0].clone();
+            frame.boxes[0].class_name = "car".to_string();
+            if *idx < 2 {
+                person.xyxy = [200.0, 0.0, 280.0, 80.0];
+                frame.boxes.push(person);
+            }
+        }
+        labels.classes.insert("car".to_string());
+        labels
+    }
+
+    #[test]
+    fn class_rules_catch_a_rare_class_that_the_totals_hide() {
+        let run = |people: &[f32]| {
+            let db = TempDb::with_boxes("car", &[0.0; 10]);
+            db.add_boxes("person", people);
+            db
+        };
+        let labels = car_and_person_labels();
+        // Misses one of the two people, out of twelve objects.
+        let report = diff_labeled(&run(&[100.0; 2]), &run(&[100.0]), &labels);
+        assert!(gate(&report, "recall_min = 0.9\nrecall_decrease_max = 0.1"));
+        assert!(gate(&report, "class_recall_min = 0.5\nclass_recall_decrease_max = 0.5"));
+        for rule in ["class_recall_min = 0.6", "class_recall_decrease_max = 0.4"] {
+            assert_eq!(failed_check(&report, rule), [rule.split(' ').next().unwrap()]);
+        }
+        let result = evaluate_gate(&report, &toml::from_str("class_recall_min = 0.6").unwrap());
+        let check = result.checks.iter().find(|c| c.rule == "class_recall_min").unwrap();
+        assert_eq!((check.actual, check.worst.as_deref()), (Some(0.5), Some("person, 2 labeled")));
+
+        // One of its three people isn't there.
+        let report = diff_labeled(&run(&[100.0; 2]), &run(&[100.0; 4]), &labels);
+        assert!(gate(&report, "precision_min = 0.8\nclass_precision_min = 0.5\nclass_precision_decrease_max = 0.5"));
+        for rule in ["class_precision_min = 0.6", "class_precision_decrease_max = 0.4"] {
+            assert_eq!(failed_check(&report, rule), [rule.split(' ').next().unwrap()]);
+        }
+    }
+
+    #[test]
+    fn a_class_only_the_candidate_invents_is_a_precision_decrease() {
+        // Nobody is labeled, and the baseline rightly finds nobody.
+        let mut labels = person_labels(&[0.0; 10]);
+        labels.frames.values_mut().for_each(|f| f.boxes[0].class_name = "car".to_string());
+        labels.classes.insert("car".to_string());
+        let (good, bad) = (TempDb::with_boxes("car", &[0.0; 10]), TempDb::with_boxes("car", &[0.0; 10]));
+        bad.add_boxes("person", &[100.0]);
+        let report = diff_labeled(&good, &bad, &labels);
+        let rule = "class_precision_decrease_max = 0.5";
+        assert_eq!(failed_check(&report, rule), ["class_precision_decrease_max"]);
+        assert!(gate(&diff_labeled(&bad, &good, &labels), rule));
+        assert!(gate(&report, "class_recall_min = 1.0"), "a class without labels has no recall");
+    }
+
+    #[test]
+    fn value_rules_catch_a_rare_answer_that_accuracy_hides() {
+        let reply = |hazard: bool| format!(r#"{{"hazard": {hazard}, "count": 1}}"#);
+        let (yes, no) = (reply(true), reply(false));
+        let right: Vec<&str> = (0..10).map(|i| if i < 2 { yes.as_str() } else { no.as_str() }).collect();
+        let want: Vec<_> = right.iter().enumerate().map(|(i, r)| (i as i64, serde_json::from_str(r).unwrap())).collect();
+        let score = |cand: &[&str]| {
+            let (a, b) = vlm_runs(&right, cand);
+            let mut report = compute_diff(&a.0, &b.0, 1000.0, &VlmMatch::default(), &[]).unwrap();
+            report.add_answers(&a.0, &b.0, &answers(&want)).unwrap();
+            report
+        };
+        // Never says there's a hazard, or always does.
+        for (cand, worst) in [(&no, "hazard = true, 2 frames"), (&yes, "hazard = false, 8 frames")] {
+            let report = score(&[cand.as_str(); 10]);
+            for rule in ["answer_value_recall_min = 0.1", "answer_value_recall_decrease_max = 0.9"] {
+                let name = rule.split(' ').next().unwrap();
+                assert_eq!(failed_check(&report, rule), [name]);
+                let result = evaluate_gate(&report, &toml::from_str(rule).unwrap());
+                let check = result.checks.iter().find(|c| c.rule == name).unwrap();
+                assert_eq!(check.worst.as_deref(), Some(worst));
+            }
+        }
+        assert!(gate(&score(&[no.as_str(); 10]), "answer_accuracy_min = 0.9"));
+        assert!(gate(&score(&right), "answer_value_recall_min = 1.0\nanswer_value_recall_decrease_max = 0.0"));
+        // Without expected answers there's nothing to go by.
+        assert!(!gate(&diff_runs("video", &[&yes], &[&yes], &[]), "answer_value_recall_min = 0.0"));
     }
 
     #[test]
