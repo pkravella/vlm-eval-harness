@@ -299,7 +299,7 @@ mod tests {
             &[
                 "| `answer_accuracy_min` | 1.000 | 0.800 | 0.500 | 0 -> 10 of 50 | -20.0 points (",
                 " to +0.0) | PASS |",
-                "| `answer_value_recall_decrease_max` | - | 0.200 | 0.100 | 0 -> 10 of 50 |",
+                "| `answer_value_recall_decrease_max` | 1.000 | 0.200 | 0.100 | 0 -> 10 of 50 |",
                 "**FAIL**, worst: `car = true, 50 frames` |",
                 "Too close to call: with other clips like these, answer_value_recall_decrease_max could",
                 // It has no rules, so it didn't really pass.

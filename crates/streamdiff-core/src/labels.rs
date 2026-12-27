@@ -323,9 +323,29 @@ struct CocoAnnotation {
     bbox: [f32; 4],
     #[serde(default)]
     iscrowd: u8,
+    /// Non-standard flag (e.g. KITTI DontCare or unscored regions): matches any class and counts
+    /// neither as missed nor extra. Accepts `0`/`1` or `false`/`true`.
+    #[serde(default, deserialize_with = "flag_bool")]
+    ignore: bool,
     /// Not part of COCO itself, but common in its video versions. Can be text.
     #[serde(alias = "instance_id")]
     track_id: Option<Value>,
+}
+
+fn flag_bool<'de, D>(deserializer: D) -> Result<bool, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Flag {
+        Bool(bool),
+        Int(i64),
+    }
+    match Flag::deserialize(deserializer)? {
+        Flag::Bool(b) => Ok(b),
+        Flag::Int(n) => Ok(n != 0),
+    }
 }
 
 #[derive(Deserialize)]
@@ -382,7 +402,13 @@ fn parse_coco(text: &str, start: Option<i64>) -> Result<Labels> {
         labels.frames.entry(*idx).or_default().boxes.push(LabelBox {
             class_name: class_name.to_string(),
             xyxy: [x, y, x + w, y + h],
-            ignore: if a.iscrowd != 0 { Ignore::Crowd } else { Ignore::No },
+            ignore: if a.ignore {
+                Ignore::Object
+            } else if a.iscrowd != 0 {
+                Ignore::Crowd
+            } else {
+                Ignore::No
+            },
             track_id: a.track_id.as_ref().map(|id| {
                 let next = tracks.len() as i64;
                 *tracks.entry(id.to_string()).or_insert(next)
@@ -478,7 +504,9 @@ mod tests {
                    {"id": 8, "file_name": "b.jpg", "frame_id": 3, "width": 200, "height": 100}],
         "categories": [{"id": 1, "name": "person"}, {"id": 5, "name": "dog"}],
         "annotations": [{"image_id": 7, "category_id": 1, "bbox": [10, 20, 30, 40]},
-                        {"image_id": 7, "category_id": 5, "bbox": [0, 0, 9, 9], "iscrowd": 1}]}"#;
+                        {"image_id": 7, "category_id": 5, "bbox": [0, 0, 9, 9], "iscrowd": 1},
+                        {"image_id": 7, "category_id": 5, "bbox": [50, 10, 10, 10], "ignore": 1},
+                        {"image_id": 7, "category_id": 1, "bbox": [70, 10, 10, 10], "ignore": true}]}"#;
 
     #[test]
     fn coco_labels() {
@@ -490,7 +518,9 @@ mod tests {
             l.frames[&2].boxes,
             [
                 label("person", [10.0, 20.0, 40.0, 60.0], Ignore::No),
-                label("dog", [0.0, 0.0, 9.0, 9.0], Ignore::Crowd)
+                label("dog", [0.0, 0.0, 9.0, 9.0], Ignore::Crowd),
+                label("dog", [50.0, 10.0, 60.0, 20.0], Ignore::Object),
+                label("person", [70.0, 10.0, 80.0, 20.0], Ignore::Object),
             ]
         );
         assert!(l.frames[&3].boxes.is_empty());
