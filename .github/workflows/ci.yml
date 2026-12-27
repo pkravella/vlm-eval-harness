@@ -68,6 +68,15 @@ jobs:
           code=0
           $bin gate baseline.duckdb stale.duckdb --rules ci-gate.toml || code=$?
           test "$code" -eq 2
+      - name: The example gate must fail a model that finds nothing
+        run: |
+          bin=target/debug/streamdiff
+          sed 's/^detections_per_frame = .*/detections_per_frame = 0/' examples/eval.toml > blind.toml
+          $bin run --config blind.toml --video sample.mp4 --out blind.duckdb
+          code=0
+          $bin gate baseline.duckdb blind.duckdb --rules examples/gate.toml --format json > blind.json || code=$?
+          test "$code" -eq 1
+          jq -e '.gate.checks[] | select(.rule == "det_agreement_min") | .passed == false' blind.json
       - name: The gate must fail a model that can't keep up
         run: |
           bin=target/debug/streamdiff

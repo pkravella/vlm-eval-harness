@@ -234,6 +234,8 @@ pub struct GateCheck {
 #[derive(Debug, Clone, Serialize)]
 pub struct GateResult {
     pub passed: bool,
+    /// Whether any rule judges the results themselves, rather than only speed, drops and errors.
+    pub quality_checked: bool,
     pub checks: Vec<GateCheck>,
 }
 
@@ -1454,7 +1456,7 @@ pub fn evaluate_gate(report: &DiffReport, thresholds: &GateThresholds) -> GateRe
     }
 
     let passed = has_rules && checks.iter().all(|c| c.passed);
-    GateResult { passed, checks }
+    GateResult { passed, quality_checked: has_quality_rule, checks }
 }
 
 /// Stats of the latest run, with latency, drops and errors combined over all of `run_ids`.
@@ -3546,6 +3548,18 @@ mod tests {
         assert!(!gate(&report, "vlm_ttft_p95_ms_max = 800.0"));
         assert!(!gate(&report, "vlm_event_agreement_min = 0.8"));
         assert!(!gate(&report, "track_frag_rate_increase = 0.1"));
+    }
+
+    #[test]
+    fn the_gate_says_whether_any_rule_judges_quality() {
+        let report = diff_runs("video", &["clear"], &["clear"], &[]);
+        let checked = |rules: &str| evaluate_gate(&report, &toml::from_str(rules).unwrap()).quality_checked;
+        assert!(!checked(""));
+        // These settings only support other rules, so they don't judge anything themselves.
+        assert!(!checked("latency_p95_pct_increase = 15.0\ndrop_rate_max = 0.1\nerror_rate_max = 0.1\ncompared_frames_min = 0.9\nscored_frames_min = 5"));
+        for rule in ["det_agreement_min = 0.9", "class_recall_min = 0.5", "answer_accuracy_min = 0.9", "vlm_event_agreement_min = 0.9"] {
+            assert!(checked(rule), "{rule}");
+        }
     }
 
     #[test]
