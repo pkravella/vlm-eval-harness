@@ -6,6 +6,7 @@ pub mod config;
 pub mod detection_diff;
 pub mod diff;
 pub mod engine;
+mod hardware;
 pub mod labels;
 pub mod noise;
 pub mod overall;

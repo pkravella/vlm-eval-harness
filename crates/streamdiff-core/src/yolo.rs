@@ -7,6 +7,7 @@ use ort::environment::Environment;
 use ort::session::Session;
 use ort::session::builder::SessionBuilder;
 use ort::value::Tensor;
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 use std::sync::Mutex;
@@ -55,7 +56,8 @@ pub struct OnnxYoloRunner {
     session: Session,
     input_name: String,
     opts: OnnxYoloOptions,
-    labels: Vec<String>,
+    /// By class number, from the labels file or else the ONNX file.
+    class_names: BTreeMap<i32, String>,
     /// How many classes the model has, if the ONNX file or the labels file says.
     class_count: Option<usize>,
     tracker: Option<ByteTracker>,
@@ -73,7 +75,7 @@ impl OnnxYoloRunner {
 
         let labels = match &opts.labels_path {
             Some(path) => load_labels(Path::new(path))?,
-            None => Vec::new(),
+            None => BTreeMap::new(),
         };
 
         let (accelerator, runtime_label) = accelerator();
@@ -97,12 +99,13 @@ impl OnnxYoloRunner {
                 opts.model_path
             );
         }
-        let class_count = metadata
+        let own_names = metadata
             .custom("names")
-            .map(|names| count_names(&names))
-            .or(Some(labels.len()))
-            .filter(|n| *n > 0);
+            .map(|names| parse_names(&names))
+            .unwrap_or_default();
         drop(metadata);
+        let class_count = [own_names.len(), labels.len()].into_iter().find(|n| *n > 0);
+        let class_names = if labels.is_empty() { own_names } else { labels };
 
         let tracker = opts
             .enable_tracking
@@ -112,7 +115,7 @@ impl OnnxYoloRunner {
             session,
             input_name,
             opts,
-            labels,
+            class_names,
             class_count,
             tracker,
             runtime_label,
@@ -120,12 +123,10 @@ impl OnnxYoloRunner {
     }
 
     fn class_name(&self, class_id: i32) -> String {
-        if class_id >= 0
-            && let Some(label) = self.labels.get(class_id as usize)
-        {
-            return label.clone();
+        match self.class_names.get(&class_id) {
+            Some(name) => name.clone(),
+            None => format!("class_{class_id}"),
         }
-        format!("class_{class_id}")
     }
 }
 
@@ -243,7 +244,7 @@ fn session_builder(accelerator: Option<Accelerator>) -> Result<SessionBuilder> {
     Ok(builder)
 }
 
-fn load_labels(path: &Path) -> Result<Vec<String>> {
+fn load_labels(path: &Path) -> Result<BTreeMap<i32, String>> {
     let raw = fs::read_to_string(path)
         .with_context(|| format!("failed to read labels file {}", path.display()))?;
     Ok(raw
@@ -251,6 +252,8 @@ fn load_labels(path: &Path) -> Result<Vec<String>> {
         .map(str::trim)
         .filter(|l| !l.is_empty())
         .map(ToOwned::to_owned)
+        .zip(0..)
+        .map(|(name, id)| (id, name))
         .collect())
 }
 
@@ -331,26 +334,40 @@ pub struct DecodedBox {
     pub class_id: i32,
 }
 
-/// Counts the class names in ONNX metadata, which holds a Python dict or list, such as
-/// `{0: 'person', 1: "driver's seat"}`.
-fn count_names(names: &str) -> usize {
-    let mut count = 0;
+/// Reads the class names in ONNX metadata, by class number. It holds a Python dict or list, such as
+/// `{0: 'person', 1: "driver's seat"}`, or the same as JSON.
+fn parse_names(names: &str) -> BTreeMap<i32, String> {
+    let mut out = BTreeMap::new();
+    let mut key: Option<String> = None;
+    let mut current: Option<String> = None;
     let mut quote = None;
     let mut chars = names.chars();
     while let Some(c) = chars.next() {
-        match quote {
-            Some(_) if c == '\\' => {
-                chars.next();
-            }
-            Some(q) if c == q => quote = None,
-            None if c == '\'' || c == '"' => {
+        match (quote, c) {
+            (Some(_), '\\') => current.get_or_insert_default().extend(chars.next()),
+            (Some(q), c) if c == q => quote = None,
+            (Some(_), c) => current.get_or_insert_default().push(c),
+            (None, '\'' | '"') => {
                 quote = Some(c);
-                count += 1;
+                current = Some(String::new());
             }
+            (None, ':') => key = current.take(),
+            (None, ',' | '}' | ']') => {
+                let (key, Some(value)) = (key.take(), current.take()) else {
+                    continue;
+                };
+                match key.map(|k| (k.parse(), k)) {
+                    None => out.insert(out.len() as i32, value),
+                    Some((Ok(id), _)) => out.insert(id, value),
+                    // Some exporters write `{"person": 0}`.
+                    Some((Err(_), name)) => value.parse().ok().and_then(|id| out.insert(id, name)),
+                };
+            }
+            (None, c) if c.is_alphanumeric() => current.get_or_insert_default().push(c),
             _ => {}
         }
     }
-    count
+    out
 }
 
 /// Rejects outputs that `decode_yolo_output` would misread, since those give plausible but wrong
@@ -616,11 +633,38 @@ mod tests {
     }
 
     #[test]
-    fn counts_class_names_in_metadata() {
-        assert_eq!(count_names("{0: 'person', 1: 'traffic light'}"), 2);
-        assert_eq!(count_names(r#"{0: "driver's seat", 1: 'a\'b, "c"'}"#), 2);
-        assert_eq!(count_names("['person', 'car', 'dog']"), 3);
-        assert_eq!(count_names("{}"), 0);
+    fn reads_class_names_from_metadata() {
+        let names = |text| parse_names(text).into_iter().collect::<Vec<_>>();
+        let expected = |names: &[(i32, &str)]| {
+            names
+                .iter()
+                .map(|(id, name)| (*id, name.to_string()))
+                .collect::<Vec<_>>()
+        };
+        for (text, classes) in [
+            (
+                "{0: 'person', 1: 'traffic light'}",
+                &[(0, "person"), (1, "traffic light")][..],
+            ),
+            (
+                r#"{0: "driver's seat", 1: 'a\'b, "c": {2}'}"#,
+                &[(0, "driver's seat"), (1, r#"a'b, "c": {2}"#)],
+            ),
+            ("['person', 'car']", &[(0, "person"), (1, "car")]),
+            // The numbers count, not the order.
+            ("{2: 'car', 0: 'person'}", &[(0, "person"), (2, "car")]),
+            // JSON has to quote its keys, which aren't names.
+            (
+                r#"{"0": "person", "1": "car"}"#,
+                &[(0, "person"), (1, "car")],
+            ),
+            // Some exporters write it the other way around.
+            (r#"{"car": 1, "person": 0}"#, &[(0, "person"), (1, "car")]),
+            ("{0: 'été'}", &[(0, "été")]),
+            ("{}", &[]),
+        ] {
+            assert_eq!(names(text), expected(classes), "{text}");
+        }
     }
 
     #[test]

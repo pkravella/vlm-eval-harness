@@ -41,7 +41,8 @@ The tests don't need a model, GPU or network access. To try the whole pipeline w
 | `crates/streamdiff-core/src/tracking.rs` | IDF1 and ID switches |
 | `crates/streamdiff-core/src/answers.rs` | VLM answer matching and expected-answer scoring |
 | `crates/streamdiff-core/src/noise.rs` | Welch's t-test on log latency across repeated runs |
-| `crates/streamdiff-core/src/redact.rs` | Password redaction for URLs and errors |
+| `crates/streamdiff-core/src/redact.rs` | Hides logins and secrets in URLs and errors |
+| `crates/streamdiff-core/src/hardware.rs` | Names the CPU and GPU a run was recorded on |
 
 To add a runner, implement `Runner`, add a variant to `RunnerConfig` in `config.rs`, and build it in `build_runner`.
 
