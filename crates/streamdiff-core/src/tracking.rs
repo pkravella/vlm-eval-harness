@@ -29,7 +29,8 @@ pub struct IdSwitch {
     pub to: i64,
 }
 
-/// `None` if the run has no track IDs, or the labels don't give each object in a frame its own.
+/// `None` if the run has no track IDs, the labels don't give each object in a frame its own, or the
+/// run gives several the same one.
 /// Both maps must cover the same frames. Detections without a track ID are left out.
 pub(crate) fn score_tracks(
     truth: &BTreeMap<i64, FrameDetections>,
@@ -38,6 +39,13 @@ pub(crate) fn score_tracks(
     for frame in truth.values() {
         let mut ids = BTreeSet::new();
         if !frame.boxes.iter().all(|b| b.track_id.is_some() && ids.insert((&b.class_name, b.track_id))) {
+            return None;
+        }
+    }
+    // Newly recorded runs can't have these, but older files might.
+    for frame in found.values() {
+        let mut ids = BTreeSet::new();
+        if !frame.boxes.iter().filter(|b| b.track_id.is_some()).all(|b| ids.insert((&b.class_name, b.track_id))) {
             return None;
         }
     }
@@ -297,6 +305,7 @@ mod tests {
         assert!(score_tracks(&truth, &frames(&[ONE, ONE])).is_none());
         let repeated: &[(i64, f32)] = &[(1, 0.0), (1, 50.0)];
         assert!(score_tracks(&frames(&[repeated]), &frames(&[ONE])).is_none());
+        assert!(score_tracks(&frames(&[ONE]), &frames(&[repeated])).is_none(), "the run repeats an ID");
     }
 
     #[test]

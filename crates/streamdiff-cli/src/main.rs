@@ -8,7 +8,7 @@ use streamdiff_core::{
     Accuracy, AccuracyReport, AnswerReport, Answers, BUILD_PROFILE, Clip, DiffReport, EvalConfig, GateCheck, GateConfig, IdSwitch,
     Labels, MIN_CLIPS_FOR_RANGE, MIN_RUNS, MetricDelta, Noise, OverallCheck, QueryTable, RunStats, RunSummary, SetDiff, SetGate, SetValueRecall, SetupChange,
     TOOL_VERSION, Tally, ValueRecall, VlmMatch, WrongAnswer, compute_set_diff, evaluate_set_gate, hide_passwords, load_clip_answers,
-    load_clip_labels, mark_starting, run_eval, run_query,
+    load_clip_labels, mark_starting, run_eval, run_query, run_query_rounded,
 };
 
 #[derive(Parser)]
@@ -362,10 +362,9 @@ fn real_main() -> Result<ExitCode> {
             }
         }
         Commands::Query { db, sql, format } => {
-            let table = run_query(&db, &sql)?;
             match format {
-                QueryFormat::Table => print_query_table(&table),
-                QueryFormat::Json => println!("{}", serde_json::to_string_pretty(&table)?),
+                QueryFormat::Table => print_query_table(&run_query_rounded(&db, &sql, 4)?),
+                QueryFormat::Json => println!("{}", serde_json::to_string_pretty(&run_query(&db, &sql)?)?),
             }
             Ok(ExitCode::SUCCESS)
         }
@@ -626,7 +625,7 @@ fn check_notes(checks: &[GateCheck], report: &DiffReport, quality_checked: bool)
         && checks.iter().any(|c| c.rule.starts_with("id") && c.actual.is_none() && !c.passed)
     {
         notes.push(
-            "Tracking rules need a track_id on the runs' detections, and labels that give every object in a frame its own ID.".to_string()
+            "Tracking rules need a track_id on the runs' detections, used only once per class in a frame, and labels that give every object in a frame its own ID.".to_string()
         );
     }
     for what in ["runtime", "hardware"] {

@@ -60,7 +60,7 @@ cargo run --release -- diff baseline.duckdb candidate.duckdb --ignore-vlm-field 
 # Only compare the classes you care about (repeatable, also works with gate)
 cargo run --release -- diff baseline.duckdb candidate.duckdb --det-class person --det-class car
 
-# Run ad-hoc SQL against any run file (read-only)
+# Run ad-hoc SQL against any run file (read-only). --format json keeps every digit; the table rounds to 4 decimals.
 cargo run --release -- query candidate.duckdb "SELECT COUNT(*), AVG(latency_ms) FROM frame_events"
 ```
 
@@ -279,7 +279,7 @@ The program writes one line of JSON to stdout for each frame, in order:
 {"frame_idx": 0, "detections": [{"class_name": "person", "box": [10, 20, 110, 220], "score": 0.9, "track_id": 1}]}
 ```
 
-- `box` is `[x1, y1, x2, y2]` in pixels. `score`, `class_id` and `track_id` are optional, but the tracking metrics need `track_id`.
+- `box` is `[x1, y1, x2, y2]` in pixels. `score`, `class_id` and `track_id` are optional, but the tracking metrics need `track_id`. Using one `track_id` for two objects of the same class in a frame stops the run.
 - For a VLM, send `text` instead of or as well as `detections`, plus `ttft_ms` and `tokens_out` if you have them. JSON inside `text` is compared field by field.
 - `"skipped": true` means the model didn't run on that frame. `"error": "..."` records a failed frame and continues.
 - Print logs to stderr. Anything else on stdout stops the run, and so does a crash or a reply that takes longer than `timeout_secs`.
