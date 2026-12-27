@@ -26,8 +26,7 @@ Implemented:
 - `stub` runner for zero-dependency smoke tests and CI checks
 
 Next up:
-- RTSP live tests + Mac/Ubuntu performance benchmarks (CPU vs CoreML vs CUDA)
-- Sample GitHub Action workflow posting `streamdiff gate --format markdown` on PRs
+- RTSP live tests + CUDA / Windows benchmarks
 
 ## Requirements
 
@@ -68,7 +67,7 @@ cargo run --release -- query candidate.duckdb "SELECT COUNT(*), AVG(latency_ms) 
 
 - `det_agreement` matches objects on each frame by class name and box overlap (IoU >= 0.5), allowing for runs that resized their frames differently. It's the share of all objects either run found that both found. "Missed" means only the baseline found it, "extra" means only the candidate did. `--det-class` limits this score, its breakdown and the worst frames, but not other metrics such as `detections_total`.
 - `box_iou_jitter` measures how far each tracked box lands from where its last two frames predict, so steady motion doesn't count.
-- Each run records its config, the streamdiff version, commit and build type, and a hash of the ONNX model file. `diff` lists what differs between the two runs. Passwords in URLs are hidden there and in error messages, but the run file keeps the whole config, so don't put secrets in it. Use `api_key_env` for API keys.
+- Each run records its config, the streamdiff version, commit and build type, and a hash of the ONNX model file. `diff` lists what differs between the two runs. Passwords in URLs are hidden in saved runs, reports and error messages, though you should still avoid putting secrets in config files. Use `api_key_env` for API keys.
 - Use release builds (`--release`). Debug builds can make a model look twice as slow, so `diff` warns if the two runs used different builds, and `gate` fails if you set a latency rule.
 - Latency rules fail if the runs used different runtimes (such as CPU and CoreML) or different hardware. If that's what you're testing, set `allow_runtime_mismatch = true` or `allow_hardware_mismatch = true`. Hardware is only recorded as OS and CPU type, so two different Macs look the same.
 - `track_frag_rate_increase` only counts tracks of 5 frames or fewer, so it misses an object whose ID changes less often than that. If you have labels with track IDs, use [the tracking rules](#scoring-tracking) instead. If not, check `unique_tracks` and `mean_track_len_frames` in `diff` too.
@@ -76,7 +75,7 @@ cargo run --release -- query candidate.duckdb "SELECT COUNT(*), AVG(latency_ms) 
 - The gate fails if a rule has no data to check, if no rules are set, or if the runs used different videos (override with `allow_video_mismatch = true`).
 - If no rule judges the model's output, only things like speed, drops or errors, the gate says that quality wasn't checked. It can still pass. In `--format json`, `quality_checked` is `false`.
 - For rules that judge a score, the gate shows the baseline's score too, and says if the baseline would fail as well. Built-in checks that passed are only counted. `--format json` lists them all.
-- In GitHub Actions, `gate ... --format markdown >> "$GITHUB_STEP_SUMMARY"` puts the report on the job's page. It covers the warnings, what changed in the setup, every rule and, for a set of clips, each clip that failed. The exit code is the same as for the other formats.
+- In GitHub Actions, `gate ... --format markdown >> "$GITHUB_STEP_SUMMARY"` puts the report on the job's page. It covers the warnings, what changed in the setup, every rule and, for a set of clips, each clip that failed. The exit code is the same as for the other formats. See [`examples/gate_workflow.yml`](examples/gate_workflow.yml) for a PR workflow using a prebuilt release binary.
 - It also fails if the same recorded run is in both files, or if runs labeled as different models used the same model file. If you only changed the settings, set `allow_same_model_file = true`. This is only known for `onnx_yolo`, since streamdiff doesn't see the model file of a VLM server or your own program.
 - It also fails if the runs covered different frames, for example because `max_frames`, `warmup_frames` or the sampling rate changed (override with `allow_frame_mismatch = true`). Dropped and failed frames don't count here, since they have their own rules.
 - If `run` fails before it processes any frames, `diff` and `gate` refuse to use older results in its output file until a run into that file starts. A failed `run --append` leaves them as they were.
@@ -179,7 +178,7 @@ cargo run --release -- diff baseline.duckdb candidate.duckdb --labels gt.txt
 - Only labeled classes and labeled frames that both runs processed are scored. In MOT files, a frame without rows between the first and last labeled frames counts as empty.
 - If the labels and the model use different names, map them: `--label-class pedestrian=person`.
 - MOT frames count from 1 and COCO `frame_id` from 0. Use `--labels-start` if yours differ. COCO files without `frame_id` need it, and take frame numbers from file names.
-- MOT rows flagged 0, MOT distractor classes and COCO `iscrowd` areas count neither for nor against a model. An `iscrowd` area only covers detections of its own class.
+- MOT rows flagged 0, MOT distractor classes, COCO `ignore` (`0`/`1` or `false`/`true`) and COCO `iscrowd` areas count neither for nor against a model. An `iscrowd` area only covers detections of its own class; `ignore` and MOT flag 0 cover any class (such as KITTI `DontCare` regions).
 - Recall and precision depend on the model's confidence threshold, so compare models at the thresholds you'd use in production. Average precision doesn't, as long as the threshold is very low.
 
 ### Average precision
@@ -252,10 +251,11 @@ If a reply has other text around its JSON, the JSON is still used. If it has sev
 - **Unfinished runs:** `diff` warns about a run that stopped early, and `gate` fails.
 - **Prompt caching:** servers such as Ollama reuse work for images they've already seen, so running the same video twice can look several times faster. If the server reports cached tokens, `diff` warns when any of the runs used the cache differently, and `gate` fails if you set a latency rule. That includes repeats: with `--repeat 3`, the second and third runs see frames the server already knows. Not every server reports them.
 - **Avoiding the cache:** restart the server before each run, using `--append` instead of `--repeat`, or set `avoid_prompt_cache = true` for both runs. The second option adds a unique tag to each prompt, which can change the model's answers.
+- **Image resizing on Ollama:** Ollama scales `qwen2.5vl:3b` images up to at least ~802k pixels (~1,100 tokens), so setting a smaller `target_width` saves no time there.
 
 ## Try it with a real model
 
-- **YOLO:** export an ONNX model and point [`examples/yolo_eval.toml`](examples/yolo_eval.toml) at it. Build with `--features coreml`, `cuda` or `tensorrt` for hardware acceleration. The run stops if the accelerator can't load. Layers it doesn't support still run on the CPU, so check that it's actually faster for your model.
+- **YOLO:** export an ONNX model and point [`examples/yolo_eval.toml`](examples/yolo_eval.toml) at it. Build with `--features coreml`, `cuda` or `tensorrt` for hardware acceleration. The run stops if the accelerator can't load. Layers it doesn't support still run on the CPU, so check that it's actually faster for your model: on an M3 Pro Mac, `coreml` was 27–37% slower at p95 than CPU on `yolo11n` (identical outputs, 3 repeats × 3 KITTI clips) and ~7% faster on `yolo11s` (single run).
   It has to be a detection model from YOLOv8 or newer, or one with the same output. YOLOv5, YOLOv7, segmentation and pose models are rejected if their output shape, or the details in the ONNX file, show what they are. If the file has no class names, set `labels_path` so the number of classes can be checked too.
 - **VLM:** start an OpenAI-compatible server and set its address in [`examples/vlm_eval.toml`](examples/vlm_eval.toml).
 
