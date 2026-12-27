@@ -152,8 +152,98 @@ impl EvalConfig {
             .with_context(|| format!("failed to parse eval config {}", path.display()))?;
         config
             .name_clips()
+            .and_then(|()| config.validate())
             .with_context(|| format!("invalid eval config {}", path.display()))?;
         Ok(config)
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        if !(self.deadline_ms.is_finite() && self.deadline_ms > 0.0) {
+            bail!("deadline_ms = {} must be more than 0", self.deadline_ms);
+        }
+        if !(self.window_ms.is_finite() && self.window_ms > 0.0) {
+            bail!("window_ms = {} must be more than 0", self.window_ms);
+        }
+        if self.max_frames == Some(0) {
+            bail!("max_frames must be at least 1");
+        }
+        if self.target_width == Some(0) {
+            bail!("target_width must be at least 1");
+        }
+        if self.target_height == Some(0) {
+            bail!("target_height must be at least 1");
+        }
+        match &self.runner {
+            RunnerConfig::Stub { simulated_latency_ms, .. } => {
+                if !(simulated_latency_ms.is_finite() && *simulated_latency_ms >= 0.0) {
+                    bail!("simulated_latency_ms = {simulated_latency_ms} must be 0 or more");
+                }
+            }
+            RunnerConfig::OnnxYolo {
+                input_size,
+                conf_threshold,
+                iou_threshold,
+                track_high_thresh,
+                track_low_thresh,
+                track_match_iou,
+                ..
+            } => {
+                if *input_size == 0 {
+                    bail!("input_size must be at least 1");
+                }
+                for (name, v) in [
+                    ("conf_threshold", *conf_threshold),
+                    ("iou_threshold", *iou_threshold),
+                    ("track_high_thresh", *track_high_thresh),
+                    ("track_low_thresh", *track_low_thresh),
+                    ("track_match_iou", *track_match_iou),
+                ] {
+                    if !(v.is_finite() && (0.0..=1.0).contains(&v)) {
+                        bail!("{name} = {v} must be between 0 and 1");
+                    }
+                }
+                if track_low_thresh > track_high_thresh {
+                    bail!(
+                        "track_low_thresh ({track_low_thresh}) can't be above track_high_thresh ({track_high_thresh})"
+                    );
+                }
+            }
+            RunnerConfig::OpenaiVlm {
+                sample_every_n_frames,
+                jpeg_quality,
+                timeout_secs,
+                max_tokens,
+                temperature,
+                ..
+            } => {
+                if *sample_every_n_frames == 0 {
+                    bail!("sample_every_n_frames must be at least 1");
+                }
+                if !(1..=100).contains(jpeg_quality) {
+                    bail!("jpeg_quality = {jpeg_quality} must be between 1 and 100");
+                }
+                if *timeout_secs == 0 {
+                    bail!("timeout_secs must be at least 1");
+                }
+                if *max_tokens == Some(0) {
+                    bail!("max_tokens must be at least 1 (or \"none\")");
+                }
+                if let Some(t) = temperature
+                    && !(t.is_finite() && *t >= 0.0)
+                {
+                    bail!("temperature = {t} must be 0 or more (or \"none\")");
+                }
+            }
+            RunnerConfig::StdioJsonl { command, timeout_secs } => {
+                if command.is_empty() {
+                    bail!("stdio_jsonl needs a command");
+                }
+                if *timeout_secs == 0 {
+                    bail!("timeout_secs must be at least 1");
+                }
+            }
+        }
+        Ok(())
     }
 
     fn name_clips(&mut self) -> Result<()> {
@@ -689,5 +779,39 @@ mod tests {
             EvalConfig::from_path(&dir.join(format!("{name}.toml"))).unwrap();
         }
         GateConfig::from_path(&dir.join("gate.toml")).unwrap();
+    }
+
+    #[test]
+    fn invalid_run_settings_are_rejected() {
+        let check = |text: &str, expected: &str| {
+            let path = std::env::temp_dir().join(format!("streamdiff-{}.toml", uuid::Uuid::new_v4()));
+            fs::write(&path, text).unwrap();
+            let err = format!("{:#}", EvalConfig::from_path(&path).unwrap_err());
+            fs::remove_file(&path).unwrap();
+            assert!(err.contains(expected), "{text}: {err}");
+        };
+        let base = "video_uri = 'v.mp4'\n[model]\nname = 'm'\nversion = '1'\n";
+        for (extra, expected) in [
+            ("deadline_ms = -5.0\n[runner]\ntype = 'stub'", "deadline_ms"),
+            ("window_ms = 0.0\n[runner]\ntype = 'stub'", "window_ms"),
+            ("max_frames = 0\n[runner]\ntype = 'stub'", "max_frames"),
+            ("target_width = 0\n[runner]\ntype = 'stub'", "target_width"),
+            ("target_height = 0\n[runner]\ntype = 'stub'", "target_height"),
+            ("[runner]\ntype = 'stub'\nsimulated_latency_ms = -1.0", "simulated_latency_ms"),
+            ("[runner]\ntype = 'onnx_yolo'\nmodel_path = 'm.onnx'\ninput_size = 0", "input_size"),
+            ("[runner]\ntype = 'onnx_yolo'\nmodel_path = 'm.onnx'\nconf_threshold = 25", "conf_threshold"),
+            ("[runner]\ntype = 'onnx_yolo'\nmodel_path = 'm.onnx'\niou_threshold = -0.1", "iou_threshold"),
+            ("[runner]\ntype = 'onnx_yolo'\nmodel_path = 'm.onnx'\ntrack_low_thresh = 0.8\ntrack_high_thresh = 0.5", "track_low_thresh"),
+            ("[runner]\ntype = 'onnx_yolo'\nmodel_path = 'm.onnx'\ntrack_match_iou = 1.5", "track_match_iou"),
+            ("[runner]\ntype = 'openai_vlm'\nendpoint = 'e'\nmodel = 'm'\nprompt = 'p'\nsample_every_n_frames = 0", "sample_every_n_frames"),
+            ("[runner]\ntype = 'openai_vlm'\nendpoint = 'e'\nmodel = 'm'\nprompt = 'p'\njpeg_quality = 101", "jpeg_quality"),
+            ("[runner]\ntype = 'openai_vlm'\nendpoint = 'e'\nmodel = 'm'\nprompt = 'p'\ntimeout_secs = 0", "timeout_secs"),
+            ("[runner]\ntype = 'openai_vlm'\nendpoint = 'e'\nmodel = 'm'\nprompt = 'p'\nmax_tokens = 0", "max_tokens"),
+            ("[runner]\ntype = 'openai_vlm'\nendpoint = 'e'\nmodel = 'm'\nprompt = 'p'\ntemperature = -0.2", "temperature"),
+            ("[runner]\ntype = 'stdio_jsonl'\ncommand = []", "command"),
+            ("[runner]\ntype = 'stdio_jsonl'\ncommand = ['cat']\ntimeout_secs = 0", "timeout_secs"),
+        ] {
+            check(&format!("{base}{extra}\n"), expected);
+        }
     }
 }

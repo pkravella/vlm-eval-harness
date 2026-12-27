@@ -1,5 +1,5 @@
 use crate::clock::{ClockController, FrameAction};
-use crate::config::{Clip, ClockMode, EvalConfig};
+use crate::config::{Clip, ClockMode, EvalConfig, RunnerConfig};
 use crate::redact::hide_passwords;
 use crate::runner::{Runner, build_runner};
 use crate::schema::{FrameError, FrameEvent, RunMeta, WindowMetric};
@@ -65,6 +65,7 @@ pub fn run_eval(
     out_path: &Path,
     append: bool,
 ) -> Result<RunSummary> {
+    cfg.validate()?;
     if clip.is_none() && !cfg.clips.is_empty() {
         bail!("the config has several clips; say which one to run");
     }
@@ -72,6 +73,18 @@ pub fn run_eval(
     let mut source = FfmpegVideoSource::open(uri, cfg.target_width, cfg.target_height)?;
     let mut runner = build_runner(&cfg.runner)?;
     run_loop(cfg, clip, &mut source, runner.as_mut(), out_path, append)
+}
+
+fn redact_config(cfg: &EvalConfig) -> EvalConfig {
+    let mut out = cfg.clone();
+    out.video_uri = hide_passwords(&out.video_uri);
+    for clip in &mut out.clips {
+        clip.video_uri = hide_passwords(&clip.video_uri);
+    }
+    if let RunnerConfig::OpenaiVlm { endpoint, .. } = &mut out.runner {
+        *endpoint = hide_passwords(endpoint);
+    }
+    out
 }
 
 pub(crate) fn run_loop(
@@ -83,7 +96,7 @@ pub(crate) fn run_loop(
     append: bool,
 ) -> Result<RunSummary> {
     let run_id = Uuid::new_v4().to_string();
-    let config_json = serde_json::to_string(cfg)?;
+    let config_json = serde_json::to_string(&redact_config(cfg))?;
     let hardware_info = format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH);
     let model_sha256 = cfg.runner.model_file().map(hash_model).transpose()?;
     let group_id = match latest_run(out_path, clip.map(|c| c.name.as_str()))?.filter(|_| append) {
@@ -116,7 +129,7 @@ pub(crate) fn run_loop(
         model_version: cfg.model.version.clone(),
         runtime: runner.runtime_name().to_string(),
         clock_mode: cfg.clock_mode.as_str().to_string(),
-        video_uri: clip.map_or(&cfg.video_uri, |c| &c.video_uri).clone(),
+        video_uri: hide_passwords(clip.map_or(&cfg.video_uri, |c| &c.video_uri)),
         video_sha256: source.meta().sha256.clone(),
         source_width: source.meta().source_width,
         source_height: source.meta().source_height,
@@ -265,6 +278,15 @@ pub(crate) fn run_loop(
         }
     }
 
+    if frames_total == 0 {
+        if cfg.warmup_frames > 0 {
+            bail!(
+                "no frames left after warmup (read {warmup_done} of {} warmup_frames); lower warmup_frames",
+                cfg.warmup_frames
+            );
+        }
+        bail!("the video has no frames");
+    }
     if frames_processed == 0
         && let Some(err) = &first_error
     {
@@ -773,6 +795,45 @@ mod tests {
             let _ = std::fs::remove_file(p);
         }
         assert_eq!(saved, 64);
+    }
+
+    #[test]
+    fn passwords_in_uris_and_endpoints_are_not_saved() {
+        let mut cfg = test_config();
+        cfg.video_uri = "rtsp://user:camsecret@cam/stream".to_string();
+        cfg.runner = RunnerConfig::OpenaiVlm {
+            endpoint: "http://me:apisecret@host/v1/chat/completions".to_string(),
+            model: "m".to_string(),
+            prompt: "p".to_string(),
+            api_key_env: None,
+            sample_every_n_frames: 1,
+            stream: false,
+            max_tokens: Some(16),
+            temperature: Some(0.0),
+            jpeg_quality: 80,
+            timeout_secs: 10,
+            event_type: "caption".to_string(),
+            json_mode: false,
+            report_usage: true,
+            avoid_prompt_cache: false,
+        };
+        let path = std::env::temp_dir().join(format!("streamdiff-{}.duckdb", Uuid::new_v4()));
+        run_loop(&cfg, None, &mut fake_source(), &mut FailingRunner(vec![]), &path, false).unwrap();
+        let rows = sql(&path, "SELECT video_uri, config_json FROM runs");
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(rows[0][0], "rtsp://***@cam/stream");
+        assert!(!rows[0][1].contains("camsecret") && !rows[0][1].contains("apisecret"), "{:?}", rows[0][1]);
+        assert!(rows[0][1].contains("rtsp://***@cam/stream") && rows[0][1].contains("http://***@host/"));
+    }
+
+    #[test]
+    fn warmup_consuming_the_whole_video_is_an_error() {
+        let mut cfg = test_config();
+        cfg.warmup_frames = 30;
+        let (summary, report) = run_fake(&cfg, &mut FailingRunner(vec![]));
+        let err = summary.unwrap_err().to_string();
+        assert!(err.contains("no frames left after warmup") && err.contains("30 of 30"), "{err}");
+        assert_eq!(report.baseline.complete, Some(false));
     }
 
     #[test]

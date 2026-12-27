@@ -1964,8 +1964,8 @@ struct DetectionStabilityStats {
     box_iou_jitter: Option<f64>,
 }
 
-/// `(track_id, frame_idx, box)`
-type TrackPoint = (i64, i64, [f32; 4]);
+/// `(class_name, track_id, frame_idx, box)`
+type TrackPoint = (String, i64, i64, [f32; 4]);
 
 fn load_detection_stability_stats(
     conn: &Connection,
@@ -1976,7 +1976,7 @@ fn load_detection_stability_stats(
          FROM frame_events f
          LEFT JOIN detections d
            ON f.run_id = d.run_id AND f.frame_idx = d.frame_idx
-         WHERE f.run_id = ?1 AND NOT f.dropped
+         WHERE f.run_id = ?1 AND NOT f.dropped AND f.latency_ms IS NOT NULL
          GROUP BY f.frame_idx
          ORDER BY f.frame_idx",
     )?;
@@ -2007,25 +2007,26 @@ fn load_detection_stability_stats(
         .max(1e-3);
 
     let mut track_stmt = conn.prepare(
-        "SELECT track_id, frame_idx, x1, y1, x2, y2
+        "SELECT class_name, track_id, frame_idx, x1, y1, x2, y2
          FROM detections
          WHERE run_id = ?1 AND track_id IS NOT NULL
-         ORDER BY track_id, frame_idx",
+         ORDER BY class_name, track_id, frame_idx",
     )?;
     let rows = track_stmt.query_map([run_id], |r| {
         Ok((
-            r.get::<_, i64>(0)?,
+            r.get::<_, String>(0)?,
             r.get::<_, i64>(1)?,
+            r.get::<_, i64>(2)?,
             [
-                r.get::<_, f32>(2)?,
                 r.get::<_, f32>(3)?,
                 r.get::<_, f32>(4)?,
                 r.get::<_, f32>(5)?,
+                r.get::<_, f32>(6)?,
             ],
         ))
     })?;
 
-    let mut track_counts: BTreeMap<i64, u64> = BTreeMap::new();
+    let mut track_counts: BTreeMap<(String, i64), u64> = BTreeMap::new();
     // Jitter is how far each box lands from where the previous two frames say it should be, so
     // steady motion scores 0.
     let mut prev: Option<TrackPoint> = None;
@@ -2034,18 +2035,20 @@ fn load_detection_stability_stats(
     let mut jitter_n = 0u64;
 
     for row in rows {
-        let (tid, fidx, bbox) = row?;
-        *track_counts.entry(tid).or_insert(0) += 1;
-        if let (Some((tid1, fidx1, box1)), Some((tid2, fidx2, box2))) = (prev, prev2)
-            && (tid1, tid2) == (tid, tid)
-            && (fidx1, fidx2) == (fidx - 1, fidx - 2)
+        let (class_name, tid, fidx, bbox) = row?;
+        *track_counts.entry((class_name.clone(), tid)).or_insert(0) += 1;
+        if let (Some((cls1, tid1, fidx1, box1)), Some((cls2, tid2, fidx2, box2))) = (&prev, &prev2)
+            && *cls1 == class_name
+            && *cls2 == class_name
+            && (*tid1, *tid2) == (tid, tid)
+            && (*fidx1, *fidx2) == (fidx - 1, fidx - 2)
         {
             let expected = std::array::from_fn(|i| 2.0 * box1[i] - box2[i]);
             jitter_sum += (1.0 - box_iou(expected, bbox)) as f64;
             jitter_n += 1;
         }
         prev2 = prev;
-        prev = Some((tid, fidx, bbox));
+        prev = Some((class_name, tid, fidx, bbox));
     }
 
     let unique_tracks = track_counts.len() as u64;
@@ -2234,6 +2237,31 @@ mod tests {
     #[test]
     fn steady_motion_is_not_jitter() {
         assert!(jitter(&[0.0, 10.0, 20.0, 30.0, 40.0]) < 1e-6);
+    }
+
+    #[test]
+    fn tracks_with_the_same_id_in_different_classes_stay_separate() {
+        let db = TempDb::with_boxes("person", &[0.0, 10.0, 20.0, 30.0, 40.0]);
+        db.add_boxes("car", &[100.0, 100.0, 100.0, 100.0, 100.0]);
+        let report = compute_diff(&db.0, &db.0, 1000.0, &VlmMatch::default(), &[]).unwrap();
+        assert_eq!(report.baseline.unique_tracks, 2);
+        assert_eq!(report.baseline.mean_track_len_frames, Some(5.0));
+        assert!(report.baseline.box_iou_jitter.unwrap() < 1e-6);
+    }
+
+    #[test]
+    fn skipped_and_failed_frames_do_not_count_as_flicker() {
+        let db = TempDb::with_boxes("person", &[0.0; 10]);
+        let conn = Connection::open(&db.0).unwrap();
+        // Frame 3 was skipped (no detections, NULL latency); frame 7 failed (same shape).
+        conn.execute_batch(
+            "DELETE FROM detections WHERE frame_idx IN (3, 7);
+             UPDATE frame_events SET latency_ms = NULL WHERE frame_idx IN (3, 7);",
+        )
+        .unwrap();
+        drop(conn);
+        let report = compute_diff(&db.0, &db.0, 1000.0, &VlmMatch::default(), &[]).unwrap();
+        assert_eq!(report.baseline.det_flicker_rate, Some(0.0));
     }
 
     #[test]
