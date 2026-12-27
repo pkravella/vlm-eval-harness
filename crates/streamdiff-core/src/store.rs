@@ -479,7 +479,17 @@ pub(crate) fn open_read_only(path: &Path) -> Result<Connection> {
         .with_context(|| format!("failed to open duckdb file {}", path.display()))
 }
 
+/// Runs SQL against a run file. Numbers keep their full precision, so other tools can use them.
 pub fn run_query(db_path: &Path, sql: &str) -> Result<QueryTable> {
+    query(db_path, sql, None)
+}
+
+/// Like `run_query`, with floating-point numbers rounded to `decimals` places for reading.
+pub fn run_query_rounded(db_path: &Path, sql: &str, decimals: usize) -> Result<QueryTable> {
+    query(db_path, sql, Some(decimals))
+}
+
+fn query(db_path: &Path, sql: &str, decimals: Option<usize>) -> Result<QueryTable> {
     let conn = open_read_only(db_path)?;
     let mut stmt = conn.prepare(sql)?;
     let mut rows_iter = stmt.query([])?;
@@ -502,7 +512,7 @@ pub fn run_query(db_path: &Path, sql: &str) -> Result<QueryTable> {
         let mut vals = Vec::with_capacity(col_count);
         for i in 0..col_count {
             let v = row.get_ref(i)?;
-            vals.push(format_value_ref(v));
+            vals.push(format_value_ref(v, decimals));
         }
         rows.push(vals);
     }
@@ -510,7 +520,7 @@ pub fn run_query(db_path: &Path, sql: &str) -> Result<QueryTable> {
     Ok(QueryTable { columns, rows })
 }
 
-fn format_value_ref(v: ValueRef<'_>) -> String {
+fn format_value_ref(v: ValueRef<'_>, decimals: Option<usize>) -> String {
     match v {
         ValueRef::Null => "NULL".to_string(),
         ValueRef::Boolean(b) => b.to_string(),
@@ -523,8 +533,10 @@ fn format_value_ref(v: ValueRef<'_>) -> String {
         ValueRef::USmallInt(n) => n.to_string(),
         ValueRef::UInt(n) => n.to_string(),
         ValueRef::UBigInt(n) => n.to_string(),
-        ValueRef::Float(f) => format!("{f:.4}"),
-        ValueRef::Double(f) => format!("{f:.4}"),
+        // Without a precision, Rust prints the shortest number that reads back as the same value.
+        ValueRef::Float(f) => decimals.map_or_else(|| f.to_string(), |n| format!("{f:.n$}")),
+        ValueRef::Double(f) => decimals.map_or_else(|| f.to_string(), |n| format!("{f:.n$}")),
+        ValueRef::Decimal(d) => d.to_string(),
         ValueRef::Text(bytes) => String::from_utf8_lossy(bytes).into_owned(),
         ValueRef::Blob(bytes) => format!("<blob {}B>", bytes.len()),
         other => format!("{other:?}"),
@@ -545,6 +557,21 @@ mod tests {
         assert!(!created);
         let err = format!("{:#}", result.unwrap_err());
         assert!(err.contains(path.to_str().unwrap()), "{err}");
+    }
+
+    #[test]
+    fn queries_keep_full_precision_unless_asked_to_round() {
+        let path = std::env::temp_dir().join(format!("streamdiff-{}.duckdb", Uuid::new_v4()));
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch("CREATE TABLE t AS SELECT 0.00123456::FLOAT AS f, 1::DOUBLE / 3 AS d, 1.50 AS n, 7 AS i").unwrap();
+        drop(conn);
+        let exact = run_query(&path, "SELECT * FROM t").unwrap().rows.remove(0);
+        let rounded = run_query_rounded(&path, "SELECT * FROM t", 4).unwrap().rows;
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(exact[0].parse::<f32>().unwrap(), 0.00123456);
+        assert_eq!(exact[1].parse::<f64>().unwrap(), 1.0 / 3.0);
+        assert_eq!(exact[2..], ["1.50", "7"]);
+        assert_eq!(rounded, [["0.0012", "0.3333", "1.50", "7"]]);
     }
 
     #[test]

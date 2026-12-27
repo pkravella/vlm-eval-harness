@@ -8,6 +8,7 @@ use crate::vlm::extract_structured_json;
 use anyhow::{Context, Result, anyhow, bail};
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, unbounded};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
 use std::thread;
@@ -196,7 +197,20 @@ impl Runner for StdioRunner {
         }
 
         let mut detections = Vec::with_capacity(reply.detections.len());
+        let mut tracks = BTreeSet::new();
         for d in reply.detections {
+            // Two objects can't be the same track, and scoring them would give a number that means nothing.
+            // Trackers that run per class may each count from 1, though.
+            if let Some(id) = d.track_id
+                && !tracks.insert((d.class_name.clone(), id))
+            {
+                bail!(
+                    "'{}' used track_id {id} for more than one '{}' on frame {}; each object needs its own, or none",
+                    self.program,
+                    d.class_name,
+                    frame.index
+                );
+            }
             let [x1, y1, x2, y2] = d.xyxy;
             if x2 < x1 || y2 < y1 || !d.xyxy.iter().all(|v| v.is_finite()) {
                 bail!(
@@ -356,6 +370,16 @@ mod tests {
     }
 
     #[test]
+    fn track_ids_can_repeat_across_classes_and_frames_or_be_missing() {
+        let mut r = runner(
+            r#"echo "{\"frame_idx\":$i,\"detections\":[{\"class_name\":\"a\",\"box\":[0,0,1,1],\"track_id\":1},{\"class_name\":\"b\",\"box\":[0,0,1,1],\"track_id\":1},{\"class_name\":\"a\",\"box\":[0,0,1,1]},{\"class_name\":\"a\",\"box\":[0,0,1,1]}]}""#,
+        );
+        for i in 0..2 {
+            assert_eq!(r.run_frame("r", &frame(i)).unwrap().detections.len(), 4);
+        }
+    }
+
+    #[test]
     fn bad_replies_are_clear_errors() {
         let stray = error_for("echo Loading model...");
         assert!(stray.contains("Loading model...") && stray.contains("stderr"), "{stray}");
@@ -366,6 +390,10 @@ mod tests {
         let boxed =
             error_for(r#"echo '{"frame_idx":0,"detections":[{"class_name":"a","box":[5,5,2,2]}]}'"#);
         assert!(boxed.contains("x1, y1, x2, y2"), "{boxed}");
+        let repeated = error_for(
+            r#"echo '{"frame_idx":0,"detections":[{"class_name":"a","box":[0,0,1,1],"track_id":4},{"class_name":"a","box":[5,5,9,9],"track_id":4}]}'"#,
+        );
+        assert!(repeated.contains("track_id 4") && repeated.contains("frame 0"), "{repeated}");
     }
 
     #[test]

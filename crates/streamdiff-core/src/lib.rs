@@ -33,4 +33,4 @@ pub use engine::{BUILD_PROFILE, RunSummary, TOOL_VERSION, run_eval};
 pub use redact::hide_passwords;
 pub use tracking::{IdSwitch, TrackAccuracy};
 pub use schema::{Detection, FrameError, FrameEvent, RunMeta, VlmEvent, WindowMetric};
-pub use store::{QueryTable, mark_starting, run_query};
+pub use store::{QueryTable, mark_starting, run_query, run_query_rounded};
