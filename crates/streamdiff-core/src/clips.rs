@@ -44,6 +44,8 @@ pub struct ClipGate {
 pub struct SetGate {
     /// Every clip passed and none is missing.
     pub passed: bool,
+    /// Whether any rule judges the results themselves, rather than only speed, drops and errors.
+    pub quality_checked: bool,
     pub missing_clips: Vec<MissingClip>,
     pub clips: Vec<ClipGate>,
 }
@@ -288,11 +290,13 @@ impl SetDiff {
 /// Applies every rule to every clip, so a bad clip can't hide behind good ones. Fails closed, like
 /// `evaluate_gate`, except that a clip with nothing in it is allowed to have no detection scores.
 pub fn evaluate_set_gate(set: &SetDiff, thresholds: &GateThresholds) -> SetGate {
+    let mut quality_checked = false;
     let mut clips: Vec<ClipGate> = set
         .clips
         .iter()
         .map(|c| {
             let result = evaluate_gate(&c.diff, thresholds);
+            quality_checked |= result.quality_checked;
             ClipGate { clip: c.clip.clone(), passed: result.passed, checks: result.checks }
         })
         .collect();
@@ -321,6 +325,7 @@ pub fn evaluate_set_gate(set: &SetDiff, thresholds: &GateThresholds) -> SetGate 
 
     SetGate {
         passed: set.missing_clips.is_empty() && clips.iter().all(|c| c.passed),
+        quality_checked,
         missing_clips: set.missing_clips.clone(),
         clips,
     }

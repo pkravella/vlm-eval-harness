@@ -56,6 +56,8 @@ pub struct OnnxYoloRunner {
     input_name: String,
     opts: OnnxYoloOptions,
     labels: Vec<String>,
+    /// How many classes the model has, if the ONNX file or the labels file says.
+    class_count: Option<usize>,
     tracker: Option<ByteTracker>,
     runtime_label: &'static str,
 }
@@ -85,6 +87,20 @@ impl OnnxYoloRunner {
             .map(|i| i.name().to_string())
             .context("ONNX model has no inputs")?;
 
+        let metadata = session
+            .metadata()
+            .map_err(|e| anyhow::anyhow!("failed to read the metadata of {}: {e}", opts.model_path))?;
+        // Ultralytics exports say what they're for.
+        if let Some(task) = metadata.custom("task").filter(|t| t != "detect") {
+            bail!("{} is a '{task}' model, but onnx_yolo only runs detection models", opts.model_path);
+        }
+        let class_count = metadata
+            .custom("names")
+            .map(|names| count_names(&names))
+            .or(Some(labels.len()))
+            .filter(|n| *n > 0);
+        drop(metadata);
+
         let tracker = opts.enable_tracking.then(|| ByteTracker::new(opts.tracker_config()));
 
         Ok(Self {
@@ -92,6 +108,7 @@ impl OnnxYoloRunner {
             input_name,
             opts,
             labels,
+            class_count,
             tracker,
             runtime_label,
         })
@@ -133,6 +150,7 @@ impl Runner for OnnxYoloRunner {
             .map_err(|e| anyhow::anyhow!("failed to extract float32 output tensor: {e}"))?;
 
         let dims: Vec<i64> = shape.iter().copied().collect();
+        check_output_layout(&dims, self.opts.input_size, self.class_count)?;
         let raw_boxes = decode_yolo_output(
             &dims,
             data,
@@ -297,6 +315,61 @@ pub struct DecodedBox {
     pub y2: f32,
     pub score: f32,
     pub class_id: i32,
+}
+
+/// Counts the class names in ONNX metadata, which holds a Python dict or list, such as
+/// `{0: 'person', 1: "driver's seat"}`.
+fn count_names(names: &str) -> usize {
+    let mut count = 0;
+    let mut quote = None;
+    let mut chars = names.chars();
+    while let Some(c) = chars.next() {
+        match quote {
+            Some(_) if c == '\\' => {
+                chars.next();
+            }
+            Some(q) if c == q => quote = None,
+            None if c == '\'' || c == '"' => {
+                quote = Some(c);
+                count += 1;
+            }
+            _ => {}
+        }
+    }
+    count
+}
+
+/// Rejects outputs that `decode_yolo_output` would misread, since those give plausible but wrong
+/// boxes instead of an error. For example, YOLOv5's objectness would become the score of class 0.
+fn check_output_layout(dims: &[i64], input_size: u32, class_count: Option<usize>) -> Result<()> {
+    let &[1, d1, d2] = dims else {
+        return Ok(()); // The decoder rejects these itself.
+    };
+    // One box per cell of grids with strides 8, 16 and 32, and 64 in larger models.
+    let cells = |strides: &[i64]| strides.iter().map(|s| (input_size as i64 / s).pow(2)).sum::<i64>();
+    let grids = [cells(&[8, 16, 32]), cells(&[8, 16, 32, 64])];
+    // Older models predict three boxes per cell.
+    if grids.iter().any(|g| d1.max(d2) == 3 * g) {
+        bail!(
+            "output shape {dims:?} looks like YOLOv5 or YOLOv7, which onnx_yolo can't read; use a newer YOLO, or run the model through stdio_jsonl"
+        );
+    }
+    if d2 == 6 && !grids.contains(&d1) {
+        return Ok(()); // Finished boxes, with the class as a number.
+    }
+    let channels = d1.min(d2);
+    if let Some(classes) = class_count
+        && channels != 4 + classes as i64
+    {
+        bail!(
+            "output shape {dims:?} has {channels} values per box, but a detection model with {classes} classes has {}; check that it's a detection model and that labels_path lists all its classes",
+            4 + classes
+        );
+    }
+    if d2 == 6 {
+        bail!("output shape {dims:?} is ambiguous; export the model without swapping its output's axes");
+    }
+    Ok(())
 }
 
 /// Decodes common YOLO ONNX output layouts:
@@ -520,6 +593,38 @@ mod tests {
         assert_eq!(out[0].class_id, 3);
         assert!((out[0].x1 - 5.0).abs() < 1e-4);
         assert!((out[0].x2 - 55.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn counts_class_names_in_metadata() {
+        assert_eq!(count_names("{0: 'person', 1: 'traffic light'}"), 2);
+        assert_eq!(count_names(r#"{0: "driver's seat", 1: 'a\'b, "c"'}"#), 2);
+        assert_eq!(count_names("['person', 'car', 'dog']"), 3);
+        assert_eq!(count_names("{}"), 0);
+    }
+
+    #[test]
+    fn layouts_that_would_be_misread_are_errors() {
+        let check = |dims: &[i64], classes| check_output_layout(dims, 640, classes);
+        // Standard, transposed and finished boxes, with and without a known class count.
+        for dims in [[1, 84, 8400], [1, 8400, 84], [1, 300, 6]] {
+            check(&dims, Some(80)).unwrap();
+            check(&dims, None).unwrap();
+        }
+        check(&[1, 6, 8400], Some(2)).unwrap();
+
+        let error = |dims: &[i64], classes| check(dims, classes).unwrap_err().to_string();
+        // YOLOv5 with 80 classes, with 1 class (which looks like finished boxes), and with a larger input.
+        for dims in [[1, 25200, 85], [1, 25200, 6]] {
+            assert!(error(&dims, None).contains("YOLOv5"));
+        }
+        assert!(check_output_layout(&[1, 102000, 85], 1280, None).unwrap_err().to_string().contains("YOLOv5"));
+        // Objectness, masks and keypoints all add values.
+        for (dims, classes) in [([1, 85, 8400], 80), ([1, 116, 8400], 80), ([1, 56, 8400], 1), ([1, 300, 57], 1)] {
+            assert!(error(&dims, Some(classes)).contains("values per box"));
+        }
+        // Two classes with swapped axes look like finished boxes.
+        assert!(error(&[1, 8400, 6], Some(2)).contains("ambiguous"));
     }
 
     #[test]

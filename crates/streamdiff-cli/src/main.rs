@@ -327,6 +327,7 @@ fn real_main() -> Result<ExitCode> {
                 (OutputFormat::Json, Some(report)) => {
                     let gate = serde_json::json!({
                         "passed": result.passed,
+                        "quality_checked": result.quality_checked,
                         "checks": result.clips[0].checks,
                     });
                     let payload = serde_json::json!({ "gate": gate, "diff": report });
@@ -341,9 +342,11 @@ fn real_main() -> Result<ExitCode> {
                     for w in &report.warnings {
                         eprintln!("warning: {w}");
                     }
-                    print_checks(&result.clips[0].checks, report);
+                    print_checks(&result.clips[0].checks, report, result.quality_checked);
                     if !result.passed && result.clips[0].checks.iter().all(|c| c.passed) {
                         println!("FAIL: the rules file sets no thresholds");
+                    } else if !result.quality_checked {
+                        println!("\n{QUALITY_NOT_CHECKED}");
                     }
                 }
                 (OutputFormat::Table, None) => print_set_gate(&set, &result),
@@ -421,7 +424,7 @@ fn check_rows(checks: &[GateCheck]) -> (Vec<[String; 6]>, usize) {
     (rows.collect(), checks.len() - shown.len())
 }
 
-fn print_checks(checks: &[GateCheck], report: &DiffReport) {
+fn print_checks(checks: &[GateCheck], report: &DiffReport, quality_checked: bool) {
     let (rows, hidden) = check_rows(checks);
     if !rows.is_empty() {
         let width = rows.iter().map(|r| r[0].len()).max().unwrap_or(0).max(28);
@@ -434,16 +437,19 @@ fn print_checks(checks: &[GateCheck], report: &DiffReport) {
     if hidden > 0 {
         println!("{hidden} built-in checks passed. To list them, use --format json.");
     }
-    for note in check_notes(checks, report) {
+    for note in check_notes(checks, report, quality_checked) {
         println!("\n{note}");
     }
 }
 
+/// Shown whether the gate passes or fails, unless it has no rules at all.
+const QUALITY_NOT_CHECKED: &str = "Quality wasn't checked. These rules would pass a model that gets everything wrong, as long as it's fast enough and doesn't fail. Add one that judges its output, such as det_agreement_min, recall_min or answer_accuracy_min.";
+
 /// How much data the scores rest on, then what to do about checks that need explaining.
-fn check_notes(checks: &[GateCheck], report: &DiffReport) -> Vec<String> {
+fn check_notes(checks: &[GateCheck], report: &DiffReport, quality_checked: bool) -> Vec<String> {
     let evidence = fmt_evidence(report);
     let mut data = Vec::new();
-    if !evidence.is_empty() {
+    if quality_checked && !evidence.is_empty() {
         data.push(format!("Quality scores rest on: {evidence}."));
     }
     for c in checks.iter().filter(|c| !c.too_few.is_empty()) {
@@ -739,7 +745,7 @@ fn print_set_gate(set: &SetDiff, result: &SetGate) {
             false if failed.is_empty() => "FAIL (no rules)".to_string(),
             false => format!("FAIL: {}", failed.join(", ")),
         };
-        let evidence = Some(fmt_evidence(&clip.diff)).filter(|e| !e.is_empty());
+        let evidence = Some(fmt_evidence(&clip.diff)).filter(|e| result.quality_checked && !e.is_empty());
         let evidence = evidence.map_or(String::new(), |e| format!("  ({e})"));
         println!("{:<width$}  {status}{evidence}", gate.clip.as_deref().unwrap_or("-"));
     }
@@ -750,7 +756,7 @@ fn print_set_gate(set: &SetDiff, result: &SetGate) {
         // A pass within noise needs explaining too.
         if gate.checks.iter().any(|c| !c.passed || c.within_noise) {
             println!("\nClip {}:", gate.clip.as_deref().unwrap_or("-"));
-            print_checks(&gate.checks, &clip.diff);
+            print_checks(&gate.checks, &clip.diff, result.quality_checked);
         }
     }
     let total = result.clips.len() + result.missing_clips.len();
@@ -758,6 +764,9 @@ fn print_set_gate(set: &SetDiff, result: &SetGate) {
     if result.clips.iter().any(|c| !c.passed && c.checks.iter().all(|c| c.passed)) {
         println!("\nFAIL: the rules file sets no thresholds");
     } else {
+        if !result.quality_checked {
+            println!("\n{QUALITY_NOT_CHECKED}");
+        }
         println!("\n{}: {passed} of {total} clips passed", if result.passed { "PASS" } else { "FAIL" });
     }
 }

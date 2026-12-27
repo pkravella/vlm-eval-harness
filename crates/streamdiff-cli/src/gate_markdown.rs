@@ -1,6 +1,6 @@
 //! The gate's result as Markdown, for a pull request comment or a CI job summary.
 
-use crate::{check_notes, check_rows, fmt_runs, md_code, md_text, set_values_markdown, set_warnings, setup_markdown};
+use crate::{QUALITY_NOT_CHECKED, check_notes, check_rows, fmt_runs, md_code, md_text, set_values_markdown, set_warnings, setup_markdown};
 use streamdiff_core::{DiffReport, GateCheck, SetDiff, SetGate};
 
 pub fn gate_markdown(set: &SetDiff, result: &SetGate) -> String {
@@ -15,6 +15,9 @@ pub fn gate_markdown(set: &SetDiff, result: &SetGate) -> String {
         out += &format!("{passed} of {total} clips passed.\n\n");
     }
 
+    if !no_rules && !result.quality_checked {
+        out += &format!("> **Warning:** {}\n\n", md_text(QUALITY_NOT_CHECKED));
+    }
     let warnings = set.single().map_or_else(|| set_warnings(set), |report| report.warnings.clone());
     for w in warnings {
         out += &format!("> **Warning:** {}\n\n", md_text(&w));
@@ -27,7 +30,7 @@ pub fn gate_markdown(set: &SetDiff, result: &SetGate) -> String {
     out += "\n";
     out += &setup_markdown(first);
     if !is_set {
-        return out + &checks_markdown(&result.clips[0].checks, first);
+        return out + &checks_markdown(&result.clips[0].checks, first, result.quality_checked);
     }
 
     out += "| Clip | Result | Failed rules |\n|---|---|---|\n";
@@ -50,14 +53,14 @@ pub fn gate_markdown(set: &SetDiff, result: &SetGate) -> String {
             out += &format!(
                 "\n<details>\n<summary>Clip {}</summary>\n\n{}\n</details>\n",
                 md_text(gate.clip.as_deref().unwrap_or("-")),
-                checks_markdown(&gate.checks, &clip.diff)
+                checks_markdown(&gate.checks, &clip.diff, result.quality_checked)
             );
         }
     }
     out
 }
 
-fn checks_markdown(checks: &[GateCheck], report: &DiffReport) -> String {
+fn checks_markdown(checks: &[GateCheck], report: &DiffReport, quality_checked: bool) -> String {
     let (rows, hidden) = check_rows(checks);
     let mut out = String::new();
     if !rows.is_empty() {
@@ -72,7 +75,7 @@ fn checks_markdown(checks: &[GateCheck], report: &DiffReport) -> String {
     if hidden > 0 {
         out += &format!("{hidden} built-in checks passed.\n");
     }
-    for note in check_notes(checks, report) {
+    for note in check_notes(checks, report, quality_checked) {
         // Each line on its own, since Markdown joins them.
         for line in note.lines() {
             out += &format!("\n{}\n", md_text(line));
@@ -222,6 +225,19 @@ mod tests {
     }
 
     #[test]
+    fn rules_that_ignore_quality_say_so() {
+        let speed = GateThresholds { latency_p95_pct_increase: Some(15.0), ..Default::default() };
+        let (street, plaza) = ((Some("street"), false), (Some("plaza"), false));
+        for (name, clips) in [("speed-single", &[(None, false)][..]), ("speed-set", &[street, plaza][..])] {
+            let text = report(name, clips, clips, &speed);
+            assert_has(&text, &["gate: PASS", "> **Warning:** Quality wasn't checked."]);
+            assert!(!text.contains("Quality scores rest on"), "{text}");
+            let text = report(&format!("{name}-quality"), clips, clips, &rules());
+            assert!(!text.contains("Quality wasn't checked"), "{text}");
+        }
+    }
+
+    #[test]
     fn a_set_lists_every_clip_and_folds_away_the_failed_ones() {
         let clips = |plaza| [(Some("street"), true), (Some("pla|za <1>"), plaza)];
         let text = report("set-fail", &clips(true), &clips(false), &rules());
@@ -249,6 +265,7 @@ mod tests {
         for (name, clips) in [("empty-single", &[(None, true)][..]), ("empty-set", &[street, plaza][..])] {
             let text = report(name, clips, clips, &GateThresholds::default());
             assert_has(&text, &["gate: FAIL", "The rules file sets no thresholds."]);
+            assert!(!text.contains("Quality wasn't checked"), "{text}");
         }
     }
 }

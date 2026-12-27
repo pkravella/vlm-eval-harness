@@ -3,10 +3,12 @@
 # and so does comparing runs of different videos or a run that didn't finish.
 
 [thresholds]
+# Keep at least one rule that judges the model's output, or a model that finds nothing can pass.
+# This one is for detectors. For a VLM, replace it with vlm_event_agreement_min or answer_accuracy_min.
+det_agreement_min = 0.90           # share of detected objects both runs found; limit with --det-class
 latency_p95_pct_increase = 15.0     # with 3+ runs per side, noise can excuse up to twice this
 # drop_rate_max = 0.05             # needs clock_mode = "realtime"; other runs never drop frames
 deadline_miss_rate_max = 0.10
-# det_agreement_min = 0.90         # share of detected objects both runs found; limit with --det-class
 # track_frag_rate_increase = 0.05  # only sees tracks of 5 frames or fewer; with labels, use idf1 instead
 # vlm_ttft_p95_ms_max = 800.0
 # vlm_event_agreement_min = 0.85   # pass --ignore-vlm-field for free-text fields

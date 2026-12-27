@@ -51,6 +51,7 @@ cargo run --release -- run --config examples/eval.toml --video sample.mp4 --out 
 cargo run --release -- diff baseline.duckdb candidate.duckdb --window 1s
 
 # Gate in CI (exits non-zero on regression). --format markdown gives a report for a PR comment.
+# These rules are for detectors. For a VLM, see the comments in the file.
 cargo run --release -- gate baseline.duckdb candidate.duckdb --rules examples/gate.toml
 
 # Leave free-text VLM fields out of the agreement score
@@ -73,6 +74,7 @@ cargo run --release -- query candidate.duckdb "SELECT COUNT(*), AVG(latency_ms) 
 - `track_frag_rate_increase` only counts tracks of 5 frames or fewer, so it misses an object whose ID changes less often than that. If you have labels with track IDs, use [the tracking rules](#scoring-tracking) instead. If not, check `unique_tracks` and `mean_track_len_frames` in `diff` too.
 - By default `diff` and `gate` use the latest run in each file. Runs made with `--repeat` or `--append` count as one set.
 - The gate fails if a rule has no data to check, if no rules are set, or if the runs used different videos (override with `allow_video_mismatch = true`).
+- If no rule judges the model's output, only things like speed, drops or errors, the gate says that quality wasn't checked. It can still pass. In `--format json`, `quality_checked` is `false`.
 - For rules that judge a score, the gate shows the baseline's score too, and says if the baseline would fail as well. Built-in checks that passed are only counted. `--format json` lists them all.
 - In GitHub Actions, `gate ... --format markdown >> "$GITHUB_STEP_SUMMARY"` puts the report on the job's page. It covers the warnings, what changed in the setup, every rule and, for a set of clips, each clip that failed. The exit code is the same as for the other formats.
 - It also fails if the same recorded run is in both files, or if runs labeled as different models used the same model file. If you only changed the settings, set `allow_same_model_file = true`. This is only known for `onnx_yolo`, since streamdiff doesn't see the model file of a VLM server or your own program.
@@ -230,6 +232,7 @@ If a reply has other text around its JSON, the JSON is still used. If it has sev
 ## Try it with a real model
 
 - **YOLO:** export an ONNX model and point [`examples/yolo_eval.toml`](examples/yolo_eval.toml) at it. Build with `--features coreml`, `cuda` or `tensorrt` for hardware acceleration. The run stops if the accelerator can't load. Layers it doesn't support still run on the CPU, so check that it's actually faster for your model.
+  It has to be a detection model from YOLOv8 or newer, or one with the same output. YOLOv5, YOLOv7, segmentation and pose models are rejected if their output shape, or the details in the ONNX file, show what they are. If the file has no class names, set `labels_path` so the number of classes can be checked too.
 - **VLM:** start an OpenAI-compatible server and set its address in [`examples/vlm_eval.toml`](examples/vlm_eval.toml).
 
 ## Use your own model
