@@ -1,7 +1,10 @@
 //! The gate's result as Markdown, for a pull request comment or a CI job summary.
 
-use crate::{QUALITY_NOT_CHECKED, check_notes, check_rows, fmt_runs, md_code, md_text, set_values_markdown, set_warnings, setup_markdown};
-use streamdiff_core::{DiffReport, GateCheck, SetDiff, SetGate};
+use crate::{
+    QUALITY_NOT_CHECKED, check_notes, check_rows, fmt_runs, fmt_set_result, md_code, md_text, only_overall_rules, overall_notes,
+    overall_rows, set_values_markdown, set_warnings, setup_markdown,
+};
+use streamdiff_core::{DiffReport, GateCheck, OverallCheck, SetDiff, SetGate};
 
 pub fn gate_markdown(set: &SetDiff, result: &SetGate) -> String {
     let mut out = format!("### `streamdiff` gate: {}\n\n", if result.passed { "PASS" } else { "FAIL" });
@@ -10,9 +13,7 @@ pub fn gate_markdown(set: &SetDiff, result: &SetGate) -> String {
     if no_rules {
         out += "The rules file sets no thresholds.\n\n";
     } else if is_set {
-        let passed = result.clips.iter().filter(|c| c.passed).count();
-        let total = result.clips.len() + result.missing_clips.len();
-        out += &format!("{passed} of {total} clips passed.\n\n");
+        out += &format!("{}.\n\n", fmt_set_result(result));
     }
 
     if !no_rules && !result.quality_checked {
@@ -33,11 +34,15 @@ pub fn gate_markdown(set: &SetDiff, result: &SetGate) -> String {
         return out + &checks_markdown(&result.clips[0].checks, first, result.quality_checked);
     }
 
+    if !result.overall.is_empty() {
+        out += &overall_markdown(&result.overall);
+    }
     out += "| Clip | Result | Failed rules |\n|---|---|---|\n";
     for gate in &result.clips {
         let failed: Vec<String> = gate.checks.iter().filter(|c| !c.passed).map(|c| md_code(&c.rule)).collect();
         let status = match gate.passed {
             true if gate.checks.iter().any(|c| c.within_noise) => "PASS (within noise)",
+            true if only_overall_rules(result) => "no rules of its own",
             true => "PASS",
             false => "**FAIL**",
         };
@@ -58,6 +63,23 @@ pub fn gate_markdown(set: &SetDiff, result: &SetGate) -> String {
         }
     }
     out
+}
+
+fn overall_markdown(checks: &[OverallCheck]) -> String {
+    let mut out = "#### All Clips Together\n\n".to_string();
+    out += "| Rule | Baseline | Actual | Limit | Mistakes | Change | Result |\n|---|---:|---:|---:|---:|---:|---|\n";
+    for [rule, baseline, actual, limit, mistakes, change, status, worst] in overall_rows(checks) {
+        let status = status.replacen("FAIL", "**FAIL**", 1);
+        let worst = if worst.is_empty() { worst } else { format!(", worst: {}", md_code(&worst)) };
+        out += &format!(
+            "| {} | {baseline} | {actual} | {limit} | {mistakes} | {change} | {status}{worst} |\n",
+            md_code(&rule)
+        );
+    }
+    for note in overall_notes(checks) {
+        out += &format!("\n{}\n", md_text(&note));
+    }
+    out + "\n#### Each Clip\n\n"
 }
 
 fn checks_markdown(checks: &[GateCheck], report: &DiffReport, quality_checked: bool) -> String {
@@ -91,7 +113,7 @@ mod tests {
     use std::path::{Path, PathBuf};
     use streamdiff_core::store::StoreWriter;
     use streamdiff_core::{
-        Answers, FrameEvent, GateThresholds, RunMeta, VlmEvent, VlmMatch, compute_set_diff, evaluate_set_gate,
+        Answers, FrameEvent, GateThresholds, OverallThresholds, RunMeta, VlmEvent, VlmMatch, compute_set_diff, evaluate_set_gate,
     };
 
     struct TempDir(PathBuf);
@@ -177,6 +199,10 @@ mod tests {
 
     /// Every frame should say there's a car.
     fn report(name: &str, base: Clips, cand: Clips, rules: &GateThresholds) -> String {
+        overall_report(name, base, cand, rules, &OverallThresholds::default())
+    }
+
+    fn overall_report(name: &str, base: Clips, cand: Clips, rules: &GateThresholds, overall: &OverallThresholds) -> String {
         let dir = TempDir::new(name);
         let (a, b) = (dir.0.join("a"), dir.0.join("b"));
         save(&a, "v1", base);
@@ -185,7 +211,7 @@ mod tests {
         let answers = Answers { frames: (0..10).map(|i| (i, serde_json::json!({ "car": true }))).collect() };
         let all: BTreeMap<_, _> = base.iter().map(|(c, _)| (c.unwrap_or_default().to_string(), answers.clone())).collect();
         set.add_answers(&a, &b, &all).unwrap();
-        gate_markdown(&set, &evaluate_set_gate(&set, rules))
+        gate_markdown(&set, &evaluate_set_gate(&set, rules, overall))
     }
 
     fn rules() -> GateThresholds {
@@ -255,6 +281,35 @@ mod tests {
             ],
         );
         assert_eq!(text.matches("<details>").count(), 1, "{text}");
+    }
+
+    #[test]
+    fn overall_rules_show_mistakes_and_change_over_all_clips() {
+        let names = ["a", "b", "c", "d", "e"];
+        let clips = |bad: usize| -> Vec<_> { names.iter().enumerate().map(|(i, n)| (Some(*n), i >= bad)).collect() };
+        let overall = OverallThresholds {
+            answer_accuracy_min: Some(0.5),
+            answer_value_recall_decrease_max: Some(0.1),
+            ..Default::default()
+        };
+        let text = overall_report("overall", &clips(0), &clips(1), &GateThresholds::default(), &overall);
+        assert!(text.starts_with("### `streamdiff` gate: FAIL\n\n1 of 2 overall rules passed.\n"), "{text}");
+        assert_has(
+            &text,
+            &[
+                "| `answer_accuracy_min` | 1.000 | 0.800 | 0.500 | 0 -> 10 of 50 | -20.0 points (",
+                " to +0.0) | PASS |",
+                "| `answer_value_recall_decrease_max` | - | 0.200 | 0.100 | 0 -> 10 of 50 |",
+                "**FAIL**, worst: `car = true, 50 frames` |",
+                "Too close to call: with other clips like these, answer_value_recall_decrease_max could",
+                // It has no rules, so it didn't really pass.
+                "| `a` | no rules of its own |  |",
+            ],
+        );
+        assert!(!text.contains("Quality wasn't checked"), "{text}");
+        // Both kinds of rules at once.
+        let text = overall_report("overall-both", &clips(0), &clips(1), &rules(), &overall);
+        assert_has(&text, &["4 of 5 clips passed, 1 of 2 overall rules passed.", "| `b` | PASS |"]);
     }
 
     #[test]

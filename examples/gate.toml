@@ -41,3 +41,10 @@ deadline_miss_rate_max = 0.10
 # allow_hardware_mismatch = true
 # allow_same_model_file = true     # the runs have different model labels but only the settings changed
 # allow_frame_mismatch = true      # the runs may use different max_frames, warmup or sampling
+
+# Rules for all the clips of a set together, instead of each clip on its own. Only for [[clips]].
+# [overall]
+# recall_min = 0.80
+# class_recall_decrease_max = 0.05
+# answer_accuracy_decrease_max = 0.02
+# answer_value_recall_min = 0.80

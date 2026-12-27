@@ -3,7 +3,7 @@ use crate::answers::{
 };
 use crate::average_precision::AveragePrecision;
 use crate::clips::{ClipDiff, compute_set_diff};
-use crate::config::{ClockMode, GateThresholds};
+use crate::config::{ClockMode, DEFAULT_SCORED_FRAMES_MIN, GateThresholds, OverallThresholds};
 use crate::detection_diff::{DetectedBox, DetectionAgreement, FrameDetections, compare_detections};
 use crate::labels::{Accuracy, ClassAccuracy, FrameSizes, Labels};
 use crate::noise::{self, Noise};
@@ -31,9 +31,6 @@ const MAX_NOISE_EXCUSE: f64 = 2.0;
 /// otherwise. A model that drops most frames could otherwise score well on the few it kept.
 const DEFAULT_COMPARED_FRAMES_MIN: f64 = 0.9;
 
-/// Quality scores need this many frames, unless a rule says otherwise. A perfect score on a frame
-/// or two says nothing.
-const DEFAULT_SCORED_FRAMES_MIN: u64 = 10;
 
 /// Metrics about a run's output, as opposed to its speed.
 const OUTPUT_METRICS: [&str; 9] = [
@@ -1067,7 +1064,7 @@ fn mean(values: &[f64]) -> Option<f64> {
     Some(values.iter().sum::<f64>() / values.len() as f64)
 }
 
-fn yes_no_check(rule: &str, passed: bool) -> GateCheck {
+pub(crate) fn yes_no_check(rule: &str, passed: bool) -> GateCheck {
     GateCheck {
         rule: rule.to_string(),
         limit: 1.0,
@@ -1084,6 +1081,16 @@ fn yes_no_check(rule: &str, passed: bool) -> GateCheck {
 
 /// Fails closed: a rule whose metric is missing fails, and so does a gate with no rules.
 pub fn evaluate_gate(report: &DiffReport, thresholds: &GateThresholds) -> GateResult {
+    evaluate_clip(report, thresholds, &OverallThresholds::default())
+}
+
+/// Like `evaluate_gate`, for a clip that `overall` rules use too. Those are judged elsewhere, but the
+/// clip still has to be usable for them, e.g. with enough frames that both runs processed.
+pub(crate) fn evaluate_clip(
+    report: &DiffReport,
+    thresholds: &GateThresholds,
+    overall: &OverallThresholds,
+) -> GateResult {
     let base = &report.baseline;
     let cand = &report.candidate;
 
@@ -1212,10 +1219,10 @@ pub fn evaluate_gate(report: &DiffReport, thresholds: &GateThresholds) -> GateRe
         || thresholds.track_frag_rate_increase.is_some();
     let compared_limit = thresholds
         .compared_frames_min
-        .or(has_quality_rule.then_some(DEFAULT_COMPARED_FRAMES_MIN));
+        .or((has_quality_rule || overall.has_rules()).then_some(DEFAULT_COMPARED_FRAMES_MIN));
     let compared_share = report.min_over_repeats(|r| {
-        let labeled = r.accuracy.as_ref().filter(|_| has_label_rule).and_then(|a| a.compared_share);
-        let answered = r.answers.as_ref().filter(|_| has_answer_rule).and_then(|a| a.compared_share);
+        let labeled = r.accuracy.as_ref().filter(|_| has_label_rule || overall.judges_labels()).and_then(|a| a.compared_share);
+        let answered = r.answers.as_ref().filter(|_| has_answer_rule || overall.judges_answers()).and_then(|a| a.compared_share);
         let all = r.compared_share?;
         Some(all.min(labeled.unwrap_or(all)).min(answered.unwrap_or(all)))
     });
@@ -1455,8 +1462,8 @@ pub fn evaluate_gate(report: &DiffReport, thresholds: &GateThresholds) -> GateRe
         checks.push(yes_no_check("same_frames", same));
     }
 
-    let passed = has_rules && checks.iter().all(|c| c.passed);
-    GateResult { passed, quality_checked: has_quality_rule, checks }
+    let passed = (has_rules || overall.has_rules()) && checks.iter().all(|c| c.passed);
+    GateResult { passed, quality_checked: has_quality_rule || overall.has_rules(), checks }
 }
 
 /// Stats of the latest run, with latency, drops and errors combined over all of `run_ids`.
