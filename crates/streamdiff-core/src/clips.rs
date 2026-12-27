@@ -1,9 +1,10 @@
 //! Compares and gates sets of clips, one clip at a time.
 
 use crate::answers::{Answers, ValueRecall, VlmMatch};
-use crate::config::GateThresholds;
-use crate::diff::{DiffReport, GateCheck, MetricDelta, diff_runs, evaluate_gate, has_column, metric_delta};
+use crate::config::{GateThresholds, OverallThresholds};
+use crate::diff::{DiffReport, GateCheck, MetricDelta, diff_runs, evaluate_clip, has_column, metric_delta};
 use crate::labels::Labels;
+use crate::overall::{OverallCheck, evaluate_overall};
 use crate::store::{STARTING, open_read_only};
 use anyhow::{Context, Result, bail};
 use duckdb::Connection;
@@ -42,12 +43,14 @@ pub struct ClipGate {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct SetGate {
-    /// Every clip passed and none is missing.
+    /// Every clip and every overall rule passed, and no clip is missing.
     pub passed: bool,
     /// Whether any rule judges the results themselves, rather than only speed, drops and errors.
     pub quality_checked: bool,
     pub missing_clips: Vec<MissingClip>,
     pub clips: Vec<ClipGate>,
+    /// Rules for all the clips together. Empty if there are none.
+    pub overall: Vec<OverallCheck>,
 }
 
 /// Compares the latest runs in two files, clip by clip. See `compute_diff` for the options.
@@ -289,13 +292,15 @@ impl SetDiff {
 
 /// Applies every rule to every clip, so a bad clip can't hide behind good ones. Fails closed, like
 /// `evaluate_gate`, except that a clip with nothing in it is allowed to have no detection scores.
-pub fn evaluate_set_gate(set: &SetDiff, thresholds: &GateThresholds) -> SetGate {
+///
+/// `overall` rules are judged once, on all the clips together.
+pub fn evaluate_set_gate(set: &SetDiff, thresholds: &GateThresholds, overall: &OverallThresholds) -> SetGate {
     let mut quality_checked = false;
     let mut clips: Vec<ClipGate> = set
         .clips
         .iter()
         .map(|c| {
-            let result = evaluate_gate(&c.diff, thresholds);
+            let result = evaluate_clip(&c.diff, thresholds, overall);
             quality_checked |= result.quality_checked;
             ClipGate { clip: c.clip.clone(), passed: result.passed, checks: result.checks }
         })
@@ -323,11 +328,15 @@ pub fn evaluate_set_gate(set: &SetDiff, thresholds: &GateThresholds) -> SetGate 
         }
     }
 
+    let overall = evaluate_overall(&set.clips, overall);
     SetGate {
-        passed: set.missing_clips.is_empty() && clips.iter().all(|c| c.passed),
+        passed: set.missing_clips.is_empty()
+            && clips.iter().all(|c| c.passed)
+            && overall.iter().all(|c| c.check.passed),
         quality_checked,
         missing_clips: set.missing_clips.clone(),
         clips,
+        overall,
     }
 }
 
@@ -539,7 +548,7 @@ mod tests {
         let mut rules: GateThresholds = toml::from_str(rules).unwrap();
         // The fixtures are too short for the default minimum.
         rules.scored_frames_min.get_or_insert(0);
-        evaluate_set_gate(set, &rules)
+        evaluate_set_gate(set, &rules, &OverallThresholds::default())
     }
 
     /// The clips that failed, with the rules they failed.
@@ -681,6 +690,80 @@ mod tests {
         assert_eq!(result.passed, failed.is_empty());
         assert!(failed.iter().all(|(clip, _)| *clip == "other"));
         failed.into_iter().flat_map(|(_, rules)| rules).map(str::to_string).collect()
+    }
+
+    fn overall(set: &SetDiff, rules: &str) -> SetGate {
+        evaluate_set_gate(set, &GateThresholds::default(), &toml::from_str(rules).unwrap())
+    }
+
+    fn failed_overall(gate: &SetGate) -> Vec<&str> {
+        gate.overall.iter().filter(|c| !c.check.passed).map(|c| c.check.rule.as_str()).collect()
+    }
+
+    #[test]
+    fn overall_rules_add_up_the_clips() {
+        let names = ["a", "b", "c", "d"];
+        let base = names.map(|n| run(n, Some(0.0)));
+        // Clip d is wrong on all 5 of its frames, out of 20.
+        let cand = names.map(|n| run(n, Some(if n == "d" { 70.0 } else { 0.0 })));
+        let (dir, mut set) = compare(&names, &base, &cand);
+        let all = names.map(|n| (n.to_string(), labels(Some(0.0), 0))).into();
+        set.add_labels(&dir.0.join("a"), &dir.0.join("b"), &all).unwrap();
+
+        let rules = "recall_min = 0.7\nprecision_min = 0.7\nclass_recall_min = 0.7\nrecall_decrease_max = 0.25\ndet_agreement_min = 0.6";
+        let result = overall(&set, rules);
+        assert!(result.passed && result.quality_checked, "{:?}", failed_overall(&result));
+        let recall = result.overall.iter().find(|c| c.check.rule == "recall_min").unwrap();
+        assert_eq!((recall.check.baseline, recall.check.actual), (Some(1.0), Some(0.75)));
+        assert_eq!(recall.candidate_count, Some(crate::overall::Tally { right: 15.0, total: 20.0 }));
+        assert_eq!(recall.change, Some(-0.25));
+        // 15 objects that both found, and 5 more in each run.
+        let agreement = result.overall.iter().find(|c| c.check.rule == "det_agreement_min").unwrap();
+        assert_eq!(agreement.check.actual, Some(0.6));
+        assert_eq!(agreement.baseline_count, None);
+
+        let strict = "recall_min = 0.8\nclass_precision_decrease_max = 0.2\nclass_recall_min = 0.7";
+        assert_eq!(failed_overall(&overall(&set, strict)), ["recall_min", "class_precision_decrease_max"]);
+        // Clip d can't hide from the rules for each clip.
+        let both = evaluate_set_gate(&set, &toml::from_str("recall_min = 0.7\nscored_frames_min = 5").unwrap(), &toml::from_str("recall_min = 0.7").unwrap());
+        assert!(!both.passed && both.overall.iter().all(|c| c.check.passed));
+        assert_eq!(failures(&both), [("d", vec!["recall_min"])]);
+    }
+
+    #[test]
+    fn overall_rules_fail_without_enough_to_judge() {
+        let names = ["a", "b"];
+        let runs = || names.map(|n| run(n, Some(0.0)));
+        let (dir, mut set) = compare(&names, &runs(), &runs());
+        // No labels at all, then for one clip only.
+        assert_eq!(failed_overall(&overall(&set, "recall_min = 0.5")), ["recall_min", "scored_frames_min", "all_clips_scored"]);
+        let one = BTreeMap::from([("a".to_string(), labels(Some(0.0), 0))]);
+        set.add_labels(&dir.0.join("a"), &dir.0.join("b"), &one).unwrap();
+        let result = overall(&set, "recall_min = 0.5\nscored_frames_min = 5");
+        assert_eq!(failed_overall(&result), ["all_clips_scored"]);
+        assert_eq!(result.overall.last().unwrap().check.worst.as_deref(), Some("b"));
+        // 10 frames in all is enough, though each clip only has 5.
+        assert!(overall(&set, "det_agreement_min = 0.9").passed);
+        // Too few objects leaves the rule with nothing to judge.
+        assert!(!overall(&set, "class_recall_min = 0.5\nclass_objects_min = 6\nscored_frames_min = 5").passed);
+        assert!(!overall(&set, "class_objects_min = 6").passed, "no rules");
+        // A clip that one run never recorded.
+        let (_dir, set) = compare(&names, &runs(), &runs()[..1]);
+        assert!(!overall(&set, "det_agreement_min = 0.1\nscored_frames_min = 1").passed);
+    }
+
+    #[test]
+    fn overall_rules_still_need_usable_clips() {
+        let runs = || [run("a", Some(0.0)), run("b", Some(0.0))];
+        let dir = TempDir::new();
+        save(&dir.0.join("a"), "1", &["a", "b"], &runs());
+        save(&dir.0.join("b"), "1", &["a", "b"], &runs());
+        let conn = Connection::open(dir.0.join("b")).unwrap();
+        conn.execute_batch("UPDATE frame_events SET dropped = true WHERE frame_idx > 1 AND run_id LIKE '1-1%'").unwrap();
+        drop(conn);
+        let result = overall(&diff(&dir).unwrap(), "det_agreement_min = 0.9\nscored_frames_min = 5");
+        assert!(!result.passed && failed_overall(&result).is_empty());
+        assert_eq!(failures(&result), [("b", vec!["compared_frames_min"])]);
     }
 
     #[test]

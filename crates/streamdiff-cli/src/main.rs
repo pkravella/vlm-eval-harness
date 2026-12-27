@@ -6,8 +6,8 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use streamdiff_core::{
     Accuracy, AccuracyReport, AnswerReport, Answers, BUILD_PROFILE, Clip, DiffReport, EvalConfig, GateCheck, GateConfig, IdSwitch,
-    Labels, MIN_RUNS, MetricDelta, Noise, QueryTable, RunStats, RunSummary, SetDiff, SetGate, SetValueRecall, SetupChange,
-    TOOL_VERSION, ValueRecall, VlmMatch, WrongAnswer, compute_set_diff, evaluate_set_gate, hide_passwords, load_clip_answers,
+    Labels, MIN_CLIPS_FOR_RANGE, MIN_RUNS, MetricDelta, Noise, OverallCheck, QueryTable, RunStats, RunSummary, SetDiff, SetGate, SetValueRecall, SetupChange,
+    TOOL_VERSION, Tally, ValueRecall, VlmMatch, WrongAnswer, compute_set_diff, evaluate_set_gate, hide_passwords, load_clip_answers,
     load_clip_labels, mark_starting, run_eval, run_query,
 };
 
@@ -321,7 +321,10 @@ fn real_main() -> Result<ExitCode> {
         } => {
             let gate_cfg = GateConfig::from_path(&rules)?;
             let set = compare(&baseline, &candidate, &window, &vlm, &det_classes, &labels)?;
-            let result = evaluate_set_gate(&set, &gate_cfg.thresholds);
+            if set.single().is_some() && gate_cfg.overall.has_rules() {
+                bail!("[overall] rules are for sets of clips, but these runs have a single video; put the rules in [thresholds]");
+            }
+            let result = evaluate_set_gate(&set, &gate_cfg.thresholds, &gate_cfg.overall);
 
             match (format, set.single()) {
                 (OutputFormat::Json, Some(report)) => {
@@ -422,6 +425,123 @@ fn check_rows(checks: &[GateCheck]) -> (Vec<[String; 6]>, usize) {
         [c.rule.clone(), show(c.baseline), show(c.actual), format!("{:.3}", c.limit), status.to_string(), worst]
     });
     (rows.collect(), checks.len() - shown.len())
+}
+
+/// Rules over all the clips: rule, baseline, actual, limit, mistakes, change, status and worst part.
+fn overall_rows(checks: &[OverallCheck]) -> Vec<[String; 8]> {
+    let rows = checks.iter().filter_map(|c| {
+        let [rule, baseline, actual, limit, status, worst] = check_rows(std::slice::from_ref(&c.check)).0.pop()?;
+        Some([rule, baseline, actual, limit, fmt_mistakes(c), fmt_change(c), status, worst])
+    });
+    rows.collect()
+}
+
+/// `36 -> 64 of 85`, or `3 of 40 -> 5 of 38` if the two sides have different totals.
+fn fmt_mistakes(c: &OverallCheck) -> String {
+    // Repeats are averaged, so these aren't always whole numbers.
+    let number = |v: f64| format!("{}", (v * 10.0).round() / 10.0);
+    let wrong = |t: &Tally| number(t.total - t.right);
+    match (&c.baseline_count, &c.candidate_count) {
+        (Some(b), Some(c)) if b.total == c.total => format!("{} -> {} of {}", wrong(b), wrong(c), number(c.total)),
+        (Some(b), Some(c)) => {
+            format!("{} of {} -> {} of {}", wrong(b), number(b.total), wrong(c), number(c.total))
+        }
+        (None, Some(c)) => format!("{} of {}", wrong(c), number(c.total)),
+        _ => "-".to_string(),
+    }
+}
+
+/// `-3.1 points (-10.0 to +5.2)`
+fn fmt_change(c: &OverallCheck) -> String {
+    // Adding 0 turns -0.0 into 0.0.
+    let points = |v: f64| format!("{:+.1}", (v * 1000.0).round() / 10.0 + 0.0);
+    match (c.change, c.change_range) {
+        (Some(change), Some([lo, hi])) => format!("{} points ({} to {})", points(change), points(lo), points(hi)),
+        (Some(change), None) => format!("{} points", points(change)),
+        _ => "-".to_string(),
+    }
+}
+
+/// What to know about the rules over all the clips.
+fn overall_notes(checks: &[OverallCheck]) -> Vec<String> {
+    let mut notes = Vec::new();
+    for c in checks.iter().filter(|c| !c.check.too_few.is_empty()) {
+        let names: Vec<String> = c.check.too_few.iter().map(|n| shorten(n)).collect();
+        notes.push(format!("Too few to judge for {}: {}.", c.check.rule, names.join("; ")));
+    }
+    if checks.iter().any(|c| c.change_range.is_some()) {
+        notes.push(
+            "The range is where the change lands in 95% of random draws of these clips. It treats every clip as independent, so it's too narrow if several show the same scene.".to_string()
+        );
+    } else if checks.iter().any(|c| c.change.is_some()) {
+        notes.push(format!(
+            "There's no range for the change, since that takes at least {MIN_CLIPS_FOR_RANGE} clips with data for the rule."
+        ));
+    }
+    let too_close: Vec<&str> = checks
+        .iter()
+        .filter(|c| c.check.rule.ends_with("_decrease_max"))
+        // The rule fails below this change.
+        .filter(|c| c.change_range.is_some_and(|[lo, hi]| lo < -c.check.limit && hi >= -c.check.limit))
+        .map(|c| c.check.rule.as_str())
+        .collect();
+    if !too_close.is_empty() {
+        notes.push(format!(
+            "Too close to call: with other clips like these, {} could have gone the other way. More clips would help.",
+            too_close.join(", ")
+        ));
+    }
+    for c in checks.iter().filter(|c| !c.check.passed) {
+        match c.check.rule.as_str() {
+            "all_clips_scored" => notes.push(format!(
+                "These clips have nothing for some of the overall rules, so the totals would leave them out: {}. Check their labels or expected answers.",
+                c.check.worst.as_deref().unwrap_or("-")
+            )),
+            "scored_frames_min" => notes.push(format!(
+                "The overall scores rest on fewer than {} frames, which is too few to trust. Use more frames or labels, or set scored_frames_min in [overall].",
+                c.check.limit
+            )),
+            _ => {}
+        }
+    }
+    notes
+}
+
+/// Whether the rules file only has overall rules, so a clip that passes wasn't judged on its own.
+fn only_overall_rules(result: &SetGate) -> bool {
+    !result.overall.is_empty() && result.clips.iter().flat_map(|c| &c.checks).all(|c| c.built_in)
+}
+
+/// `5 of 8 clips passed, 2 of 4 overall rules failed`
+fn fmt_set_result(result: &SetGate) -> String {
+    let total = result.clips.len() + result.missing_clips.len();
+    let passed = result.clips.iter().filter(|c| c.passed).count();
+    let clips = if only_overall_rules(result) {
+        let unusable = total - passed;
+        (unusable > 0).then(|| format!("{unusable} of {total} clips can't be used"))
+    } else {
+        Some(format!("{passed} of {total} clips passed"))
+    };
+    let rules: Vec<_> = result.overall.iter().filter(|c| !c.check.built_in || !c.check.passed).collect();
+    let good = rules.iter().filter(|c| c.check.passed).count();
+    let overall = (!rules.is_empty()).then(|| format!("{good} of {} overall rules passed", rules.len()));
+    clips.into_iter().chain(overall).collect::<Vec<_>>().join(", ")
+}
+
+fn print_overall(checks: &[OverallCheck]) {
+    let mut rows = vec![["ALL CLIPS", "BASELINE", "ACTUAL", "LIMIT", "MISTAKES", "CHANGE", "STATUS", ""].map(str::to_string)];
+    rows.extend(overall_rows(checks));
+    let width = |i: usize| rows.iter().map(|r| r[i].chars().count()).max().unwrap_or(0);
+    let widths: [usize; 6] = std::array::from_fn(width);
+    println!();
+    for [rule, cells @ .., status, worst] in &rows {
+        let cells: Vec<String> = cells.iter().zip(&widths[1..]).map(|(c, w)| format!("{c:>w$}")).collect();
+        let worst = if worst.is_empty() { String::new() } else { format!("  (worst: {worst})") };
+        println!("{rule:<width$}  {}  {status}{worst}", cells.join("  "), width = widths[0]);
+    }
+    for note in overall_notes(checks) {
+        println!("\n{note}");
+    }
 }
 
 fn print_checks(checks: &[GateCheck], report: &DiffReport, quality_checked: bool) {
@@ -741,6 +861,7 @@ fn print_set_gate(set: &SetDiff, result: &SetGate) {
             gate.checks.iter().filter(|c| !c.passed).map(|c| c.rule.as_str()).collect();
         let status = match gate.passed {
             true if gate.checks.iter().any(|c| c.within_noise) => "PASS (within noise)".to_string(),
+            true if only_overall_rules(result) => "no rules of its own".to_string(),
             true => "PASS".to_string(),
             false if failed.is_empty() => "FAIL (no rules)".to_string(),
             false => format!("FAIL: {}", failed.join(", ")),
@@ -759,15 +880,16 @@ fn print_set_gate(set: &SetDiff, result: &SetGate) {
             print_checks(&gate.checks, &clip.diff, result.quality_checked);
         }
     }
-    let total = result.clips.len() + result.missing_clips.len();
-    let passed = result.clips.iter().filter(|c| c.passed).count();
+    if !result.overall.is_empty() {
+        print_overall(&result.overall);
+    }
     if result.clips.iter().any(|c| !c.passed && c.checks.iter().all(|c| c.passed)) {
         println!("\nFAIL: the rules file sets no thresholds");
     } else {
         if !result.quality_checked {
             println!("\n{QUALITY_NOT_CHECKED}");
         }
-        println!("\n{}: {passed} of {total} clips passed", if result.passed { "PASS" } else { "FAIL" });
+        println!("\n{}: {}", if result.passed { "PASS" } else { "FAIL" }, fmt_set_result(result));
     }
 }
 

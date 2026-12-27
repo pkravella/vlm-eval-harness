@@ -308,10 +308,102 @@ impl GateThresholds {
     }
 }
 
+/// Quality scores need this many frames, unless a rule says otherwise. A perfect score on a frame
+/// or two says nothing.
+pub(crate) const DEFAULT_SCORED_FRAMES_MIN: u64 = 10;
+
+/// Rules for all the clips of a set together. They mean the same as in `GateThresholds`, but count
+/// every frame or object of every clip.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OverallThresholds {
+    pub det_agreement_min: Option<f64>,
+    pub vlm_event_agreement_min: Option<f64>,
+    pub recall_min: Option<f64>,
+    pub precision_min: Option<f64>,
+    pub recall_decrease_max: Option<f64>,
+    pub precision_decrease_max: Option<f64>,
+    pub class_recall_min: Option<f64>,
+    pub class_precision_min: Option<f64>,
+    pub class_recall_decrease_max: Option<f64>,
+    pub class_precision_decrease_max: Option<f64>,
+    pub answer_accuracy_min: Option<f64>,
+    pub answer_accuracy_decrease_max: Option<f64>,
+    pub answer_value_recall_min: Option<f64>,
+    pub answer_value_recall_decrease_max: Option<f64>,
+    /// These three count over all the clips too.
+    pub scored_frames_min: Option<u64>,
+    pub class_objects_min: Option<u64>,
+    pub answer_value_frames_min: Option<u64>,
+}
+
+impl OverallThresholds {
+    pub(crate) fn judges_labels(&self) -> bool {
+        [
+            self.recall_min,
+            self.precision_min,
+            self.recall_decrease_max,
+            self.precision_decrease_max,
+            self.class_recall_min,
+            self.class_precision_min,
+            self.class_recall_decrease_max,
+            self.class_precision_decrease_max,
+        ]
+        .iter()
+        .any(Option::is_some)
+    }
+
+    pub(crate) fn judges_answers(&self) -> bool {
+        [
+            self.answer_accuracy_min,
+            self.answer_accuracy_decrease_max,
+            self.answer_value_recall_min,
+            self.answer_value_recall_decrease_max,
+        ]
+        .iter()
+        .any(Option::is_some)
+    }
+
+    pub fn has_rules(&self) -> bool {
+        self.judges_labels()
+            || self.judges_answers()
+            || self.det_agreement_min.is_some()
+            || self.vlm_event_agreement_min.is_some()
+    }
+
+    fn validate(&self) -> Result<()> {
+        // The limits have the same valid ranges as the rules for single clips.
+        GateThresholds {
+            det_agreement_min: self.det_agreement_min,
+            vlm_event_agreement_min: self.vlm_event_agreement_min,
+            recall_min: self.recall_min,
+            precision_min: self.precision_min,
+            recall_decrease_max: self.recall_decrease_max,
+            precision_decrease_max: self.precision_decrease_max,
+            class_recall_min: self.class_recall_min,
+            class_precision_min: self.class_precision_min,
+            class_recall_decrease_max: self.class_recall_decrease_max,
+            class_precision_decrease_max: self.class_precision_decrease_max,
+            answer_accuracy_min: self.answer_accuracy_min,
+            answer_accuracy_decrease_max: self.answer_accuracy_decrease_max,
+            answer_value_recall_min: self.answer_value_recall_min,
+            answer_value_recall_decrease_max: self.answer_value_recall_decrease_max,
+            ..Default::default()
+        }
+        .validate()
+        .context("in [overall]")
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct GateConfig {
+    /// For a single video, or each clip of a set on its own.
+    #[serde(default)]
     pub thresholds: GateThresholds,
+    /// For all the clips of a set together.
+    #[serde(default)]
+    pub overall: OverallThresholds,
 }
 
 impl GateConfig {
@@ -323,6 +415,7 @@ impl GateConfig {
         config
             .thresholds
             .validate()
+            .and_then(|()| config.overall.validate())
             .with_context(|| format!("invalid gate config {}", path.display()))?;
         Ok(config)
     }
@@ -570,6 +663,23 @@ mod tests {
         ))
         .unwrap();
         assert!(cfg.check_clips().unwrap_err().to_string().contains("gone.mp4"));
+    }
+
+    #[test]
+    fn overall_rules_are_checked_like_the_others() {
+        let load = |text: &str| {
+            let path = std::env::temp_dir().join(format!("streamdiff-{}.toml", uuid::Uuid::new_v4()));
+            fs::write(&path, text).unwrap();
+            let result = GateConfig::from_path(&path);
+            fs::remove_file(&path).unwrap();
+            result.map_err(|e| format!("{e:#}"))
+        };
+        assert!(load("[overall]\nrecall_min = 0.9").unwrap().overall.has_rules());
+        assert!(!load("[thresholds]\nrecall_min = 0.9").unwrap().overall.has_rules());
+        let err = load("[overall]\nrecall_min = 90").unwrap_err();
+        assert!(err.contains("[overall]") && err.contains("between 0 and 1"), "{err}");
+        // Latency can't be added up over clips.
+        assert!(load("[overall]\nlatency_p95_pct_increase = 15.0").is_err());
     }
 
     #[test]

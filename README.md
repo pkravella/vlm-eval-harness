@@ -133,12 +133,36 @@ cargo run --release -- diff baseline.duckdb candidate.duckdb --clip street
 ```
 
 - `diff` shows one row per clip and an average that counts every clip equally. With `--answers`, it also shows how often each expected value was given over all the clips, and which clip dropped the most. `--clip` shows a clip in full.
-- `gate` checks every rule on every clip and passes only if they all pass, so a bad clip can't hide in the average. It also fails if either run is missing a clip. If you add a clip, record the baseline again.
+- `gate` checks every rule in `[thresholds]` on every clip and passes only if they all pass, so a bad clip can't hide in the average. To judge the set as a whole, see [rules for all clips together](#rules-for-all-clips-together). It also fails if either run is missing a clip. If you add a clip, record the baseline again.
 - More clips means more chances for latency to be over the limit by luck, so use `--repeat` with latency rules. Each repeat goes through all the clips.
 - `--labels` and `--answers` take a folder with a file for each clip, named after it: `street.txt` or `street.json` for labels, `street.jsonl` for answers. A clip without a file fails the rules that need one.
 - A clip can be empty on purpose, to check for false alarms. If neither run finds anything, `det_agreement_min` skips that clip, as long as the rule has data on another one. Recall, precision and tracking rules do the same if the labels say the clip is empty. That takes COCO labels, since MOT files can't be empty.
 - `max_frames` and `warmup_frames` apply to each clip. The model is loaded again for each one, so no state carries over.
 - In SQL, `runs.clip` has the clip's name. The JSON output for a set lists its clips under `clips`, or `diff.clips` and `gate.clips` for `gate`.
+
+### Rules for all clips together
+
+A clip often has only a few labeled objects, so one mistake can fail it, and one problem can fail every clip that shows the same scene. Rules under `[overall]` add up all the clips first:
+
+```toml
+[overall]
+answer_accuracy_decrease_max = 0.02
+answer_value_recall_min = 0.80
+```
+
+```text
+ALL CLIPS                BASELINE  ACTUAL  LIMIT         MISTAKES                       CHANGE  STATUS
+answer_value_recall_min     0.576   0.247  0.800   36 -> 64 of 85  -32.9 points (-54.7 to +0.0)  FAIL  (worst: car = true, 85 frames)
+```
+
+- The rules are the ones for agreement, recall, precision and expected answers, including the `class_` and `answer_value_` rules. Latency, average precision and tracking are only judged clip by clip.
+- `[thresholds]` and `[overall]` can be used together or alone, and the gate passes only if both do. With only `[overall]`, each clip still has to be complete, use the same video in both runs, and so on.
+- Every frame or object counts equally, so long clips count for more. That's different from the average in `diff`, which counts every clip equally.
+- **Mistakes** are the baseline's and the candidate's: missed objects for recall, wrong detections for precision, wrong fields for answers. `answer_accuracy` is averaged over frames, so it can differ slightly from what the count gives.
+- **Change** is the candidate's score minus the baseline's. The range in brackets shows how much it depends on which clips you picked: it covers 95% of random draws of them. It needs at least 5 clips with data. With fewer than a few dozen it's rough, and it's too narrow if several clips show the same scene.
+- The range doesn't decide anything. If it reaches both sides of a `decrease` limit, the gate says the result is too close to call.
+- `scored_frames_min`, `class_objects_min` and `answer_value_frames_min` count over all the clips when they're in `[overall]`.
+- The gate fails if a clip has no labels or answers for these rules, since the totals would leave it out.
 
 ### Scoring against labels
 
