@@ -87,12 +87,15 @@ impl OnnxYoloRunner {
             .map(|i| i.name().to_string())
             .context("ONNX model has no inputs")?;
 
-        let metadata = session
-            .metadata()
-            .map_err(|e| anyhow::anyhow!("failed to read the metadata of {}: {e}", opts.model_path))?;
+        let metadata = session.metadata().map_err(|e| {
+            anyhow::anyhow!("failed to read the metadata of {}: {e}", opts.model_path)
+        })?;
         // Ultralytics exports say what they're for.
         if let Some(task) = metadata.custom("task").filter(|t| t != "detect") {
-            bail!("{} is a '{task}' model, but onnx_yolo only runs detection models", opts.model_path);
+            bail!(
+                "{} is a '{task}' model, but onnx_yolo only runs detection models",
+                opts.model_path
+            );
         }
         let class_count = metadata
             .custom("names")
@@ -101,7 +104,9 @@ impl OnnxYoloRunner {
             .filter(|n| *n > 0);
         drop(metadata);
 
-        let tracker = opts.enable_tracking.then(|| ByteTracker::new(opts.tracker_config()));
+        let tracker = opts
+            .enable_tracking
+            .then(|| ByteTracker::new(opts.tracker_config()));
 
         Ok(Self {
             session,
@@ -213,11 +218,17 @@ fn accelerator() -> (Option<Accelerator>, &'static str) {
     use ort::ep::ExecutionProvider;
 
     #[cfg(feature = "tensorrt")]
-    return (Some(|b| ort::ep::TensorRT::default().register(b)), "ort-tensorrt");
+    return (
+        Some(|b| ort::ep::TensorRT::default().register(b)),
+        "ort-tensorrt",
+    );
     #[cfg(feature = "cuda")]
     return (Some(|b| ort::ep::CUDA::default().register(b)), "ort-cuda");
     #[cfg(feature = "coreml")]
-    return (Some(|b| ort::ep::CoreML::default().register(b)), "ort-coreml");
+    return (
+        Some(|b| ort::ep::CoreML::default().register(b)),
+        "ort-coreml",
+    );
     (None, "ort-cpu")
 }
 
@@ -252,7 +263,10 @@ pub fn letterbox_rgb_to_nchw(
 ) -> Result<(Vec<f32>, LetterboxTransform)> {
     let expected = (src_w as usize) * (src_h as usize) * 3;
     if rgb.len() != expected {
-        bail!("RGB buffer mismatch: expected {expected} bytes, got {}", rgb.len());
+        bail!(
+            "RGB buffer mismatch: expected {expected} bytes, got {}",
+            rgb.len()
+        );
     }
     if src_w == 0 || src_h == 0 || dst == 0 {
         bail!("invalid image dimensions for letterbox");
@@ -346,7 +360,12 @@ fn check_output_layout(dims: &[i64], input_size: u32, class_count: Option<usize>
         return Ok(()); // The decoder rejects these itself.
     };
     // One box per cell of grids with strides 8, 16 and 32, and 64 in larger models.
-    let cells = |strides: &[i64]| strides.iter().map(|s| (input_size as i64 / s).pow(2)).sum::<i64>();
+    let cells = |strides: &[i64]| {
+        strides
+            .iter()
+            .map(|s| (input_size as i64 / s).pow(2))
+            .sum::<i64>()
+    };
     let grids = [cells(&[8, 16, 32]), cells(&[8, 16, 32, 64])];
     // Older models predict three boxes per cell.
     if grids.iter().any(|g| d1.max(d2) == 3 * g) {
@@ -367,7 +386,9 @@ fn check_output_layout(dims: &[i64], input_size: u32, class_count: Option<usize>
         );
     }
     if d2 == 6 {
-        bail!("output shape {dims:?} is ambiguous; export the model without swapping its output's axes");
+        bail!(
+            "output shape {dims:?} is ambiguous; export the model without swapping its output's axes"
+        );
     }
     Ok(())
 }
@@ -401,8 +422,13 @@ pub fn decode_yolo_output(
             if score < conf_thresh {
                 continue;
             }
-            let (x1, y1, x2, y2) =
-                unletterbox(data[base], data[base + 1], data[base + 2], data[base + 3], lb);
+            let (x1, y1, x2, y2) = unletterbox(
+                data[base],
+                data[base + 1],
+                data[base + 2],
+                data[base + 3],
+                lb,
+            );
             if x2 > x1 && y2 > y1 {
                 boxes.push(DecodedBox {
                     x1,
@@ -549,16 +575,11 @@ mod tests {
         // Anchors 0 and 1 heavily overlap on class 0; anchor 2 is class 1; anchors 3..7 are below thresh.
         let data = vec![
             // cx
-            100.0, 102.0, 200.0, 0.0, 0.0, 0.0, 0.0, 0.0,
-            // cy
-            100.0, 100.0, 200.0, 0.0, 0.0, 0.0, 0.0, 0.0,
-            // w
-            50.0, 50.0, 40.0, 10.0, 10.0, 10.0, 10.0, 10.0,
-            // h
-            50.0, 50.0, 40.0, 10.0, 10.0, 10.0, 10.0, 10.0,
-            // class 0
-            0.9, 0.8, 0.1, 0.0, 0.0, 0.0, 0.0, 0.0,
-            // class 1
+            100.0, 102.0, 200.0, 0.0, 0.0, 0.0, 0.0, 0.0, // cy
+            100.0, 100.0, 200.0, 0.0, 0.0, 0.0, 0.0, 0.0, // w
+            50.0, 50.0, 40.0, 10.0, 10.0, 10.0, 10.0, 10.0, // h
+            50.0, 50.0, 40.0, 10.0, 10.0, 10.0, 10.0, 10.0, // class 0
+            0.9, 0.8, 0.1, 0.0, 0.0, 0.0, 0.0, 0.0, // class 1
             0.05, 0.05, 0.75, 0.0, 0.0, 0.0, 0.0, 0.0,
         ];
         let lb = LetterboxTransform {
@@ -578,8 +599,7 @@ mod tests {
     #[test]
     fn decodes_end_to_end_nms_layout() {
         let data = vec![
-            10.0, 20.0, 110.0, 120.0, 0.88, 3.0,
-            10.0, 20.0, 110.0, 120.0, 0.05, 1.0,
+            10.0, 20.0, 110.0, 120.0, 0.88, 3.0, 10.0, 20.0, 110.0, 120.0, 0.05, 1.0,
         ];
         let lb = LetterboxTransform {
             scale: 2.0,
@@ -618,9 +638,19 @@ mod tests {
         for dims in [[1, 25200, 85], [1, 25200, 6]] {
             assert!(error(&dims, None).contains("YOLOv5"));
         }
-        assert!(check_output_layout(&[1, 102000, 85], 1280, None).unwrap_err().to_string().contains("YOLOv5"));
+        assert!(
+            check_output_layout(&[1, 102000, 85], 1280, None)
+                .unwrap_err()
+                .to_string()
+                .contains("YOLOv5")
+        );
         // Objectness, masks and keypoints all add values.
-        for (dims, classes) in [([1, 85, 8400], 80), ([1, 116, 8400], 80), ([1, 56, 8400], 1), ([1, 300, 57], 1)] {
+        for (dims, classes) in [
+            ([1, 85, 8400], 80),
+            ([1, 116, 8400], 80),
+            ([1, 56, 8400], 1),
+            ([1, 300, 57], 1),
+        ] {
             assert!(error(&dims, Some(classes)).contains("values per box"));
         }
         // Two classes with swapped axes look like finished boxes.

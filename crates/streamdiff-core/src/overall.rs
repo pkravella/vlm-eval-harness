@@ -21,12 +21,18 @@ pub struct Tally {
 
 impl Tally {
     fn new(right: u64, total: u64) -> Self {
-        Self { right: right as f64, total: total as f64 }
+        Self {
+            right: right as f64,
+            total: total as f64,
+        }
     }
 
     /// Turns a share back into the count it came from.
     fn from_share(share: Option<f64>, total: u64) -> Self {
-        Self { right: (share.unwrap_or(0.0) * total as f64).round(), total: total as f64 }
+        Self {
+            right: (share.unwrap_or(0.0) * total as f64).round(),
+            total: total as f64,
+        }
     }
 
     fn share(self) -> Option<f64> {
@@ -36,7 +42,10 @@ impl Tally {
 
 impl std::iter::Sum for Tally {
     fn sum<I: Iterator<Item = Self>>(iter: I) -> Self {
-        iter.fold(Self::default(), |a, b| Self { right: a.right + b.right, total: a.total + b.total })
+        iter.fold(Self::default(), |a, b| Self {
+            right: a.right + b.right,
+            total: a.total + b.total,
+        })
     }
 }
 
@@ -76,7 +85,12 @@ fn total(clips: impl Iterator<Item = Pair>) -> Pair {
 
 impl Part {
     fn new(name: String, scores: Vec<Pair>) -> Self {
-        Self { name, scores, counts: None, missing_is_perfect: false }
+        Self {
+            name,
+            scores,
+            counts: None,
+            missing_is_perfect: false,
+        }
     }
 
     fn change(&self, pair: Pair) -> Option<f64> {
@@ -101,18 +115,30 @@ impl Part {
     /// Draws as many clips as there are, with replacement, and sees how the change varies. Frames of
     /// a clip are too alike to be drawn on their own.
     fn change_range(&self) -> Option<[f64; 2]> {
-        let used: Vec<Pair> =
-            self.scores.iter().copied().filter(|pair| pair.iter().any(|t| t.total > 0.0)).collect();
+        let used: Vec<Pair> = self
+            .scores
+            .iter()
+            .copied()
+            .filter(|pair| pair.iter().any(|t| t.total > 0.0))
+            .collect();
         if used.len() < MIN_CLIPS_FOR_RANGE {
             return None;
         }
         // A fixed seed, so the same runs always give the same report.
         let mut state = 1u64;
         let mut draws: Vec<f64> = (0..RESAMPLES)
-            .filter_map(|_| self.change(total((0..used.len()).map(|_| used[random(&mut state) as usize % used.len()]))))
+            .filter_map(|_| {
+                self.change(total(
+                    (0..used.len()).map(|_| used[random(&mut state) as usize % used.len()]),
+                ))
+            })
             .collect();
         draws.sort_by(f64::total_cmp);
-        let at = |share: f64| draws.get((draws.len().saturating_sub(1) as f64 * share).round() as usize).copied();
+        let at = |share: f64| {
+            draws
+                .get((draws.len().saturating_sub(1) as f64 * share).round() as usize)
+                .copied()
+        };
         Some([at(0.025)?, at(0.975)?])
     }
 }
@@ -137,7 +163,10 @@ fn each_clip(clips: &[ClipDiff], count: impl Fn(&DiffReport) -> Pair) -> Vec<Pai
             if repeats.iter().all(|r| *r == repeats[0]) {
                 return repeats[0];
             }
-            total(repeats.into_iter()).map(|t| Tally { right: t.right / n, total: t.total / n })
+            total(repeats.into_iter()).map(|t| Tally {
+                right: t.right / n,
+                total: t.total / n,
+            })
         })
         .collect()
 }
@@ -145,7 +174,8 @@ fn each_clip(clips: &[ClipDiff], count: impl Fn(&DiffReport) -> Pair) -> Vec<Pai
 fn recall(clips: &[ClipDiff]) -> Part {
     let scores = each_clip(clips, |r| {
         r.accuracy.as_ref().map_or(Pair::default(), |a| {
-            [&a.baseline, &a.candidate].map(|s| Tally::new(s.matches.matched, s.matches.matched + s.matches.missed))
+            [&a.baseline, &a.candidate]
+                .map(|s| Tally::new(s.matches.matched, s.matches.matched + s.matches.missed))
         })
     });
     Part::new(String::new(), scores)
@@ -154,7 +184,8 @@ fn recall(clips: &[ClipDiff]) -> Part {
 fn precision(clips: &[ClipDiff]) -> Part {
     let scores = each_clip(clips, |r| {
         r.accuracy.as_ref().map_or(Pair::default(), |a| {
-            [&a.baseline, &a.candidate].map(|s| Tally::new(s.matches.matched, s.matches.matched + s.matches.extra))
+            [&a.baseline, &a.candidate]
+                .map(|s| Tally::new(s.matches.matched, s.matches.matched + s.matches.extra))
         })
     });
     Part::new(String::new(), scores)
@@ -162,7 +193,11 @@ fn precision(clips: &[ClipDiff]) -> Part {
 
 /// Recall or precision of each class.
 fn classes(clips: &[ClipDiff], is_precision: bool) -> Vec<Part> {
-    let sides = |r: &DiffReport| r.accuracy.as_ref().map(|a| [a.baseline.classes.clone(), a.candidate.classes.clone()]);
+    let sides = |r: &DiffReport| {
+        r.accuracy
+            .as_ref()
+            .map(|a| [a.baseline.classes.clone(), a.candidate.classes.clone()])
+    };
     let names: BTreeSet<String> = clips
         .iter()
         .flat_map(|c| c.diff.repeats())
@@ -175,15 +210,23 @@ fn classes(clips: &[ClipDiff], is_precision: bool) -> Vec<Part> {
         .into_iter()
         .map(|name| {
             let scores = each_clip(clips, |r| {
-                let Some(a) = &r.accuracy else { return Pair::default() };
+                let Some(a) = &r.accuracy else {
+                    return Pair::default();
+                };
                 [&a.baseline, &a.candidate].map(|side| {
-                    side.classes.iter().find(|c| c.class_name == name).map_or(Tally::default(), |c| match is_precision {
-                        true => Tally::from_share(c.precision, c.detected),
-                        false => Tally::from_share(c.recall, c.labeled),
-                    })
+                    side.classes.iter().find(|c| c.class_name == name).map_or(
+                        Tally::default(),
+                        |c| match is_precision {
+                            true => Tally::from_share(c.precision, c.detected),
+                            false => Tally::from_share(c.recall, c.labeled),
+                        },
+                    )
                 })
             });
-            Part { missing_is_perfect: is_precision, ..Part::new(name, scores) }
+            Part {
+                missing_is_perfect: is_precision,
+                ..Part::new(name, scores)
+            }
         })
         .collect()
 }
@@ -193,18 +236,31 @@ fn answer_accuracy(clips: &[ClipDiff]) -> Part {
     let scores = each_clip(clips, |r| {
         r.answers.as_ref().map_or(Pair::default(), |a| {
             let frames = a.frames_scored as f64;
-            [a.baseline, a.candidate].map(|s| Tally { right: s.unwrap_or(0.0) * frames, total: frames })
+            [a.baseline, a.candidate].map(|s| Tally {
+                right: s.unwrap_or(0.0) * frames,
+                total: frames,
+            })
         })
     });
     let fields = each_clip(clips, |r| {
         let fields = r.answers.iter().flat_map(|a| &a.fields);
-        total(fields.map(|f| [f.baseline, f.candidate].map(|s| Tally::from_share(Some(s), f.frames))))
+        total(
+            fields.map(|f| [f.baseline, f.candidate].map(|s| Tally::from_share(Some(s), f.frames))),
+        )
     });
-    Part { counts: Some(fields), ..Part::new(String::new(), scores) }
+    Part {
+        counts: Some(fields),
+        ..Part::new(String::new(), scores)
+    }
 }
 
 fn answer_values(clips: &[ClipDiff]) -> Vec<Part> {
-    let values = |r: &DiffReport| r.answers.as_ref().map(|a| a.values.clone()).unwrap_or_default();
+    let values = |r: &DiffReport| {
+        r.answers
+            .as_ref()
+            .map(|a| a.values.clone())
+            .unwrap_or_default()
+    };
     let keys: BTreeSet<(String, String)> = clips
         .iter()
         .flat_map(|c| c.diff.repeats())
@@ -215,8 +271,12 @@ fn answer_values(clips: &[ClipDiff]) -> Vec<Part> {
         .map(|(field, value)| {
             let scores = each_clip(clips, |r| {
                 let values = r.answers.iter().flat_map(|a| &a.values);
-                let found = values.into_iter().find(|v| v.field == field && v.value.to_string().as_str() == value);
-                found.map_or(Pair::default(), |v| [v.baseline, v.candidate].map(|s| Tally::from_share(Some(s), v.frames)))
+                let found = values
+                    .into_iter()
+                    .find(|v| v.field == field && v.value.to_string().as_str() == value);
+                found.map_or(Pair::default(), |v| {
+                    [v.baseline, v.candidate].map(|s| Tally::from_share(Some(s), v.frames))
+                })
             });
             Part::new(format!("{field} = {value}"), scores)
         })
@@ -227,7 +287,10 @@ fn answer_values(clips: &[ClipDiff]) -> Vec<Part> {
 fn det_agreement(clips: &[ClipDiff]) -> Part {
     let scores = each_clip(clips, |r| {
         let a = &r.detection_agreement;
-        [Tally::default(), Tally::new(a.matched, a.matched + a.missed + a.extra)]
+        [
+            Tally::default(),
+            Tally::new(a.matched, a.matched + a.missed + a.extra),
+        ]
     });
     Part::new(String::new(), scores)
 }
@@ -235,10 +298,19 @@ fn det_agreement(clips: &[ClipDiff]) -> Part {
 fn vlm_agreement(clips: &[ClipDiff]) -> Part {
     let scores = each_clip(clips, |r| {
         let total = r.vlm_aligned_events as f64;
-        [Tally::default(), Tally { right: r.vlm_event_agreement.unwrap_or(0.0) * total, total }]
+        [
+            Tally::default(),
+            Tally {
+                right: r.vlm_event_agreement.unwrap_or(0.0) * total,
+                total,
+            },
+        ]
     });
     // An answer can agree in part, so there's no whole number to show.
-    Part { counts: Some(Vec::new()), ..Part::new(String::new(), scores) }
+    Part {
+        counts: Some(Vec::new()),
+        ..Part::new(String::new(), scores)
+    }
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -248,9 +320,17 @@ enum Limit {
 }
 
 /// Judges the worst of `parts`, leaving out those with fewer than `min_size`. A rule without data fails.
-fn judge(rule: &str, kind: Limit, limit: Option<f64>, parts: &[Part], min_size: u64, unit: &str) -> Option<OverallCheck> {
+fn judge(
+    rule: &str,
+    kind: Limit,
+    limit: Option<f64>,
+    parts: &[Part],
+    min_size: u64,
+    unit: &str,
+) -> Option<OverallCheck> {
     let limit = limit?;
-    let name = |p: &Part| (!p.name.is_empty()).then(|| format!("{}, {} {unit}", p.name, p.size().round()));
+    let name =
+        |p: &Part| (!p.name.is_empty()).then(|| format!("{}, {} {unit}", p.name, p.size().round()));
     let value = |p: &Part| {
         let sums = total(p.scores.iter().copied());
         match kind {
@@ -258,10 +338,14 @@ fn judge(rule: &str, kind: Limit, limit: Option<f64>, parts: &[Part], min_size: 
             Limit::DecreaseMax => p.change(sums).map(|c| 0.0 - c),
         }
     };
-    let (enough, too_few): (Vec<_>, Vec<_>) =
-        parts.iter().filter_map(|p| Some((value(p)?, p))).partition(|(_, p)| p.size() >= min_size as f64);
+    let (enough, too_few): (Vec<_>, Vec<_>) = parts
+        .iter()
+        .filter_map(|p| Some((value(p)?, p)))
+        .partition(|(_, p)| p.size() >= min_size as f64);
     let badness = |v: f64| if kind == Limit::Min { -v } else { v };
-    let worst = enough.into_iter().reduce(|a, b| if badness(b.0) > badness(a.0) { b } else { a });
+    let worst = enough
+        .into_iter()
+        .reduce(|a, b| if badness(b.0) > badness(a.0) { b } else { a });
     let actual = worst.map(|(v, _)| v);
     let part = worst.map(|(_, p)| p);
     let sums = part.map(|p| total(p.scores.iter().copied()));
@@ -273,7 +357,13 @@ fn judge(rule: &str, kind: Limit, limit: Option<f64>, parts: &[Part], min_size: 
             limit,
             actual,
             baseline: sums.and_then(|s| s[0].share()),
-            passed: actual.is_some_and(|a| if kind == Limit::Min { a >= limit } else { a <= limit }),
+            passed: actual.is_some_and(|a| {
+                if kind == Limit::Min {
+                    a >= limit
+                } else {
+                    a <= limit
+                }
+            }),
             built_in: false,
             within_noise: false,
             nothing_to_check: false,
@@ -291,10 +381,22 @@ fn judge(rule: &str, kind: Limit, limit: Option<f64>, parts: &[Part], min_size: 
 fn scored_frames(diff: &DiffReport, rules: &OverallThresholds) -> Vec<u64> {
     let fewest = |count: fn(&DiffReport) -> u64| diff.repeats().map(count).min().unwrap_or(0);
     [
-        (rules.judges_labels(), fewest(|r| r.accuracy.as_ref().map_or(0, |a| a.frames_scored))),
-        (rules.judges_answers(), fewest(|r| r.answers.as_ref().map_or(0, |a| a.frames_scored))),
-        (rules.det_agreement_min.is_some(), fewest(|r| r.detection_agreement.frames_compared)),
-        (rules.vlm_event_agreement_min.is_some(), fewest(|r| r.vlm_aligned_events)),
+        (
+            rules.judges_labels(),
+            fewest(|r| r.accuracy.as_ref().map_or(0, |a| a.frames_scored)),
+        ),
+        (
+            rules.judges_answers(),
+            fewest(|r| r.answers.as_ref().map_or(0, |a| a.frames_scored)),
+        ),
+        (
+            rules.det_agreement_min.is_some(),
+            fewest(|r| r.detection_agreement.frames_compared),
+        ),
+        (
+            rules.vlm_event_agreement_min.is_some(),
+            fewest(|r| r.vlm_aligned_events),
+        ),
     ]
     .into_iter()
     .filter_map(|(used, frames)| used.then_some(frames))
@@ -314,29 +416,125 @@ pub(crate) fn evaluate_overall(clips: &[ClipDiff], rules: &OverallThresholds) ->
     let objects = rules.class_objects_min.unwrap_or(0);
     let frames = rules.answer_value_frames_min.unwrap_or(0);
     let mut checks: Vec<OverallCheck> = [
-        judge("det_agreement_min", Min, rules.det_agreement_min, &[det_agreement(clips)], 0, ""),
-        judge("vlm_event_agreement_min", Min, rules.vlm_event_agreement_min, &[vlm_agreement(clips)], 0, ""),
+        judge(
+            "det_agreement_min",
+            Min,
+            rules.det_agreement_min,
+            &[det_agreement(clips)],
+            0,
+            "",
+        ),
+        judge(
+            "vlm_event_agreement_min",
+            Min,
+            rules.vlm_event_agreement_min,
+            &[vlm_agreement(clips)],
+            0,
+            "",
+        ),
         judge("recall_min", Min, rules.recall_min, &recall, 0, ""),
         judge("precision_min", Min, rules.precision_min, &precision, 0, ""),
-        judge("recall_decrease_max", DecreaseMax, rules.recall_decrease_max, &recall, 0, ""),
-        judge("precision_decrease_max", DecreaseMax, rules.precision_decrease_max, &precision, 0, ""),
-        judge("class_recall_min", Min, rules.class_recall_min, &class_recall, objects, "labeled"),
-        judge("class_precision_min", Min, rules.class_precision_min, &class_precision, objects, "detected"),
-        judge("class_recall_decrease_max", DecreaseMax, rules.class_recall_decrease_max, &class_recall, objects, "labeled"),
-        judge("class_precision_decrease_max", DecreaseMax, rules.class_precision_decrease_max, &class_precision, objects, "detected"),
-        judge("answer_accuracy_min", Min, rules.answer_accuracy_min, &accuracy, 0, ""),
-        judge("answer_accuracy_decrease_max", DecreaseMax, rules.answer_accuracy_decrease_max, &accuracy, 0, ""),
-        judge("answer_value_recall_min", Min, rules.answer_value_recall_min, &values, frames, "frames"),
-        judge("answer_value_recall_decrease_max", DecreaseMax, rules.answer_value_recall_decrease_max, &values, frames, "frames"),
+        judge(
+            "recall_decrease_max",
+            DecreaseMax,
+            rules.recall_decrease_max,
+            &recall,
+            0,
+            "",
+        ),
+        judge(
+            "precision_decrease_max",
+            DecreaseMax,
+            rules.precision_decrease_max,
+            &precision,
+            0,
+            "",
+        ),
+        judge(
+            "class_recall_min",
+            Min,
+            rules.class_recall_min,
+            &class_recall,
+            objects,
+            "labeled",
+        ),
+        judge(
+            "class_precision_min",
+            Min,
+            rules.class_precision_min,
+            &class_precision,
+            objects,
+            "detected",
+        ),
+        judge(
+            "class_recall_decrease_max",
+            DecreaseMax,
+            rules.class_recall_decrease_max,
+            &class_recall,
+            objects,
+            "labeled",
+        ),
+        judge(
+            "class_precision_decrease_max",
+            DecreaseMax,
+            rules.class_precision_decrease_max,
+            &class_precision,
+            objects,
+            "detected",
+        ),
+        judge(
+            "answer_accuracy_min",
+            Min,
+            rules.answer_accuracy_min,
+            &accuracy,
+            0,
+            "",
+        ),
+        judge(
+            "answer_accuracy_decrease_max",
+            DecreaseMax,
+            rules.answer_accuracy_decrease_max,
+            &accuracy,
+            0,
+            "",
+        ),
+        judge(
+            "answer_value_recall_min",
+            Min,
+            rules.answer_value_recall_min,
+            &values,
+            frames,
+            "frames",
+        ),
+        judge(
+            "answer_value_recall_decrease_max",
+            DecreaseMax,
+            rules.answer_value_recall_decrease_max,
+            &values,
+            frames,
+            "frames",
+        ),
     ]
     .into_iter()
     .flatten()
     .collect();
 
-    let per_clip: Vec<Vec<u64>> = clips.iter().map(|c| scored_frames(&c.diff, rules)).collect();
+    let per_clip: Vec<Vec<u64>> = clips
+        .iter()
+        .map(|c| scored_frames(&c.diff, rules))
+        .collect();
     let limit = rules.scored_frames_min.unwrap_or(DEFAULT_SCORED_FRAMES_MIN) as f64;
-    let fewest = (0..per_clip[0].len()).map(|i| per_clip.iter().map(|c| c[i]).sum::<u64>()).min().unwrap_or(0) as f64;
-    let plain = |check| OverallCheck { check, baseline_count: None, candidate_count: None, change: None, change_range: None };
+    let fewest = (0..per_clip[0].len())
+        .map(|i| per_clip.iter().map(|c| c[i]).sum::<u64>())
+        .min()
+        .unwrap_or(0) as f64;
+    let plain = |check| OverallCheck {
+        check,
+        baseline_count: None,
+        candidate_count: None,
+        change: None,
+        change_range: None,
+    };
     checks.push(plain(GateCheck {
         limit,
         actual: Some(fewest),
@@ -370,10 +568,20 @@ mod tests {
     fn the_range_shows_how_much_the_change_depends_on_the_clips() {
         // The same change in every clip doesn't depend on which clips there are.
         let [lo, hi] = part(&[[8, 6, 10]; 6]).change_range().unwrap();
-        assert!((lo + 0.2).abs() < 1e-9 && (hi + 0.2).abs() < 1e-9, "{lo} {hi}");
+        assert!(
+            (lo + 0.2).abs() < 1e-9 && (hi + 0.2).abs() < 1e-9,
+            "{lo} {hi}"
+        );
 
         // One bad clip out of six: it can be drawn several times or not at all.
-        let one_bad = part(&[[10, 10, 10], [10, 10, 10], [10, 10, 10], [10, 10, 10], [10, 10, 10], [10, 0, 10]]);
+        let one_bad = part(&[
+            [10, 10, 10],
+            [10, 10, 10],
+            [10, 10, 10],
+            [10, 10, 10],
+            [10, 10, 10],
+            [10, 0, 10],
+        ]);
         let [lo, hi] = one_bad.change_range().unwrap();
         assert_eq!(hi, 0.0);
         assert!((-0.7..=-0.4).contains(&lo), "{lo}");

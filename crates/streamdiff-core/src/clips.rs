@@ -2,7 +2,9 @@
 
 use crate::answers::{Answers, ValueRecall, VlmMatch};
 use crate::config::{GateThresholds, OverallThresholds};
-use crate::diff::{DiffReport, GateCheck, MetricDelta, diff_runs, evaluate_clip, has_column, metric_delta};
+use crate::diff::{
+    DiffReport, GateCheck, MetricDelta, diff_runs, evaluate_clip, has_column, metric_delta,
+};
 use crate::labels::Labels;
 use crate::overall::{OverallCheck, evaluate_overall};
 use crate::store::{STARTING, open_read_only};
@@ -77,12 +79,27 @@ pub fn compute_set_diff(
     // Clips a run should have but doesn't are listed too, since it may have stopped early.
     let mut seen = BTreeSet::new();
     let recorded = base.by_clip.keys().chain(cand.by_clip.keys()).cloned();
-    let expected = base.expected.iter().chain(&cand.expected).cloned().map(Some);
+    let expected = base
+        .expected
+        .iter()
+        .chain(&cand.expected)
+        .cloned()
+        .map(Some);
     for clip in expected.chain(recorded).filter(|c| seen.insert(c.clone())) {
         match (base.by_clip.get(&clip), cand.by_clip.get(&clip), clip) {
             (Some(b), Some(c), clip) => {
-                let diff = diff_runs(&base_conn, &cand_conn, b, c, window_ms, vlm_match, det_classes)
-                    .with_context(|| format!("can't compare clip '{}'", clip.as_deref().unwrap_or("-")))?;
+                let diff = diff_runs(
+                    &base_conn,
+                    &cand_conn,
+                    b,
+                    c,
+                    window_ms,
+                    vlm_match,
+                    det_classes,
+                )
+                .with_context(|| {
+                    format!("can't compare clip '{}'", clip.as_deref().unwrap_or("-"))
+                })?;
                 clips.push(ClipDiff { clip, diff });
             }
             (b, c, clip) => missing_clips.push(MissingClip {
@@ -95,7 +112,10 @@ pub fn compute_set_diff(
     if clips.is_empty() {
         bail!("the runs have no clips in common");
     }
-    Ok(SetDiff { clips, missing_clips })
+    Ok(SetDiff {
+        clips,
+        missing_clips,
+    })
 }
 
 /// How often both runs gave an expected value, over the frames of every clip.
@@ -125,7 +145,11 @@ struct LatestRuns {
 impl LatestRuns {
     fn load(conn: &Connection, path: &Path) -> Result<Self> {
         if has_column(conn, "runs", "status")?
-            && conn.query_row("SELECT COUNT(*) > 0 FROM runs WHERE status = ?1", [STARTING], |r| r.get(0))?
+            && conn.query_row(
+                "SELECT COUNT(*) > 0 FROM runs WHERE status = ?1",
+                [STARTING],
+                |r| r.get(0),
+            )?
         {
             bail!(
                 "the last run into {} didn't start, so the results in it are from an earlier one; run it again",
@@ -138,7 +162,11 @@ impl LatestRuns {
         } else {
             "run_id"
         };
-        let clip = if has_column(conn, "runs", "clip")? { "clip" } else { "NULL::TEXT" };
+        let clip = if has_column(conn, "runs", "clip")? {
+            "clip"
+        } else {
+            "NULL::TEXT"
+        };
         let rows = conn
             .prepare(&format!(
                 "SELECT {clip}, run_id, config_json FROM runs
@@ -150,7 +178,8 @@ impl LatestRuns {
         let Some((_, _, config)) = rows.first() else {
             bail!("the run file has no runs in it");
         };
-        let config: Value = serde_json::from_str(config).context("invalid config_json in run file")?;
+        let config: Value =
+            serde_json::from_str(config).context("invalid config_json in run file")?;
         let expected = config["clips"]
             .as_array()
             .into_iter()
@@ -176,7 +205,10 @@ impl SetDiff {
 
     /// Names of the clips that were compared.
     pub fn names(&self) -> Vec<&str> {
-        self.clips.iter().filter_map(|c| c.clip.as_deref()).collect()
+        self.clips
+            .iter()
+            .filter_map(|c| c.clip.as_deref())
+            .collect()
     }
 
     /// Scores each clip against its own labels, by clip name.
@@ -189,7 +221,9 @@ impl SetDiff {
         for ClipDiff { clip, diff } in &mut self.clips {
             match labels.get(clip.as_deref().unwrap_or_default()) {
                 Some(l) => diff.add_labels(baseline_db, candidate_db, l)?,
-                None => diff.warnings.push("no labels for this clip, so it has no recall or precision".to_string()),
+                None => diff
+                    .warnings
+                    .push("no labels for this clip, so it has no recall or precision".to_string()),
             }
         }
         Ok(())
@@ -205,7 +239,9 @@ impl SetDiff {
         for ClipDiff { clip, diff } in &mut self.clips {
             match answers.get(clip.as_deref().unwrap_or_default()) {
                 Some(a) => diff.add_answers(baseline_db, candidate_db, a)?,
-                None => diff.warnings.push("no expected answers for this clip, so it has no answer_accuracy".to_string()),
+                None => diff.warnings.push(
+                    "no expected answers for this clip, so it has no answer_accuracy".to_string(),
+                ),
             }
         }
         Ok(())
@@ -246,15 +282,23 @@ impl SetDiff {
                     baseline: v.baseline,
                     candidate: v.candidate,
                 });
-                let sum = out.entry((v.field.clone(), v.value.to_string())).or_insert_with(|| SetValueRecall {
-                    total: ValueRecall { baseline: 0.0, candidate: 0.0, frames: 0, ..v.clone() },
-                    biggest_drop: None,
-                });
+                let sum = out
+                    .entry((v.field.clone(), v.value.to_string()))
+                    .or_insert_with(|| SetValueRecall {
+                        total: ValueRecall {
+                            baseline: 0.0,
+                            candidate: 0.0,
+                            frames: 0,
+                            ..v.clone()
+                        },
+                        biggest_drop: None,
+                    });
                 // Counts of right answers for now.
                 sum.total.baseline += v.baseline * v.frames as f64;
                 sum.total.candidate += v.candidate * v.frames as f64;
                 sum.total.frames += v.frames;
-                let size = |d: &Option<ClipDrop>| d.as_ref().map_or(0.0, |d| d.baseline - d.candidate);
+                let size =
+                    |d: &Option<ClipDrop>| d.as_ref().map_or(0.0, |d| d.baseline - d.candidate);
                 if size(&drop) > size(&sum.biggest_drop) {
                     sum.biggest_drop = drop;
                 }
@@ -294,7 +338,11 @@ impl SetDiff {
 /// `evaluate_gate`, except that a clip with nothing in it is allowed to have no detection scores.
 ///
 /// `overall` rules are judged once, on all the clips together.
-pub fn evaluate_set_gate(set: &SetDiff, thresholds: &GateThresholds, overall: &OverallThresholds) -> SetGate {
+pub fn evaluate_set_gate(
+    set: &SetDiff,
+    thresholds: &GateThresholds,
+    overall: &OverallThresholds,
+) -> SetGate {
     let mut quality_checked = false;
     let mut clips: Vec<ClipGate> = set
         .clips
@@ -302,7 +350,11 @@ pub fn evaluate_set_gate(set: &SetDiff, thresholds: &GateThresholds, overall: &O
         .map(|c| {
             let result = evaluate_clip(&c.diff, thresholds, overall);
             quality_checked |= result.quality_checked;
-            ClipGate { clip: c.clip.clone(), passed: result.passed, checks: result.checks }
+            ClipGate {
+                clip: c.clip.clone(),
+                passed: result.passed,
+                checks: result.checks,
+            }
         })
         .collect();
 
@@ -356,18 +408,33 @@ fn nothing_in_repeat(rule: &str, diff: &DiffReport) -> bool {
         "track_frag_rate_increase" => {
             compared && diff.baseline.unique_tracks == 0 && diff.candidate.unique_tracks == 0
         }
-        "recall_min" | "recall_decrease_max" | "class_recall_min" | "class_recall_decrease_max" | "id_switches_increase_max" | "map50_min"
-        | "map50_decrease_max" | "map50_95_min" | "map50_95_decrease_max" => no_labeled_objects,
+        "recall_min"
+        | "recall_decrease_max"
+        | "class_recall_min"
+        | "class_recall_decrease_max"
+        | "id_switches_increase_max"
+        | "map50_min"
+        | "map50_decrease_max"
+        | "map50_95_min"
+        | "map50_95_decrease_max" => no_labeled_objects,
         // If only the candidate found something here, it's wrong, so that has to fail.
-        "precision_min" | "precision_decrease_max" | "class_precision_min"
-        | "class_precision_decrease_max" | "idf1_min" | "idf1_decrease_max" => {
+        "precision_min"
+        | "precision_decrease_max"
+        | "class_precision_min"
+        | "class_precision_decrease_max"
+        | "idf1_min"
+        | "idf1_decrease_max" => {
             no_labeled_objects
-                && diff.accuracy.as_ref().is_some_and(|a| a.candidate.precision.is_none())
+                && diff
+                    .accuracy
+                    .as_ref()
+                    .is_some_and(|a| a.candidate.precision.is_none())
         }
         // The answers here are all numbers or lists.
-        "answer_value_recall_min" | "answer_value_recall_decrease_max" => {
-            diff.answers.as_ref().is_some_and(|a| a.frames_scored > 0 && a.values.is_empty())
-        }
+        "answer_value_recall_min" | "answer_value_recall_decrease_max" => diff
+            .answers
+            .as_ref()
+            .is_some_and(|a| a.frames_scored > 0 && a.values.is_empty()),
         _ => false,
     }
 }
@@ -379,16 +446,24 @@ pub fn load_clip_labels(
     start: Option<i64>,
     renames: &[(String, String)],
 ) -> Result<BTreeMap<String, Labels>> {
-    let mut all = load_clip_files(dir, clips, &["txt", "json"], |p| Labels::load(p, start, &[]))?;
+    let mut all = load_clip_files(dir, clips, &["txt", "json"], |p| {
+        Labels::load(p, start, &[])
+    })?;
     // A clip may lack a class that others have, so names are checked against the whole set.
     let known: BTreeSet<&String> = all.values().flat_map(|l| &l.classes).collect();
     if let Some((from, _)) = renames.iter().find(|(from, _)| !known.contains(from)) {
         let known: Vec<&str> = known.iter().map(|s| s.as_str()).collect();
-        bail!("'{from}' isn't a labeled class; the labels have: {}", known.join(", "));
+        bail!(
+            "'{from}' isn't a labeled class; the labels have: {}",
+            known.join(", ")
+        );
     }
     for labels in all.values_mut() {
-        let present: Vec<_> =
-            renames.iter().filter(|(from, _)| labels.classes.contains(from)).cloned().collect();
+        let present: Vec<_> = renames
+            .iter()
+            .filter(|(from, _)| labels.classes.contains(from))
+            .cloned()
+            .collect();
         labels.rename(&present)?;
     }
     Ok(all)
@@ -405,10 +480,16 @@ fn load_clip_files<T>(
     extensions: &[&str],
     load: impl Fn(&Path) -> Result<T>,
 ) -> Result<BTreeMap<String, T>> {
-    let patterns: Vec<String> = extensions.iter().map(|ext| format!("<clip>.{ext}")).collect();
+    let patterns: Vec<String> = extensions
+        .iter()
+        .map(|ext| format!("<clip>.{ext}"))
+        .collect();
     let patterns = patterns.join(" or ");
     if !dir.is_dir() {
-        bail!("these runs have several clips, so {} must be a folder with {patterns} files", dir.display());
+        bail!(
+            "these runs have several clips, so {} must be a folder with {patterns} files",
+            dir.display()
+        );
     }
     let mut out = BTreeMap::new();
     for clip in clips {
@@ -426,7 +507,11 @@ fn load_clip_files<T>(
         }
     }
     if out.is_empty() {
-        bail!("no {patterns} file in {} matches a clip: {}", dir.display(), clips.join(", "));
+        bail!(
+            "no {patterns} file in {} matches a clip: {}",
+            dir.display(),
+            clips.join(", ")
+        );
     }
     Ok(out)
 }
@@ -465,15 +550,21 @@ mod tests {
     }
 
     fn run(clip: &str, x: Option<f32>) -> Run<'_> {
-        Run { clip: Some(clip), x, latency_ms: 10.0 }
+        Run {
+            clip: Some(clip),
+            x,
+            latency_ms: 10.0,
+        }
     }
 
     /// Saves `runs` as one group whose config lists `config` clips.
     fn save(path: &Path, group: &str, config: &[&str], runs: &[Run]) {
         for (i, r) in runs.iter().enumerate() {
             let run_id = format!("{group}-{i}-{}", path.display());
-            let clips: Vec<_> =
-                config.iter().map(|n| serde_json::json!({"name": n, "video_uri": n})).collect();
+            let clips: Vec<_> = config
+                .iter()
+                .map(|n| serde_json::json!({"name": n, "video_uri": n}))
+                .collect();
             let store = StoreWriter::open(path).unwrap();
             store
                 .write_run(RunMeta {
@@ -557,7 +648,12 @@ mod tests {
             .iter()
             .filter(|c| !c.passed)
             .map(|c| {
-                let rules = c.checks.iter().filter(|c| !c.passed).map(|c| c.rule.as_str()).collect();
+                let rules = c
+                    .checks
+                    .iter()
+                    .filter(|c| !c.passed)
+                    .map(|c| c.rule.as_str())
+                    .collect();
                 (c.clip.as_deref().unwrap_or("-"), rules)
             })
             .collect()
@@ -569,7 +665,11 @@ mod tests {
     fn one_bad_clip_fails_the_set_however_good_the_rest_are() {
         let names = ["z", "a", "m"];
         let base = names.map(|n| run(n, Some(0.0)));
-        let cand = [run("m", Some(70.0)), run("z", Some(0.0)), run("a", Some(0.0))];
+        let cand = [
+            run("m", Some(70.0)),
+            run("z", Some(0.0)),
+            run("a", Some(0.0)),
+        ];
         let (_dir, set) = compare(&names, &base, &cand);
         // In the config's order, whatever order they ran in.
         assert_eq!(set.names(), names);
@@ -609,15 +709,42 @@ mod tests {
     #[test]
     fn repeats_are_grouped_by_clip_and_older_sets_are_left_out() {
         let dir = TempDir::new();
-        let timed = |clip, latency_ms| Run { clip: Some(clip), x: None, latency_ms };
+        let timed = |clip, latency_ms| Run {
+            clip: Some(clip),
+            x: None,
+            latency_ms,
+        };
         for db in ["a", "b"] {
             let path = dir.0.join(db);
-            save(&path, "1", &["a", "b"], &[timed("a", 900.0), timed("b", 900.0)]);
-            save(&path, "2", &["a", "b"], &[timed("a", 10.0), timed("b", 50.0), timed("a", 10.0), timed("b", 50.0)]);
+            save(
+                &path,
+                "1",
+                &["a", "b"],
+                &[timed("a", 900.0), timed("b", 900.0)],
+            );
+            save(
+                &path,
+                "2",
+                &["a", "b"],
+                &[
+                    timed("a", 10.0),
+                    timed("b", 50.0),
+                    timed("a", 10.0),
+                    timed("b", 50.0),
+                ],
+            );
         }
         let set = diff(&dir).unwrap();
-        let stats: Vec<_> =
-            set.clips.iter().map(|c| (c.diff.baseline.runs, c.diff.baseline.latency_p95_ms.map(f64::round))).collect();
+        let stats: Vec<_> = set
+            .clips
+            .iter()
+            .map(|c| {
+                (
+                    c.diff.baseline.runs,
+                    c.diff.baseline.latency_p95_ms.map(f64::round),
+                )
+            })
+            .collect();
         assert_eq!(stats, [(2, Some(10.0)), (2, Some(50.0))]);
     }
 
@@ -625,10 +752,23 @@ mod tests {
     fn a_set_is_not_compared_with_a_single_video_or_other_clips() {
         let dir = TempDir::new();
         save(&dir.0.join("a"), "1", &["a"], &[run("a", None)]);
-        save(&dir.0.join("b"), "1", &[], &[Run { clip: None, ..run("", None) }]);
+        save(
+            &dir.0.join("b"),
+            "1",
+            &[],
+            &[Run {
+                clip: None,
+                ..run("", None)
+            }],
+        );
         assert!(diff(&dir).unwrap_err().to_string().contains("single video"));
         save(&dir.0.join("b"), "2", &["b"], &[run("b", None)]);
-        assert!(diff(&dir).unwrap_err().to_string().contains("no clips in common"));
+        assert!(
+            diff(&dir)
+                .unwrap_err()
+                .to_string()
+                .contains("no clips in common")
+        );
         let a = dir.0.join("a");
         assert!(compute_diff(&a, &a, 1000.0, &VlmMatch::default(), &[]).is_err());
     }
@@ -639,7 +779,13 @@ mod tests {
         let (_dir, set) = compare(&["busy", "empty"], &runs(), &runs());
         let result = gate(&set, AGREE);
         assert!(result.passed);
-        let check = |i: usize| result.clips[i].checks.iter().find(|c| c.rule == "det_agreement_min").unwrap();
+        let check = |i: usize| {
+            result.clips[i]
+                .checks
+                .iter()
+                .find(|c| c.rule == "det_agreement_min")
+                .unwrap()
+        };
         assert!(!check(0).nothing_to_check && check(1).nothing_to_check);
         // Tracking is off, so this rule has never had any data.
         assert!(!gate(&set, "track_frag_rate_increase = 0.1").passed);
@@ -662,16 +808,22 @@ mod tests {
         Labels {
             classes: ["person".to_string()].into(),
             frames: (first_frame..first_frame + 5)
-                .map(|i| (i, LabelFrame { size: None, boxes: boxes.clone() }))
+                .map(|i| {
+                    (
+                        i,
+                        LabelFrame {
+                            size: None,
+                            boxes: boxes.clone(),
+                        },
+                    )
+                })
                 .collect(),
         }
     }
 
-    const LABEL_RULES: &str =
-        "recall_min = 0.9\nprecision_min = 0.9\nrecall_decrease_max = 0.0\nprecision_decrease_max = 0.0";
+    const LABEL_RULES: &str = "recall_min = 0.9\nprecision_min = 0.9\nrecall_decrease_max = 0.0\nprecision_decrease_max = 0.0";
 
-    const CLASS_RULES: &str =
-        "class_recall_min = 0.9\nclass_precision_min = 0.9\nclass_recall_decrease_max = 0.0\nclass_precision_decrease_max = 0.0";
+    const CLASS_RULES: &str = "class_recall_min = 0.9\nclass_precision_min = 0.9\nclass_recall_decrease_max = 0.0\nclass_precision_decrease_max = 0.0";
 
     /// Failures when clip "busy" is perfect and clip "other" is as given.
     fn label_failures(base: Option<f32>, cand: Option<f32>, other: Option<Labels>) -> Vec<String> {
@@ -679,25 +831,45 @@ mod tests {
         let (dir, mut set) = compare(&["busy", "other"], &runs(base), &runs(cand));
         let mut all = BTreeMap::from([("busy".to_string(), labels(Some(0.0), 0))]);
         all.extend(other.map(|l| ("other".to_string(), l)));
-        set.add_labels(&dir.0.join("a"), &dir.0.join("b"), &all).unwrap();
+        set.add_labels(&dir.0.join("a"), &dir.0.join("b"), &all)
+            .unwrap();
         let result = gate(&set, LABEL_RULES);
         let failed = failures(&result);
         // With one class, the class rules have to agree with the totals.
         let by_class = gate(&set, CLASS_RULES);
-        let by_class: Vec<_> = failures(&by_class).into_iter().flat_map(|(_, rules)| rules).collect();
-        let expected: Vec<_> = failed.iter().flat_map(|(_, rules)| rules).map(|r| format!("class_{r}")).collect();
+        let by_class: Vec<_> = failures(&by_class)
+            .into_iter()
+            .flat_map(|(_, rules)| rules)
+            .collect();
+        let expected: Vec<_> = failed
+            .iter()
+            .flat_map(|(_, rules)| rules)
+            .map(|r| format!("class_{r}"))
+            .collect();
         assert_eq!(by_class, expected);
         assert_eq!(result.passed, failed.is_empty());
         assert!(failed.iter().all(|(clip, _)| *clip == "other"));
-        failed.into_iter().flat_map(|(_, rules)| rules).map(str::to_string).collect()
+        failed
+            .into_iter()
+            .flat_map(|(_, rules)| rules)
+            .map(str::to_string)
+            .collect()
     }
 
     fn overall(set: &SetDiff, rules: &str) -> SetGate {
-        evaluate_set_gate(set, &GateThresholds::default(), &toml::from_str(rules).unwrap())
+        evaluate_set_gate(
+            set,
+            &GateThresholds::default(),
+            &toml::from_str(rules).unwrap(),
+        )
     }
 
     fn failed_overall(gate: &SetGate) -> Vec<&str> {
-        gate.overall.iter().filter(|c| !c.check.passed).map(|c| c.check.rule.as_str()).collect()
+        gate.overall
+            .iter()
+            .filter(|c| !c.check.passed)
+            .map(|c| c.check.rule.as_str())
+            .collect()
     }
 
     #[test]
@@ -708,24 +880,53 @@ mod tests {
         let cand = names.map(|n| run(n, Some(if n == "d" { 70.0 } else { 0.0 })));
         let (dir, mut set) = compare(&names, &base, &cand);
         let all = names.map(|n| (n.to_string(), labels(Some(0.0), 0))).into();
-        set.add_labels(&dir.0.join("a"), &dir.0.join("b"), &all).unwrap();
+        set.add_labels(&dir.0.join("a"), &dir.0.join("b"), &all)
+            .unwrap();
 
         let rules = "recall_min = 0.7\nprecision_min = 0.7\nclass_recall_min = 0.7\nrecall_decrease_max = 0.25\ndet_agreement_min = 0.6";
         let result = overall(&set, rules);
-        assert!(result.passed && result.quality_checked, "{:?}", failed_overall(&result));
-        let recall = result.overall.iter().find(|c| c.check.rule == "recall_min").unwrap();
-        assert_eq!((recall.check.baseline, recall.check.actual), (Some(1.0), Some(0.75)));
-        assert_eq!(recall.candidate_count, Some(crate::overall::Tally { right: 15.0, total: 20.0 }));
+        assert!(
+            result.passed && result.quality_checked,
+            "{:?}",
+            failed_overall(&result)
+        );
+        let recall = result
+            .overall
+            .iter()
+            .find(|c| c.check.rule == "recall_min")
+            .unwrap();
+        assert_eq!(
+            (recall.check.baseline, recall.check.actual),
+            (Some(1.0), Some(0.75))
+        );
+        assert_eq!(
+            recall.candidate_count,
+            Some(crate::overall::Tally {
+                right: 15.0,
+                total: 20.0
+            })
+        );
         assert_eq!(recall.change, Some(-0.25));
         // 15 objects that both found, and 5 more in each run.
-        let agreement = result.overall.iter().find(|c| c.check.rule == "det_agreement_min").unwrap();
+        let agreement = result
+            .overall
+            .iter()
+            .find(|c| c.check.rule == "det_agreement_min")
+            .unwrap();
         assert_eq!(agreement.check.actual, Some(0.6));
         assert_eq!(agreement.baseline_count, None);
 
         let strict = "recall_min = 0.8\nclass_precision_decrease_max = 0.2\nclass_recall_min = 0.7";
-        assert_eq!(failed_overall(&overall(&set, strict)), ["recall_min", "class_precision_decrease_max"]);
+        assert_eq!(
+            failed_overall(&overall(&set, strict)),
+            ["recall_min", "class_precision_decrease_max"]
+        );
         // Clip d can't hide from the rules for each clip.
-        let both = evaluate_set_gate(&set, &toml::from_str("recall_min = 0.7\nscored_frames_min = 5").unwrap(), &toml::from_str("recall_min = 0.7").unwrap());
+        let both = evaluate_set_gate(
+            &set,
+            &toml::from_str("recall_min = 0.7\nscored_frames_min = 5").unwrap(),
+            &toml::from_str("recall_min = 0.7").unwrap(),
+        );
         assert!(!both.passed && both.overall.iter().all(|c| c.check.passed));
         assert_eq!(failures(&both), [("d", vec!["recall_min"])]);
     }
@@ -736,16 +937,29 @@ mod tests {
         let runs = || names.map(|n| run(n, Some(0.0)));
         let (dir, mut set) = compare(&names, &runs(), &runs());
         // No labels at all, then for one clip only.
-        assert_eq!(failed_overall(&overall(&set, "recall_min = 0.5")), ["recall_min", "scored_frames_min", "all_clips_scored"]);
+        assert_eq!(
+            failed_overall(&overall(&set, "recall_min = 0.5")),
+            ["recall_min", "scored_frames_min", "all_clips_scored"]
+        );
         let one = BTreeMap::from([("a".to_string(), labels(Some(0.0), 0))]);
-        set.add_labels(&dir.0.join("a"), &dir.0.join("b"), &one).unwrap();
+        set.add_labels(&dir.0.join("a"), &dir.0.join("b"), &one)
+            .unwrap();
         let result = overall(&set, "recall_min = 0.5\nscored_frames_min = 5");
         assert_eq!(failed_overall(&result), ["all_clips_scored"]);
-        assert_eq!(result.overall.last().unwrap().check.worst.as_deref(), Some("b"));
+        assert_eq!(
+            result.overall.last().unwrap().check.worst.as_deref(),
+            Some("b")
+        );
         // 10 frames in all is enough, though each clip only has 5.
         assert!(overall(&set, "det_agreement_min = 0.9").passed);
         // Too few objects leaves the rule with nothing to judge.
-        assert!(!overall(&set, "class_recall_min = 0.5\nclass_objects_min = 6\nscored_frames_min = 5").passed);
+        assert!(
+            !overall(
+                &set,
+                "class_recall_min = 0.5\nclass_objects_min = 6\nscored_frames_min = 5"
+            )
+            .passed
+        );
         assert!(!overall(&set, "class_objects_min = 6").passed, "no rules");
         // A clip that one run never recorded.
         let (_dir, set) = compare(&names, &runs(), &runs()[..1]);
@@ -759,9 +973,15 @@ mod tests {
         save(&dir.0.join("a"), "1", &["a", "b"], &runs());
         save(&dir.0.join("b"), "1", &["a", "b"], &runs());
         let conn = Connection::open(dir.0.join("b")).unwrap();
-        conn.execute_batch("UPDATE frame_events SET dropped = true WHERE frame_idx > 1 AND run_id LIKE '1-1%'").unwrap();
+        conn.execute_batch(
+            "UPDATE frame_events SET dropped = true WHERE frame_idx > 1 AND run_id LIKE '1-1%'",
+        )
+        .unwrap();
         drop(conn);
-        let result = overall(&diff(&dir).unwrap(), "det_agreement_min = 0.9\nscored_frames_min = 5");
+        let result = overall(
+            &diff(&dir).unwrap(),
+            "det_agreement_min = 0.9\nscored_frames_min = 5",
+        );
         assert!(!result.passed && failed_overall(&result).is_empty());
         assert_eq!(failures(&result), [("b", vec!["compared_frames_min"])]);
     }
@@ -773,10 +993,16 @@ mod tests {
         // The candidate stopped seeing something that isn't there, which is an improvement.
         assert!(label_failures(Some(0.0), None, empty()).is_empty());
         // The candidate sees something that isn't there.
-        assert_eq!(label_failures(None, Some(0.0), empty()), ["precision_min", "precision_decrease_max"]);
+        assert_eq!(
+            label_failures(None, Some(0.0), empty()),
+            ["precision_min", "precision_decrease_max"]
+        );
         // It misses something that is there.
         let there = label_failures(None, None, Some(labels(Some(0.0), 0)));
-        assert!(there.contains(&"recall_min".to_string()) && there.contains(&"precision_min".to_string()));
+        assert!(
+            there.contains(&"recall_min".to_string())
+                && there.contains(&"precision_min".to_string())
+        );
         // The labels don't line up with the video, or are missing.
         assert_eq!(label_failures(None, None, Some(labels(None, 100))).len(), 4);
         assert_eq!(label_failures(None, None, None).len(), 4);
@@ -789,11 +1015,22 @@ mod tests {
         let busy = || run("busy", Some(0.0));
         save(&dir.0.join("a"), "1", &names, &[busy(), run("empty", None)]);
         // The earlier repeat saw something in the empty clip. The latest didn't.
-        save(&dir.0.join("b"), "1", &names, &[busy(), run("empty", Some(0.0)), busy(), run("empty", None)]);
+        save(
+            &dir.0.join("b"),
+            "1",
+            &names,
+            &[busy(), run("empty", Some(0.0)), busy(), run("empty", None)],
+        );
         let mut set = diff(&dir).unwrap();
-        let all = [("busy", Some(0.0)), ("empty", None)].map(|(n, x)| (n.to_string(), labels(x, 0)));
-        set.add_labels(&dir.0.join("a"), &dir.0.join("b"), &all.into()).unwrap();
-        for rule in ["det_agreement_min = 0.9", "precision_min = 0.9", "class_precision_min = 0.9"] {
+        let all =
+            [("busy", Some(0.0)), ("empty", None)].map(|(n, x)| (n.to_string(), labels(x, 0)));
+        set.add_labels(&dir.0.join("a"), &dir.0.join("b"), &all.into())
+            .unwrap();
+        for rule in [
+            "det_agreement_min = 0.9",
+            "precision_min = 0.9",
+            "class_precision_min = 0.9",
+        ] {
             let name = rule.split(' ').next().unwrap();
             assert_eq!(failures(&gate(&set, rule)), [("empty", vec![name])]);
         }
@@ -802,18 +1039,28 @@ mod tests {
     #[test]
     fn tracking_rules_skip_a_clip_only_if_it_is_really_empty() {
         const RULES: &str = "idf1_min = 0.9\nidf1_decrease_max = 0.0\nid_switches_increase_max = 0";
-        for (cand, expected) in [(None, vec![]), (Some(0.0), vec!["idf1_min", "idf1_decrease_max"])] {
+        for (cand, expected) in [
+            (None, vec![]),
+            (Some(0.0), vec!["idf1_min", "idf1_decrease_max"]),
+        ] {
             let runs = |x| [run("busy", Some(0.0)), run("empty", x)];
             let (dir, _) = compare(&["busy", "empty"], &runs(None), &runs(cand));
             let (a, b) = (dir.0.join("a"), dir.0.join("b"));
             for db in [&a, &b] {
-                Connection::open(db).unwrap().execute_batch("UPDATE detections SET track_id = 1").unwrap();
+                Connection::open(db)
+                    .unwrap()
+                    .execute_batch("UPDATE detections SET track_id = 1")
+                    .unwrap();
             }
             let mut set = diff(&dir).unwrap();
-            let all = [("busy", Some(0.0)), ("empty", None)].map(|(n, x)| (n.to_string(), labels(x, 0)));
+            let all =
+                [("busy", Some(0.0)), ("empty", None)].map(|(n, x)| (n.to_string(), labels(x, 0)));
             set.add_labels(&a, &b, &all.into()).unwrap();
             let result = gate(&set, RULES);
-            let failed: Vec<_> = failures(&result).into_iter().flat_map(|(_, rules)| rules).collect();
+            let failed: Vec<_> = failures(&result)
+                .into_iter()
+                .flat_map(|(_, rules)| rules)
+                .collect();
             assert_eq!(failed, expected);
         }
     }
@@ -826,11 +1073,15 @@ mod tests {
         let (a, b) = (dir.0.join("a"), dir.0.join("b"));
         let passes = |objects: Option<f32>| {
             let mut set = diff(&dir).unwrap();
-            let all = [("busy", Some(0.0)), ("empty", objects)].map(|(n, x)| (n.to_string(), labels(x, 0)));
+            let all = [("busy", Some(0.0)), ("empty", objects)]
+                .map(|(n, x)| (n.to_string(), labels(x, 0)));
             set.add_labels(&a, &b, &all.into()).unwrap();
             gate(&set, RULES).passed
         };
-        assert!(!passes(None), "every score is the same, so no clip has data");
+        assert!(
+            !passes(None),
+            "every score is the same, so no clip has data"
+        );
         for db in [&a, &b] {
             let sql = "UPDATE detections SET score = 0.9 - frame_idx * 0.1";
             Connection::open(db).unwrap().execute_batch(sql).unwrap();
@@ -843,12 +1094,20 @@ mod tests {
     fn value_rules_skip_a_clip_whose_answers_are_only_numbers() {
         let runs = || [run("a", None), run("b", None)];
         let (dir, mut set) = compare(&["a", "b"], &runs(), &runs());
-        let answers = |value: Value| Answers { frames: [(0, serde_json::json!({ "x": value }))].into() };
-        let all = |a: Value, b: Value| BTreeMap::from([("a".to_string(), answers(a)), ("b".to_string(), answers(b))]);
+        let answers = |value: Value| Answers {
+            frames: [(0, serde_json::json!({ "x": value }))].into(),
+        };
+        let all = |a: Value, b: Value| {
+            BTreeMap::from([("a".to_string(), answers(a)), ("b".to_string(), answers(b))])
+        };
         let mut failed = |all| {
-            set.add_answers(&dir.0.join("a"), &dir.0.join("b"), &all).unwrap();
+            set.add_answers(&dir.0.join("a"), &dir.0.join("b"), &all)
+                .unwrap();
             let result = gate(&set, "answer_value_recall_decrease_max = 0.0");
-            failures(&result).into_iter().map(|(clip, _)| clip.to_string()).collect::<Vec<_>>()
+            failures(&result)
+                .into_iter()
+                .map(|(clip, _)| clip.to_string())
+                .collect::<Vec<_>>()
         };
         assert!(failed(all(true.into(), 3.into())).is_empty());
         assert_eq!(failed(all(4.into(), 3.into())), ["a", "b"]);
@@ -861,43 +1120,84 @@ mod tests {
         let clips = || names.map(|n| run(n, None));
         save(&dir.0.join("a"), "1", &names, &clips());
         // Two repeats of each clip.
-        save(&dir.0.join("b"), "1", &names, &names.repeat(2).iter().map(|n| run(n, None)).collect::<Vec<_>>());
+        save(
+            &dir.0.join("b"),
+            "1",
+            &names,
+            &names
+                .repeat(2)
+                .iter()
+                .map(|n| run(n, None))
+                .collect::<Vec<_>>(),
+        );
         // The baseline always sees the car. The candidate doesn't in the plaza, and in the street
         // only its latest repeat does.
-        for (db, sees_car) in [("a", "TRUE"), ("b", "video_sha256 = 'street' AND created_at LIKE '%-002'")] {
+        for (db, sees_car) in [
+            ("a", "TRUE"),
+            ("b", "video_sha256 = 'street' AND created_at LIKE '%-002'"),
+        ] {
             let sql = format!(
                 "INSERT INTO vlm_events (run_id, event_id, frame_start_idx, frame_end_idx, stream_ts_ms, ttft_ms, total_ms, event_type, text, structured_json)
                  SELECT run_id, run_id || frame_idx, frame_idx, frame_idx, 0, 1, 1, 'alert', json, json FROM (
                      SELECT run_id, frame_idx, '{{\"car\": ' || ({sees_car}) || ', \"bike\": false}}' AS json
                      FROM frame_events JOIN runs USING (run_id))"
             );
-            Connection::open(dir.0.join(db)).unwrap().execute_batch(&sql).unwrap();
+            Connection::open(dir.0.join(db))
+                .unwrap()
+                .execute_batch(&sql)
+                .unwrap();
         }
         let mut set = diff(&dir).unwrap();
         // Four frames of the street have answers, but only one of the plaza.
         let want = |n: i64| Answers {
-            frames: (0..n).map(|i| (i, serde_json::json!({ "car": true, "bike": false }))).collect(),
+            frames: (0..n)
+                .map(|i| (i, serde_json::json!({ "car": true, "bike": false })))
+                .collect(),
         };
-        let all = BTreeMap::from([("street".to_string(), want(4)), ("plaza".to_string(), want(1))]);
-        set.add_answers(&dir.0.join("a"), &dir.0.join("b"), &all).unwrap();
+        let all = BTreeMap::from([
+            ("street".to_string(), want(4)),
+            ("plaza".to_string(), want(1)),
+        ]);
+        set.add_answers(&dir.0.join("a"), &dir.0.join("b"), &all)
+            .unwrap();
 
         let values = set.values();
-        let rows: Vec<_> =
-            values.iter().map(|v| (v.total.field.as_str(), v.total.baseline, v.total.candidate, v.total.frames)).collect();
+        let rows: Vec<_> = values
+            .iter()
+            .map(|v| {
+                (
+                    v.total.field.as_str(),
+                    v.total.baseline,
+                    v.total.candidate,
+                    v.total.frames,
+                )
+            })
+            .collect();
         assert_eq!(rows, [("car", 1.0, 0.4, 5), ("bike", 1.0, 1.0, 5)]);
-        let drop = ClipDrop { clip: "plaza".to_string(), baseline: 1.0, candidate: 0.0 };
+        let drop = ClipDrop {
+            clip: "plaza".to_string(),
+            baseline: 1.0,
+            candidate: 0.0,
+        };
         assert_eq!(values[0].biggest_drop, Some(drop));
         assert_eq!(values[1].biggest_drop, None);
     }
 
     #[test]
     fn warnings_name_their_clips_unless_they_apply_to_all() {
-        let (_dir, mut set) = compare(&["a", "b"], &[run("a", None), run("b", None)], &[run("a", None), run("b", None)]);
+        let (_dir, mut set) = compare(
+            &["a", "b"],
+            &[run("a", None), run("b", None)],
+            &[run("a", None), run("b", None)],
+        );
         for c in &mut set.clips {
             c.diff.warnings = vec!["everywhere".to_string()];
         }
         set.clips[1].diff.warnings.push("here".to_string());
-        assert_eq!(set.warnings(), [(vec![], "everywhere"), (vec!["b"], "here")]);
+        assert_eq!(
+            set.warnings(),
+            [(vec![], "everywhere"), (vec!["b"], "here")]
+        );
     }
 
     #[test]
@@ -915,14 +1215,26 @@ mod tests {
         let labels = load_clip_labels(&dir.0, &clips, None, &rename("car")).unwrap();
         assert_eq!(labels.keys().collect::<Vec<_>>(), ["a", "b.v2"]);
         assert!(labels["a"].classes.contains("person") && labels["b.v2"].classes.contains("x"));
-        let err = load_clip_labels(&dir.0, &clips, None, &rename("cra")).unwrap_err().to_string();
+        let err = load_clip_labels(&dir.0, &clips, None, &rename("cra"))
+            .unwrap_err()
+            .to_string();
         assert!(err.contains("cra") && err.contains("person"), "{err}");
         assert_eq!(load_clip_answers(&dir.0, &clips).unwrap().len(), 1);
 
-        assert!(load_clip_answers(&dir.0, &["c"]).unwrap_err().to_string().contains("matches a clip"));
+        assert!(
+            load_clip_answers(&dir.0, &["c"])
+                .unwrap_err()
+                .to_string()
+                .contains("matches a clip")
+        );
         let file = load_clip_labels(&dir.0.join("a.txt"), &clips, None, &[]).unwrap_err();
         assert!(file.to_string().contains("must be a folder"));
         write("a.json", "{}");
-        assert!(load_clip_labels(&dir.0, &clips, None, &[]).unwrap_err().to_string().contains("more than one"));
+        assert!(
+            load_clip_labels(&dir.0, &clips, None, &[])
+                .unwrap_err()
+                .to_string()
+                .contains("more than one")
+        );
     }
 }

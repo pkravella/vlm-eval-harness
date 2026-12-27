@@ -47,8 +47,11 @@ pub(crate) struct ApFrame {
 pub(crate) fn average_precision(
     classes: &BTreeMap<String, Vec<ApFrame>>,
 ) -> Option<(AveragePrecision, BTreeMap<String, ClassAp>)> {
-    let scores: Vec<f32> =
-        classes.values().flatten().flat_map(|f| f.detections.iter().map(|d| d.1)).collect();
+    let scores: Vec<f32> = classes
+        .values()
+        .flatten()
+        .flat_map(|f| f.detections.iter().map(|d| d.1))
+        .collect();
     if scores.len() > 1 && scores.iter().all(|s| *s == scores[0]) {
         return None;
     }
@@ -59,7 +62,9 @@ pub(crate) fn average_precision(
     if by_class.is_empty() {
         return None;
     }
-    let mean = |value: fn(&ClassAp) -> f64| by_class.values().map(value).sum::<f64>() / by_class.len() as f64;
+    let mean = |value: fn(&ClassAp) -> f64| {
+        by_class.values().map(value).sum::<f64>() / by_class.len() as f64
+    };
     let overall = AveragePrecision {
         map50: mean(|c| c.ap50),
         map50_95: mean(|c| c.ap50_95),
@@ -89,7 +94,10 @@ fn class_ap(frames: &[ApFrame]) -> Option<ClassAp> {
             area_under_curve(&ranked, labeled)
         })
         .collect();
-    Some(ClassAp { ap50: limits[0], ap50_95: limits.iter().sum::<f64>() / limits.len() as f64 })
+    Some(ClassAp {
+        ap50: limits[0],
+        ap50_95: limits.iter().sum::<f64>() / limits.len() as f64,
+    })
 }
 
 struct Overlaps {
@@ -132,7 +140,9 @@ impl Overlaps {
                 if taken[i] && kind != ObjectKind::Crowd {
                     continue;
                 }
-                if kind != ObjectKind::Object && best.is_some_and(|b| self.kinds[b] == ObjectKind::Object) {
+                if kind != ObjectKind::Object
+                    && best.is_some_and(|b| self.kinds[b] == ObjectKind::Object)
+                {
                     break;
                 }
                 if iou >= best.map_or(min_iou, |b| overlaps[b]) {
@@ -194,7 +204,10 @@ mod tests {
     const FAR: [f32; 4] = [200.0, 0.0, 210.0, 10.0];
 
     fn frame(objects: &[([f32; 4], ObjectKind)], detections: &[([f32; 4], f32)]) -> ApFrame {
-        ApFrame { objects: objects.to_vec(), detections: detections.to_vec() }
+        ApFrame {
+            objects: objects.to_vec(),
+            detections: detections.to_vec(),
+        }
     }
 
     fn objects(boxes: &[[f32; 4]]) -> Vec<([f32; 4], ObjectKind)> {
@@ -245,7 +258,10 @@ mod tests {
         let crowd = [0.0, 0.0, 40.0, 40.0];
         let (a, b) = ([5.0, 5.0, 15.0, 15.0], [20.0, 20.0, 30.0, 30.0]);
         let with = |kind| [(B, ObjectKind::Object), (crowd, kind)];
-        assert_eq!(ap50(&with(ObjectKind::Crowd), &[(a, 0.9), (b, 0.8), (B, 0.7)]), 1.0);
+        assert_eq!(
+            ap50(&with(ObjectKind::Crowd), &[(a, 0.9), (b, 0.8), (B, 0.7)]),
+            1.0
+        );
         // An ignored object excuses one detection, not two.
         let ignored = [(B, ObjectKind::Object), (A, ObjectKind::Ignored)];
         assert_eq!(ap50(&ignored, &[(A, 0.9), (B, 0.7)]), 1.0);
@@ -270,11 +286,20 @@ mod tests {
     fn classes_count_equally_and_scores_must_differ() {
         let class = |dets: &[([f32; 4], f32)]| vec![frame(&objects(&[A]), dets)];
         let of = |list: &[(&str, Vec<ApFrame>)]| {
-            average_precision(&list.iter().map(|(n, f)| (n.to_string(), f.clone())).collect())
+            average_precision(
+                &list
+                    .iter()
+                    .map(|(n, f)| (n.to_string(), f.clone()))
+                    .collect(),
+            )
         };
         let unlabeled = vec![frame(&[], &[(A, 0.2)])];
-        let (all, by_class) =
-            of(&[("cat", class(&[(A, 0.9)])), ("dog", class(&[])), ("owl", unlabeled.clone())]).unwrap();
+        let (all, by_class) = of(&[
+            ("cat", class(&[(A, 0.9)])),
+            ("dog", class(&[])),
+            ("owl", unlabeled.clone()),
+        ])
+        .unwrap();
         assert_eq!((all.map50, by_class.len()), (0.5, 2));
         assert!((all.lowest_score.unwrap() - 0.2).abs() < 1e-6);
         assert!(of(&[("owl", unlabeled)]).is_none());

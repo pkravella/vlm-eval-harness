@@ -86,7 +86,10 @@ pub fn compare_detections(
             base_matched[bi] = true;
             cand_matched[ci] = true;
             iou_sum += iou as f64;
-            classes.entry(&base.boxes[bi].class_name).or_default().matched += 1;
+            classes
+                .entry(&base.boxes[bi].class_name)
+                .or_default()
+                .matched += 1;
         }
         let missed = unmatched_classes(&base.boxes, &base_matched);
         let extra = unmatched_classes(&cand.boxes, &cand_matched);
@@ -197,7 +200,13 @@ mod tests {
                     })
                     .collect();
                 let stream_ts_ms = *idx as f64 * 100.0;
-                (*idx, FrameDetections { stream_ts_ms, boxes })
+                (
+                    *idx,
+                    FrameDetections {
+                        stream_ts_ms,
+                        boxes,
+                    },
+                )
             })
             .collect()
     }
@@ -283,7 +292,11 @@ mod tests {
             &run(&[(0, &[("person", LEFT)]), (1, &[])]),
         );
         assert_eq!(d.agreement, Some(0.25));
-        let by_class: Vec<_> = d.classes.iter().map(|c| (c.class_name.as_str(), c.agreement)).collect();
+        let by_class: Vec<_> = d
+            .classes
+            .iter()
+            .map(|c| (c.class_name.as_str(), c.agreement))
+            .collect();
         assert_eq!(by_class, [("car", 0.0), ("person", 0.5)]);
         let frames: Vec<_> = d.worst_frames.iter().map(|f| f.frame_idx).collect();
         assert_eq!(frames, [1, 0]);

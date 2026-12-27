@@ -26,7 +26,10 @@ mod tests {
         for (text, expected) in [
             ("http://me:secret@a/v1?x=b@c", "http://***@a/v1?x=b@c"),
             ("rtsp://me:p@ss@cam", "rtsp://***@cam"),
-            ("tried http://u:one@a/x, then http://u:two@b", "tried http://***@a/x, then http://***@b"),
+            (
+                "tried http://u:one@a/x, then http://u:two@b",
+                "tried http://***@a/x, then http://***@b",
+            ),
             ("http://a refused; ask me@b", "http://a refused; ask me@b"),
             ("no url, é", "no url, é"),
         ] {
