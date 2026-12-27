@@ -28,12 +28,34 @@ Implemented:
 Next up:
 - RTSP live tests + CUDA / Windows benchmarks
 
-## Requirements
+## Install
 
-- Rust 1.92 or newer, and a C++ compiler (DuckDB is built from source, so the first build is slow)
-- `ffmpeg` 5.1 or newer and `ffprobe` on `PATH`
+You need `ffmpeg` 5.1 or newer and `ffprobe` on your `PATH`.
+
+[Releases](https://github.com/pkravella/vlm-eval-harness/releases) have prebuilt binaries for:
+
+| System | Archive ends in | Needs |
+|---|---|---|
+| Linux, x86-64 | `x86_64-unknown-linux-gnu` | glibc 2.39 or newer, such as Ubuntu 24.04 |
+| macOS, Apple silicon | `aarch64-apple-darwin` | macOS 13.4 or newer |
+
+```bash
+name=streamdiff-v0.1.0-x86_64-unknown-linux-gnu # pick a version and system
+url=https://github.com/pkravella/vlm-eval-harness/releases/download/v0.1.0
+curl -fLO "$url/$name.tar.gz"
+curl -fLO "$url/$name.tar.gz.sha256"
+shasum -a 256 -c "$name.tar.gz.sha256"
+tar -xzf "$name.tar.gz"
+"$name/streamdiff" --version
+```
+
+The macOS binary isn't signed. If you downloaded it with a browser and macOS blocks it, run `xattr -d com.apple.quarantine streamdiff` on it.
+
+For anything else, including `coreml`, `cuda` and `tensorrt`, build from source. That takes Rust 1.92 or newer and a C++ compiler. DuckDB is compiled too, so the first build is slow.
 
 ## Quickstart
+
+This uses the config files in this repo. With a prebuilt binary, skip the build and replace `cargo run --release --` with the path to `streamdiff`.
 
 ```bash
 # Build
