@@ -2208,7 +2208,7 @@ fn compared_share(
         due += 1;
         compared += (pair == [FrameUse::Processed; 2]) as u64;
     }
-    (due > 0).then(|| compared as f64 / due as f64)
+    (due > 0).then_some(compared as f64 / due as f64)
 }
 
 /// Detections by frame, with an empty entry for processed frames where nothing was found.

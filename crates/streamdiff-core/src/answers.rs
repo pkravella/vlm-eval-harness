@@ -348,7 +348,7 @@ pub(crate) fn score_answers<'a>(
         .collect();
     values.sort_by(|a, b| a.candidate.total_cmp(&b.candidate));
     let [baseline, candidate] =
-        scores.map(|s| (frames_scored > 0).then(|| s / frames_scored as f64));
+        scores.map(|s| (frames_scored > 0).then_some(s / frames_scored as f64));
     AnswerReport {
         frames_with_answers: 0,
         frames_scored,

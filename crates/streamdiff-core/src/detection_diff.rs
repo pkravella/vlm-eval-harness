@@ -120,7 +120,7 @@ pub fn compare_detections(
         extra: out.extra,
     };
     out.agreement = total.agreement();
-    out.mean_iou = (out.matched > 0).then(|| iou_sum / out.matched as f64);
+    out.mean_iou = (out.matched > 0).then_some(iou_sum / out.matched as f64);
     out.classes = classes
         .into_iter()
         .filter_map(|(name, c)| {
@@ -164,7 +164,7 @@ struct Counts {
 impl Counts {
     fn agreement(&self) -> Option<f64> {
         let total = self.matched + self.missed + self.extra;
-        (total > 0).then(|| self.matched as f64 / total as f64)
+        (total > 0).then_some(self.matched as f64 / total as f64)
     }
 }
 

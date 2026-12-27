@@ -36,7 +36,7 @@ impl Tally {
     }
 
     fn share(self) -> Option<f64> {
-        (self.total > 0.0).then(|| self.right / self.total)
+        (self.total > 0.0).then_some(self.right / self.total)
     }
 }
 
