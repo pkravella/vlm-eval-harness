@@ -6,12 +6,14 @@ use crate::average_precision::AveragePrecision;
 use crate::clips::{ClipDiff, compute_set_diff};
 use crate::config::{ClockMode, DEFAULT_SCORED_FRAMES_MIN, GateThresholds, OverallThresholds};
 use crate::detection_diff::{DetectedBox, DetectionAgreement, FrameDetections, compare_detections};
+use crate::hardware::same_hardware;
 use crate::labels::{Accuracy, ClassAccuracy, FrameSizes, Labels};
 use crate::noise::{self, Noise};
 use crate::redact::hide_passwords;
 use crate::store::open_read_only;
 use crate::tracker::box_iou;
 use crate::tracking::TrackAccuracy;
+use crate::video::LIVE_VIDEO;
 use crate::vlm::extract_structured_json;
 use anyhow::{Context, Result, bail};
 use duckdb::types::Value as SqlValue;
@@ -323,7 +325,12 @@ fn diff_latest(
                 .to_string(),
         );
     }
-    if baseline.video_sha256 != candidate.video_sha256 {
+    if baseline.video_sha256 == LIVE_VIDEO && candidate.video_sha256 == LIVE_VIDEO {
+        warnings.push(
+            "both runs watched a live stream, so they saw different footage; save the stream to a file and run both on that"
+                .to_string(),
+        );
+    } else if !same_video(&baseline, &candidate) {
         warnings.push(format!(
             "video mismatch: baseline={} candidate={}",
             short_hash(&baseline.video_sha256),
@@ -344,7 +351,7 @@ fn diff_latest(
             show(candidate.deadline_ms)
         ));
     }
-    if baseline.hardware_info != candidate.hardware_info {
+    if !same_hardware(&baseline.hardware_info, &candidate.hardware_info) {
         warnings.push(format!(
             "hardware mismatch: baseline={} candidate={}",
             baseline.hardware_info, candidate.hardware_info
@@ -693,6 +700,11 @@ fn fmt_percent_range((low, high): (f64, f64)) -> String {
     } else {
         format!("{low} to {high}")
     }
+}
+
+/// Two recordings of a live stream never see the same footage, even from the same camera.
+fn same_video(a: &RunStats, b: &RunStats) -> bool {
+    a.video_sha256 == b.video_sha256 && a.video_sha256 != LIVE_VIDEO
 }
 
 /// Whether runs labeled as different models used the same model file. `None` if they have the same
@@ -1714,7 +1726,7 @@ pub(crate) fn evaluate_clip(
         (
             "same_hardware",
             thresholds.allow_hardware_mismatch,
-            base.hardware_info == cand.hardware_info,
+            same_hardware(&base.hardware_info, &cand.hardware_info),
         ),
     ] {
         if has_latency_rule && !allowed {
@@ -1734,8 +1746,7 @@ pub(crate) fn evaluate_clip(
         checks.push(yes_no_check("same_deadline", same));
     }
     if !thresholds.allow_video_mismatch {
-        let same = base.video_sha256 == cand.video_sha256;
-        checks.push(yes_no_check("same_video", same));
+        checks.push(yes_no_check("same_video", same_video(base, cand)));
     }
 
     if !thresholds.allow_video_mismatch && !thresholds.allow_frame_mismatch {
@@ -4438,6 +4449,40 @@ mod tests {
             &report,
             "drop_rate_max = 0.1\nallow_video_mismatch = true"
         ));
+    }
+
+    #[test]
+    fn live_streams_never_count_as_the_same_video() {
+        let live = "UPDATE runs SET video_sha256 = 'rtsp-live'";
+        let report = diff_after_sql(live, live);
+        assert!(
+            report.warnings.iter().any(|w| w.contains("live stream")),
+            "{:?}",
+            report.warnings
+        );
+        let rule = "vlm_event_agreement_min = 0.9";
+        assert_eq!(failed_check(&report, rule), ["same_video"]);
+        assert!(gate(
+            &report,
+            &format!("{rule}\nallow_video_mismatch = true")
+        ));
+        assert!(gate(&diff_after_sql("", ""), rule));
+    }
+
+    #[test]
+    fn hardware_from_older_files_is_compared_without_the_cpu() {
+        let hardware = |name: &str| format!("UPDATE runs SET hardware_info = '{name}'");
+        let failed = |a: &str, b: &str| {
+            failed_check(
+                &diff_after_sql(&hardware(a), &hardware(b)),
+                "latency_p95_pct_increase = 15.0",
+            )
+        };
+        assert!(failed("macos-aarch64", "macos-aarch64, Apple M3 Pro").is_empty());
+        assert_eq!(
+            failed("macos-aarch64, Apple M4", "macos-aarch64, Apple M3 Pro"),
+            ["same_hardware"]
+        );
     }
 
     #[test]

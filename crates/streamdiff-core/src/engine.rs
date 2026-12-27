@@ -1,5 +1,6 @@
 use crate::clock::{ClockController, FrameAction};
 use crate::config::{Clip, ClockMode, EvalConfig, RunnerConfig};
+use crate::hardware::hardware_info;
 use crate::redact::hide_passwords;
 use crate::runner::{Runner, build_runner};
 use crate::schema::{FrameError, FrameEvent, RunMeta, WindowMetric};
@@ -101,7 +102,7 @@ pub(crate) fn run_loop(
 ) -> Result<RunSummary> {
     let run_id = Uuid::new_v4().to_string();
     let config_json = serde_json::to_string(&redact_config(cfg))?;
-    let hardware_info = format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH);
+    let hardware_info = hardware_info();
     let model_sha256 = cfg.runner.model_file().map(hash_model).transpose()?;
     let group_id = match latest_run(out_path, clip.map(|c| c.name.as_str()))?.filter(|_| append) {
         Some(last) => {

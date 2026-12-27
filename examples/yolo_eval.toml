@@ -26,7 +26,7 @@ model_path = "models/yolo11n.onnx"
 input_size = 640
 conf_threshold = 0.25
 iou_threshold = 0.45
-# Optional plain-text file (one class name per line); defaults to class_0, class_1, ...
+# Optional plain-text file (one class name per line); defaults to the names in the ONNX file
 # labels_path = "models/labels.txt"
 enable_tracking = true
 track_high_thresh = 0.5

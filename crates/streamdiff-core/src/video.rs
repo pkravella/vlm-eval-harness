@@ -9,6 +9,9 @@ use std::path::Path;
 use std::process::{Child, ChildStdout, Command, Stdio};
 use std::thread;
 
+/// Stands in for the hash of a live stream. It says nothing about what the stream showed.
+pub(crate) const LIVE_VIDEO: &str = "rtsp-live";
+
 #[derive(Debug, Clone)]
 pub struct Frame {
     pub index: u64,
@@ -53,7 +56,7 @@ impl FfmpegVideoSource {
 
         let fps = probe_fps(uri)?;
         let sha256 = if is_rtsp {
-            "rtsp-live".to_string()
+            LIVE_VIDEO.to_string()
         } else {
             sha256_file(Path::new(uri))?
         };
