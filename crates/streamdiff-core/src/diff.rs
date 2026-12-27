@@ -1281,7 +1281,11 @@ pub(crate) fn evaluate_clip(
         Some(check)
     };
     let worst_decrease = |rule: &str, limit: Option<f64>, parts: &[PartScore], min_count: u64| {
-        judge_worst(&|actual| at_most(rule, limit, actual), parts, min_count, |p| p.decrease, |v| v)
+        let mut check =
+            judge_worst(&|actual| at_most(rule, limit, actual), parts, min_count, |p| p.decrease, |v| v)?;
+        let judged = parts.iter().find(|p| Some(&p.name) == check.worst.as_ref());
+        check.baseline = judged.and_then(|p| p.baseline);
+        Some(check)
     };
 
     let with_baseline = |check: Option<GateCheck>, baseline: Option<f64>| {
@@ -1342,8 +1346,14 @@ pub(crate) fn evaluate_clip(
             at_least("precision_min", thresholds.precision_min, accuracy(candidate, |a| a.precision)),
             accuracy(baseline, |a| a.precision),
         ),
-        at_most("recall_decrease_max", thresholds.recall_decrease_max, accuracy_decrease(|a| a.recall)),
-        at_most("precision_decrease_max", thresholds.precision_decrease_max, accuracy_decrease(|a| a.precision)),
+        with_baseline(
+            at_most("recall_decrease_max", thresholds.recall_decrease_max, accuracy_decrease(|a| a.recall)),
+            accuracy(baseline, |a| a.recall),
+        ),
+        with_baseline(
+            at_most("precision_decrease_max", thresholds.precision_decrease_max, accuracy_decrease(|a| a.precision)),
+            accuracy(baseline, |a| a.precision),
+        ),
         worst_at_least("class_recall_min", thresholds.class_recall_min, &recalls, class_min),
         worst_at_least("class_precision_min", thresholds.class_precision_min, &precisions, class_min),
         worst_decrease("class_recall_decrease_max", thresholds.class_recall_decrease_max, &recalls, class_min),
@@ -1352,21 +1362,30 @@ pub(crate) fn evaluate_clip(
             at_least("map50_min", thresholds.map50_min, ap(candidate, |a| a.map50)),
             ap(baseline, |a| a.map50),
         ),
-        at_most("map50_decrease_max", thresholds.map50_decrease_max, ap_decrease(|a| a.map50)),
+        with_baseline(
+            at_most("map50_decrease_max", thresholds.map50_decrease_max, ap_decrease(|a| a.map50)),
+            ap(baseline, |a| a.map50),
+        ),
         with_baseline(
             at_least("map50_95_min", thresholds.map50_95_min, ap(candidate, |a| a.map50_95)),
             ap(baseline, |a| a.map50_95),
         ),
-        at_most(
-            "map50_95_decrease_max",
-            thresholds.map50_95_decrease_max,
-            ap_decrease(|a| a.map50_95),
+        with_baseline(
+            at_most(
+                "map50_95_decrease_max",
+                thresholds.map50_95_decrease_max,
+                ap_decrease(|a| a.map50_95),
+            ),
+            ap(baseline, |a| a.map50_95),
         ),
         with_baseline(
             at_least("idf1_min", thresholds.idf1_min, tracking(candidate, |t| t.idf1)),
             tracking(baseline, |t| t.idf1),
         ),
-        at_most("idf1_decrease_max", thresholds.idf1_decrease_max, increase(|t| t.idf1).map(|d| 0.0 - d)),
+        with_baseline(
+            at_most("idf1_decrease_max", thresholds.idf1_decrease_max, increase(|t| t.idf1).map(|d| 0.0 - d)),
+            tracking(baseline, |t| t.idf1),
+        ),
         at_most(
             "id_switches_increase_max",
             thresholds.id_switches_increase_max,
@@ -1376,10 +1395,13 @@ pub(crate) fn evaluate_clip(
             at_least("answer_accuracy_min", thresholds.answer_accuracy_min, answer_accuracy(|a| a.candidate)),
             answer_accuracy(|a| a.baseline),
         ),
-        at_most(
-            "answer_accuracy_decrease_max",
-            thresholds.answer_accuracy_decrease_max,
-            answer_accuracy(|a| a.baseline).zip(answer_accuracy(|a| a.candidate)).map(|(b, c)| b - c),
+        with_baseline(
+            at_most(
+                "answer_accuracy_decrease_max",
+                thresholds.answer_accuracy_decrease_max,
+                answer_accuracy(|a| a.baseline).zip(answer_accuracy(|a| a.candidate)).map(|(b, c)| b - c),
+            ),
+            answer_accuracy(|a| a.baseline),
         ),
         worst_at_least("answer_value_recall_min", thresholds.answer_value_recall_min, &values, value_min),
         worst_decrease("answer_value_recall_decrease_max", thresholds.answer_value_recall_decrease_max, &values, value_min),
@@ -3535,16 +3557,23 @@ mod tests {
             let c = check(&report, rule);
             assert_eq!((c.baseline, c.actual), (Some(0.4), Some(0.6)), "{rule}");
         }
-        // These are about the change, or have no baseline to speak of.
-        for rule in ["answer_accuracy_decrease_max", "answer_value_recall_decrease_max", "vlm_event_agreement_min"] {
-            assert_eq!(check(&report, rule).baseline, None, "{rule}");
+        for rule in ["answer_accuracy_decrease_max", "answer_value_recall_decrease_max"] {
+            let c = check(&report, rule);
+            assert_eq!(c.baseline, Some(0.4), "{rule}");
+            assert!((c.actual.unwrap() - -0.2).abs() < 1e-12, "{rule}: {:?}", c.actual);
         }
+        // Agreement compares the two runs with each other, so it has no baseline score.
+        assert_eq!(check(&report, "vlm_event_agreement_min").baseline, None);
 
         let (half, all) = (TempDb::with_boxes("person", &[0.0; 5]), TempDb::with_boxes("person", &[0.0; 10]));
         let report = diff_labeled(&half, &all, &person_labels(&[0.0; 10]));
         for rule in ["recall_min", "class_recall_min"] {
             let c = check(&report, rule);
             assert_eq!((c.baseline, c.actual), (Some(0.5), Some(1.0)), "{rule}");
+        }
+        for rule in ["recall_decrease_max", "class_recall_decrease_max"] {
+            let c = check(&report, rule);
+            assert_eq!((c.baseline, c.actual), (Some(0.5), Some(-0.5)), "{rule}");
         }
     }
 

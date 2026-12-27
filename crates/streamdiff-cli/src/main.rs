@@ -408,8 +408,13 @@ fn compare(
 fn check_rows(checks: &[GateCheck]) -> (Vec<[String; 6]>, usize) {
     let shown: Vec<&GateCheck> = checks.iter().filter(|c| !c.built_in || !c.passed).collect();
     let rows = shown.iter().map(|c| {
-        let baseline_fails =
-            c.baseline.is_some_and(|b| if c.rule.ends_with("_min") { b < c.limit } else { b > c.limit });
+        // For change rules (`*_decrease_max`, `*_increase*`), `baseline` is the reference score,
+        // not a value comparable to `limit`.
+        let is_change = c.rule.ends_with("_decrease_max")
+            || c.rule.ends_with("_increase_max")
+            || c.rule.ends_with("_increase");
+        let baseline_fails = !is_change
+            && c.baseline.is_some_and(|b| if c.rule.ends_with("_min") { b < c.limit } else { b > c.limit });
         let status = match (c.passed, c.actual) {
             (true, _) if c.nothing_to_check => "PASS (nothing to check)",
             (true, _) if c.within_noise => "PASS (within noise)",
@@ -420,10 +425,26 @@ fn check_rows(checks: &[GateCheck]) -> (Vec<[String; 6]>, usize) {
             (false, None) => "FAIL (no data)",
         };
         let worst = c.worst.as_deref().map_or(String::new(), shorten);
-        let show = |v| fmt_opt(v, |v| format!("{v:.3}"));
-        [c.rule.clone(), show(c.baseline), show(c.actual), format!("{:.3}", c.limit), status.to_string(), worst]
+        let actual = fmt_opt(c.actual, |v| fmt_actual(v, c.limit));
+        let baseline = fmt_opt(c.baseline, |v| format!("{v:.3}"));
+        [c.rule.clone(), baseline, actual, format!("{:.3}", c.limit), status.to_string(), worst]
     });
     (rows.collect(), checks.len() - shown.len())
+}
+
+/// Prints `actual` to 3 decimals, or more when rounding would hide that it differs from `limit`.
+fn fmt_actual(actual: f64, limit: f64) -> String {
+    let short = format!("{actual:.3}");
+    if short != format!("{limit:.3}") || actual == limit {
+        return short;
+    }
+    for decimals in 4..=6 {
+        let more = format!("{actual:.decimals$}");
+        if more != format!("{limit:.decimals$}") {
+            return more;
+        }
+    }
+    format!("{actual:.6}")
 }
 
 /// Rules over all the clips: rule, baseline, actual, limit, mistakes, change, status and worst part.
@@ -1019,8 +1040,19 @@ fn setup_row(change: &SetupChange) -> [String; 3] {
         None => "-".to_string(),
     };
     let (b, c) = (text(&change.baseline), text(&change.candidate));
+    let max_len = b.chars().count().max(c.chars().count());
     let same = b.chars().zip(c.chars()).take_while(|(b, c)| b == c).count();
-    let start = if b.chars().count().max(c.chars().count()) > MAX { same.saturating_sub(LEAD) } else { 0 };
+    let start = if max_len > MAX {
+        let raw = same.saturating_sub(LEAD).min(max_len.saturating_sub(MAX));
+        // If cutting inside a path, snap forward to a separator so segments stay readable.
+        let b_chars: Vec<char> = b.chars().collect();
+        b_chars[raw..same]
+            .iter()
+            .position(|&ch| ch == '/')
+            .map_or(raw, |off| raw + off)
+    } else {
+        0
+    };
     let cut = |s: &str| {
         let shown: String = s.chars().skip(start).take(MAX).collect();
         let before = if start > 0 { "..." } else { "" };
@@ -1587,7 +1619,8 @@ mod tests {
             GateCheck { worst: Some("car, 9 labeled".to_string()), ..check("class_recall_min", Some(0.1), 0.2, 0.9, false) },
             check("vlm_ttft_p95_ms_max", Some(900.0), 950.0, 800.0, false),
             check("precision_min", Some(0.1), 0.95, 0.9, true),
-            check("recall_decrease_max", None, 0.45, 0.02, false),
+            check("recall_decrease_max", Some(0.8), 0.45, 0.02, false),
+            check("idf1_decrease_max", Some(0.514), 0.0203, 0.02, false),
             built_in("same_video", true),
             built_in("same_frames", false),
             built_in("complete_runs", true),
@@ -1601,7 +1634,8 @@ mod tests {
                 ["class_recall_min", "0.100", "0.200", "0.900", "FAIL (baseline fails too)", "car, 9 labeled"],
                 ["vlm_ttft_p95_ms_max", "900.000", "950.000", "800.000", "FAIL (baseline fails too)", ""],
                 ["precision_min", "0.100", "0.950", "0.900", "PASS", ""],
-                ["recall_decrease_max", "-", "0.450", "0.020", "FAIL", ""],
+                ["recall_decrease_max", "0.800", "0.450", "0.020", "FAIL", ""],
+                ["idf1_decrease_max", "0.514", "0.0203", "0.020", "FAIL", ""],
                 ["same_frames", "-", "1.000", "1.000", "FAIL", ""],
             ]
         );
@@ -1648,5 +1682,11 @@ mod tests {
         assert!(c.starts_with("...") && c.ends_with("two") && c.chars().count() <= 46, "{c}");
         let [_, b, _] = row(Some(json!(format!("x{}", "a".repeat(200)))), Some(json!("y")));
         assert!(b.starts_with('x') && b.ends_with("...") && b.chars().count() <= 46, "{b}");
+        let [_, b, c] = row(
+            Some(json!("/Users/pravella/vlm-eval-harness/models/yolo11n.onnx")),
+            Some(json!("/Users/pravella/vlm-eval-harness/models/yolo11s.onnx")),
+        );
+        assert_eq!(b, ".../vlm-eval-harness/models/yolo11n.onnx");
+        assert_eq!(c, ".../vlm-eval-harness/models/yolo11s.onnx");
     }
 }

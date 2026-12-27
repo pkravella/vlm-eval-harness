@@ -272,7 +272,7 @@ fn judge(rule: &str, kind: Limit, limit: Option<f64>, parts: &[Part], min_size: 
             rule: rule.to_string(),
             limit,
             actual,
-            baseline: sums.filter(|_| kind == Limit::Min).and_then(|s| s[0].share()),
+            baseline: sums.and_then(|s| s[0].share()),
             passed: actual.is_some_and(|a| if kind == Limit::Min { a >= limit } else { a <= limit }),
             built_in: false,
             within_noise: false,
