@@ -9,13 +9,19 @@ on:
 permissions:
   contents: read
 
+# The oldest systems the binaries run on. The README lists them too.
+env:
+  MAX_GLIBC: "2.39" # Ubuntu 24.04
+  MACOSX_DEPLOYMENT_TARGET: "13.4" # what the prebuilt ONNX Runtime needs
+
 jobs:
   build:
     strategy:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-latest
+          # Not ubuntu-latest: a binary doesn't run on systems with an older glibc than its builder's.
+          - os: ubuntu-24.04
             target: x86_64-unknown-linux-gnu
           - os: macos-latest
             target: aarch64-apple-darwin
@@ -25,9 +31,26 @@ jobs:
       - uses: actions/checkout@v7
       - name: Install Rust
         run: rustup toolchain install stable --profile minimal --target "${{ matrix.target }}" && rustup default stable
-      - uses: Swatinem/rust-cache@v2
+      # No build cache, so nothing compiled on another system ends up in a release.
       - name: Build release binary
         run: cargo build --release --locked --target "${{ matrix.target }}"
+      - name: Check the oldest system the binary runs on
+        shell: bash
+        run: |
+          set -euo pipefail
+          bin="target/${{ matrix.target }}/release/streamdiff"
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            what=glibc limit="$MAX_GLIBC"
+            needs=$(objdump -T "$bin" | grep -oE 'GLIBC_[0-9.]+' | sed 's/GLIBC_//' | sort -V | tail -1)
+          else
+            what=macOS limit="$MACOSX_DEPLOYMENT_TARGET"
+            needs=$(otool -l "$bin" | awk '$1 == "minos" { print $2 }')
+          fi
+          echo "needs $what ${needs:?not found}, and may need up to $limit"
+          if [[ "$(printf '%s\n' "$needs" "$limit" | sort -V | tail -1)" != "$limit" ]]; then
+            echo "::error::the binary needs $what $needs, but should run on $limit"
+            exit 1
+          fi
       - name: Package archive and checksum
         shell: bash
         run: |
@@ -50,7 +73,7 @@ jobs:
               shasum -a 256 "${name}.tar.gz" > "${name}.tar.gz.sha256"
             fi
           )
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: release-${{ matrix.target }}
           path: |
@@ -58,24 +81,36 @@ jobs:
             dist/*.sha256
 
   publish:
-    if: startsWith(github.ref, 'refs/tags/')
     needs: build
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
       - uses: actions/checkout@v7
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           path: dist
           merge-multiple: true
-      - name: Verify checksums and publish release
+      - name: Verify checksums
+        run: |
+          set -euo pipefail
+          cd dist
+          ls -l
+          test "$(ls *.tar.gz | wc -l)" -eq 2
+          for f in *.sha256; do
+            sha256sum -c "$f"
+          done
+      # Runs without a tag stop here, so they test everything but this.
+      - name: Publish release
+        if: startsWith(github.ref, 'refs/tags/')
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           cd dist
-          for f in *.sha256; do
-            sha256sum -c "$f"
-          done
-          gh release create "${GITHUB_REF_NAME}" --verify-tag --generate-notes *.tar.gz *.sha256
+          flags=(--verify-tag --generate-notes)
+          # Tags such as v0.1.0-rc.1 mustn't become the latest release.
+          if [[ "$GITHUB_REF_NAME" == *-* ]]; then
+            flags+=(--prerelease)
+          fi
+          gh release create "$GITHUB_REF_NAME" "${flags[@]}" *.tar.gz *.sha256
