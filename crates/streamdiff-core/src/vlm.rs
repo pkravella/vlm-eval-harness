@@ -175,7 +175,7 @@ impl Runner for OpenaiVlmRunner {
     }
 
     fn run_frame(&mut self, run_id: &str, frame: &Frame) -> Result<RunnerOutput> {
-        if frame.index % self.opts.sample_every_n_frames != 0 {
+        if !frame.index.is_multiple_of(self.opts.sample_every_n_frames) {
             return Ok(RunnerOutput {
                 skipped: true,
                 ..Default::default()

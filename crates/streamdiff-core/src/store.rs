@@ -104,7 +104,7 @@ ALTER TABLE vlm_events ADD COLUMN IF NOT EXISTS cached_tokens BIGINT;
 "#;
 
 enum StoreMsg {
-    Run(RunMeta),
+    Run(Box<RunMeta>),
     Frame(FrameEvent),
     Detections(Vec<Detection>),
     VlmEvents(Vec<VlmEvent>),
@@ -151,7 +151,7 @@ impl StoreWriter {
     }
 
     pub fn write_run(&self, meta: RunMeta) -> Result<()> {
-        self.send(StoreMsg::Run(meta))
+        self.send(StoreMsg::Run(Box::new(meta)))
     }
 
     pub fn write_frame(&self, ev: FrameEvent) -> Result<()> {

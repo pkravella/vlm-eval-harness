@@ -181,7 +181,9 @@ mod tests {
     const LEFT: [f32; 4] = [0.0, 0.0, 10.0, 10.0];
     const RIGHT: [f32; 4] = [100.0, 0.0, 110.0, 10.0];
 
-    fn run(frames: &[(i64, &[(&str, [f32; 4])])]) -> BTreeMap<i64, FrameDetections> {
+    type TestFrame<'a> = (i64, &'a [(&'a str, [f32; 4])]);
+
+    fn run(frames: &[TestFrame<'_>]) -> BTreeMap<i64, FrameDetections> {
         frames
             .iter()
             .map(|(idx, boxes)| {

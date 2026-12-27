@@ -215,7 +215,7 @@ fn answer_values(clips: &[ClipDiff]) -> Vec<Part> {
         .map(|(field, value)| {
             let scores = each_clip(clips, |r| {
                 let values = r.answers.iter().flat_map(|a| &a.values);
-                let found = values.into_iter().find(|v| v.field == field && v.value.to_string() == value);
+                let found = values.into_iter().find(|v| v.field == field && v.value.to_string().as_str() == value);
                 found.map_or(Pair::default(), |v| [v.baseline, v.candidate].map(|s| Tally::from_share(Some(s), v.frames)))
             });
             Part::new(format!("{field} = {value}"), scores)

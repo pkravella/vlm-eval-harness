@@ -446,7 +446,7 @@ mod tests {
         }
 
         fn run_frame(&mut self, _run_id: &str, frame: &Frame) -> Result<RunnerOutput> {
-            let skipped = frame.index % 10 != 0;
+            let skipped = !frame.index.is_multiple_of(10);
             if !skipped {
                 std::thread::sleep(Duration::from_millis(20));
             }
