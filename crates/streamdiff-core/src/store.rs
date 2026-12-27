@@ -104,7 +104,7 @@ ALTER TABLE vlm_events ADD COLUMN IF NOT EXISTS cached_tokens BIGINT;
 "#;
 
 enum StoreMsg {
-    Run(RunMeta),
+    Run(Box<RunMeta>),
     Frame(FrameEvent),
     Detections(Vec<Detection>),
     VlmEvents(Vec<VlmEvent>),
@@ -151,7 +151,7 @@ impl StoreWriter {
     }
 
     pub fn write_run(&self, meta: RunMeta) -> Result<()> {
-        self.send(StoreMsg::Run(meta))
+        self.send(StoreMsg::Run(Box::new(meta)))
     }
 
     pub fn write_frame(&self, ev: FrameEvent) -> Result<()> {
@@ -291,7 +291,10 @@ fn writer_loop(mut conn: Connection, rx: crossbeam_channel::Receiver<StoreMsg>) 
 
     flush_batches(&mut conn, &mut frames, &mut dets, &mut vlms, &mut metrics)?;
     if complete && let Some(run_id) = run_id {
-        conn.execute("UPDATE runs SET status = 'complete' WHERE run_id = ?1", [run_id])?;
+        conn.execute(
+            "UPDATE runs SET status = 'complete' WHERE run_id = ?1",
+            [run_id],
+        )?;
     }
     Ok(())
 }
@@ -494,10 +497,7 @@ fn query(db_path: &Path, sql: &str, decimals: Option<usize>) -> Result<QueryTabl
     let mut stmt = conn.prepare(sql)?;
     let mut rows_iter = stmt.query([])?;
 
-    let col_count = rows_iter
-        .as_ref()
-        .map(|s| s.column_count())
-        .unwrap_or(0);
+    let col_count = rows_iter.as_ref().map(|s| s.column_count()).unwrap_or(0);
     let columns = (0..col_count)
         .map(|i| {
             rows_iter
@@ -578,7 +578,8 @@ mod tests {
     fn queries_cannot_change_a_run_file() {
         let path = std::env::temp_dir().join(format!("streamdiff-{}.duckdb", Uuid::new_v4()));
         let conn = Connection::open(&path).unwrap();
-        conn.execute_batch("CREATE TABLE t AS SELECT 7 AS n").unwrap();
+        conn.execute_batch("CREATE TABLE t AS SELECT 7 AS n")
+            .unwrap();
         drop(conn);
         let deleted = run_query(&path, "DELETE FROM t");
         let left = run_query(&path, "SELECT n FROM t").unwrap().rows;

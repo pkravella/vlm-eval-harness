@@ -43,7 +43,9 @@ impl VlmMatch {
             .max_by_key(|(path, _)| path.len())
             .map_or(0.0, |(_, t)| *t);
         match (a, b) {
-            (Value::Array(a), Value::Array(b)) if self.any_order.iter().any(|p| covers(p, field)) => {
+            (Value::Array(a), Value::Array(b))
+                if self.any_order.iter().any(|p| covers(p, field)) =>
+            {
                 a.len() == b.len() && pairs_up(a, b, |a, b| self.values_eq(a, b, tolerance))
             }
             _ => self.values_eq(a, b, tolerance),
@@ -65,12 +67,16 @@ impl VlmMatch {
                 x == y || (self.ignore_case && x.to_lowercase() == y.to_lowercase())
             }
             (Value::Array(x), Value::Array(y)) => {
-                x.len() == y.len() && x.iter().zip(y).all(|(x, y)| self.values_eq(x, y, tolerance))
+                x.len() == y.len()
+                    && x.iter()
+                        .zip(y)
+                        .all(|(x, y)| self.values_eq(x, y, tolerance))
             }
             (Value::Object(x), Value::Object(y)) => {
                 x.len() == y.len()
                     && x.iter().all(|(k, v)| {
-                        y.get(k).is_some_and(|other| self.values_eq(v, other, tolerance))
+                        y.get(k)
+                            .is_some_and(|other| self.values_eq(v, other, tolerance))
                     })
             }
             _ => a == b,
@@ -98,7 +104,12 @@ impl VlmMatch {
 /// Whether every item of `a` can be paired with its own item of `b`. With a tolerance, an item can
 /// match several others, so taking the first match could miss a valid pairing.
 fn pairs_up(a: &[Value], b: &[Value], same: impl Fn(&Value, &Value) -> bool) -> bool {
-    fn place(i: usize, options: &[Vec<usize>], tried: &mut [bool], taken: &mut [Option<usize>]) -> bool {
+    fn place(
+        i: usize,
+        options: &[Vec<usize>],
+        tried: &mut [bool],
+        taken: &mut [Option<usize>],
+    ) -> bool {
         options[i].iter().any(|&j| {
             if std::mem::replace(&mut tried[j], true) {
                 return false;
@@ -131,12 +142,20 @@ pub(crate) fn flatten_json(
     match value {
         Value::Object(map) if !map.is_empty() => {
             for (key, child) in map {
-                let child_path = if path.is_empty() { key } else { format!("{path}.{key}") };
+                let child_path = if path.is_empty() {
+                    key
+                } else {
+                    format!("{path}.{key}")
+                };
                 flatten_json(child_path, child, ignore, out);
             }
         }
         leaf => {
-            let name = if path.is_empty() { "(root)".to_string() } else { path };
+            let name = if path.is_empty() {
+                "(root)".to_string()
+            } else {
+                path
+            };
             out.insert(name, leaf);
         }
     }
@@ -261,7 +280,10 @@ pub(crate) fn score_answers<'a>(
     for (frame_idx, answer) in answers {
         let is_text = answer.is_string();
         let expected = if is_text {
-            BTreeMap::from([(TEXT_FIELD.to_string(), trimmed(answer.as_str().unwrap_or_default()))])
+            BTreeMap::from([(
+                TEXT_FIELD.to_string(),
+                trimmed(answer.as_str().unwrap_or_default()),
+            )])
         } else {
             matching.fields(Some(answer))
         };
@@ -278,7 +300,10 @@ pub(crate) fn score_answers<'a>(
         let mut matched = [0u64; 2];
         for (field, want) in expected {
             let [b, c] = found.each_mut().map(|f| f.remove(&field));
-            let right = [&b, &c].map(|got| got.as_ref().is_some_and(|got| matching.same(&field, &want, got)));
+            let right = [&b, &c].map(|got| {
+                got.as_ref()
+                    .is_some_and(|got| matching.same(&field, &want, got))
+            });
             let counts = by_field.entry(field.clone()).or_default();
             counts.1 += 1;
             for i in 0..2 {
@@ -323,7 +348,7 @@ pub(crate) fn score_answers<'a>(
         .collect();
     values.sort_by(|a, b| a.candidate.total_cmp(&b.candidate));
     let [baseline, candidate] =
-        scores.map(|s| (frames_scored > 0).then(|| s / frames_scored as f64));
+        scores.map(|s| (frames_scored > 0).then_some(s / frames_scored as f64));
     AnswerReport {
         frames_with_answers: 0,
         frames_scored,
@@ -356,7 +381,11 @@ mod tests {
     #[test]
     fn tolerance_only_loosens_its_own_field() {
         let m = VlmMatch {
-            tolerances: vec![("score".into(), 0.01), ("box".into(), 5.0), ("box.x".into(), 1.0)],
+            tolerances: vec![
+                ("score".into(), 0.01),
+                ("box".into(), 5.0),
+                ("box.x".into(), 1.0),
+            ],
             ..Default::default()
         };
         assert!(m.same("score", &json!(0.91), &json!(0.92)));
@@ -367,7 +396,11 @@ mod tests {
         assert!(!m.same("box.x", &json!(10), &json!(15)));
         assert!(m.same("box", &json!([10, 20]), &json!([12, 16.5])));
         // Large ids stay exact without a tolerance.
-        assert!(!m.same("id", &json!(9007199254740991i64), &json!(9007199254740990i64)));
+        assert!(!m.same(
+            "id",
+            &json!(9007199254740991i64),
+            &json!(9007199254740990i64)
+        ));
         assert!(m.same("id", &json!(1), &json!(1.0)));
     }
 
@@ -408,9 +441,15 @@ mod tests {
             ("", "no answers"),
             ("{\"frame_idx\": 0, \"answer\": {}}", "no fields"),
             ("{\"frame_idx\": 0, \"answer\": 3}", "quotes"),
-            ("{\"frame_idx\": 0, \"answer\": \"a\"}\n\n{\"frame_idx\": 0, \"answer\": \"b\"}", "line 3"),
+            (
+                "{\"frame_idx\": 0, \"answer\": \"a\"}\n\n{\"frame_idx\": 0, \"answer\": \"b\"}",
+                "line 3",
+            ),
             ("{\"frame_idx\": -1, \"answer\": \"a\"}", "line 1"),
-            ("{\"frame_idx\": 0, \"answer\": \"a\", \"extra\": 1}", "extra"),
+            (
+                "{\"frame_idx\": 0, \"answer\": \"a\", \"extra\": 1}",
+                "extra",
+            ),
         ] {
             let err = format!("{:#}", Answers::parse(text).unwrap_err());
             assert!(err.contains(expected), "{err}");
@@ -422,7 +461,13 @@ mod tests {
         for n in 1..60 {
             let text = Value::from_iter((0..n).map(|i| (format!("f{i}"), i))).to_string();
             let answer: Value = serde_json::from_str(&text).unwrap();
-            let run = BTreeMap::from([(0, Reply { json: Some(answer.clone()), text })]);
+            let run = BTreeMap::from([(
+                0,
+                Reply {
+                    json: Some(answer.clone()),
+                    text,
+                },
+            )]);
             let r = score_answers([(0, &answer)].into_iter(), &run, &run, &VlmMatch::default());
             assert_eq!(r.candidate, Some(1.0), "{n} fields");
         }
@@ -437,19 +482,47 @@ mod tests {
 {"frame_idx": 3, "answer": " Clear "}"#,
         )
         .unwrap();
-        let reply = |v: Value| Reply { text: v.to_string(), json: Some(v) };
-        let base = BTreeMap::from([(0, reply(json!({"color": "red"}))), (2, reply(json!({"color": "blue"})))]);
+        let reply = |v: Value| Reply {
+            text: v.to_string(),
+            json: Some(v),
+        };
+        let base = BTreeMap::from([
+            (0, reply(json!({"color": "red"}))),
+            (2, reply(json!({"color": "blue"}))),
+        ]);
         let cand = BTreeMap::from([
             (0, reply(json!({"color": "red"}))),
             (1, reply(json!({"color": "RED", "zone": null}))),
-            (3, Reply { text: "Clear".to_string(), json: None }),
+            (
+                3,
+                Reply {
+                    text: "Clear".to_string(),
+                    json: None,
+                },
+            ),
         ]);
         let score = |ignore_case| {
-            let m = VlmMatch { ignore_case, ..Default::default() };
-            let r = score_answers(answers.frames.iter().map(|(i, a)| (*i, a)), &base, &cand, &m);
+            let m = VlmMatch {
+                ignore_case,
+                ..Default::default()
+            };
+            let r = score_answers(
+                answers.frames.iter().map(|(i, a)| (*i, a)),
+                &base,
+                &cand,
+                &m,
+            );
             r.values
                 .into_iter()
-                .map(|v| (v.field, v.value.to_string(), v.frames, v.baseline, v.candidate))
+                .map(|v| {
+                    (
+                        v.field,
+                        v.value.to_string(),
+                        v.frames,
+                        v.baseline,
+                        v.candidate,
+                    )
+                })
                 .collect::<Vec<_>>()
         };
         let row = |f: &str, v: &str, n, b, c| (f.to_string(), v.to_string(), n, b, c);
@@ -469,7 +542,8 @@ mod tests {
     #[test]
     fn only_expected_fields_are_scored() {
         let reply = |text: &str| Reply {
-            json: crate::vlm::extract_structured_json(text).map(|j| serde_json::from_str(&j).unwrap()),
+            json: crate::vlm::extract_structured_json(text)
+                .map(|j| serde_json::from_str(&j).unwrap()),
             text: text.to_string(),
         };
         let answers = Answers::parse(
@@ -496,9 +570,15 @@ mod tests {
         assert!((r.candidate.unwrap() - 2.5 / 3.0).abs() < 1e-9);
         assert_eq!(r.wrong.len(), 1);
         let w = &r.wrong[0];
-        assert_eq!((w.frame_idx, w.field.as_str(), w.baseline_right), (0, "count", true));
+        assert_eq!(
+            (w.frame_idx, w.field.as_str(), w.baseline_right),
+            (0, "count", true)
+        );
         assert_eq!((&w.expected, &w.candidate), (&json!(2), &Some(json!(3))));
         let hazard = r.fields.iter().find(|f| f.field == "hazard").unwrap();
-        assert_eq!((hazard.baseline, hazard.candidate, hazard.frames), (0.5, 1.0, 2));
+        assert_eq!(
+            (hazard.baseline, hazard.candidate, hazard.frames),
+            (0.5, 1.0, 2)
+        );
     }
 }

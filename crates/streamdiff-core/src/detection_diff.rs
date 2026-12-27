@@ -86,7 +86,10 @@ pub fn compare_detections(
             base_matched[bi] = true;
             cand_matched[ci] = true;
             iou_sum += iou as f64;
-            classes.entry(&base.boxes[bi].class_name).or_default().matched += 1;
+            classes
+                .entry(&base.boxes[bi].class_name)
+                .or_default()
+                .matched += 1;
         }
         let missed = unmatched_classes(&base.boxes, &base_matched);
         let extra = unmatched_classes(&cand.boxes, &cand_matched);
@@ -117,7 +120,7 @@ pub fn compare_detections(
         extra: out.extra,
     };
     out.agreement = total.agreement();
-    out.mean_iou = (out.matched > 0).then(|| iou_sum / out.matched as f64);
+    out.mean_iou = (out.matched > 0).then_some(iou_sum / out.matched as f64);
     out.classes = classes
         .into_iter()
         .filter_map(|(name, c)| {
@@ -161,7 +164,7 @@ struct Counts {
 impl Counts {
     fn agreement(&self) -> Option<f64> {
         let total = self.matched + self.missed + self.extra;
-        (total > 0).then(|| self.matched as f64 / total as f64)
+        (total > 0).then_some(self.matched as f64 / total as f64)
     }
 }
 
@@ -181,7 +184,9 @@ mod tests {
     const LEFT: [f32; 4] = [0.0, 0.0, 10.0, 10.0];
     const RIGHT: [f32; 4] = [100.0, 0.0, 110.0, 10.0];
 
-    fn run(frames: &[(i64, &[(&str, [f32; 4])])]) -> BTreeMap<i64, FrameDetections> {
+    type TestFrame<'a> = (i64, &'a [(&'a str, [f32; 4])]);
+
+    fn run(frames: &[TestFrame<'_>]) -> BTreeMap<i64, FrameDetections> {
         frames
             .iter()
             .map(|(idx, boxes)| {
@@ -195,7 +200,13 @@ mod tests {
                     })
                     .collect();
                 let stream_ts_ms = *idx as f64 * 100.0;
-                (*idx, FrameDetections { stream_ts_ms, boxes })
+                (
+                    *idx,
+                    FrameDetections {
+                        stream_ts_ms,
+                        boxes,
+                    },
+                )
             })
             .collect()
     }
@@ -281,7 +292,11 @@ mod tests {
             &run(&[(0, &[("person", LEFT)]), (1, &[])]),
         );
         assert_eq!(d.agreement, Some(0.25));
-        let by_class: Vec<_> = d.classes.iter().map(|c| (c.class_name.as_str(), c.agreement)).collect();
+        let by_class: Vec<_> = d
+            .classes
+            .iter()
+            .map(|c| (c.class_name.as_str(), c.agreement))
+            .collect();
         assert_eq!(by_class, [("car", 0.0), ("person", 0.5)]);
         let frames: Vec<_> = d.worst_frames.iter().map(|f| f.frame_idx).collect();
         assert_eq!(frames, [1, 0]);

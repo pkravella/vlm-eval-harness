@@ -283,7 +283,15 @@ pub fn box_iou(a: [f32; 4], b: [f32; 4]) -> f32 {
 mod tests {
     use super::*;
 
-    fn mk_det(frame_idx: u64, class_id: i32, score: f32, x1: f32, y1: f32, x2: f32, y2: f32) -> Detection {
+    fn mk_det(
+        frame_idx: u64,
+        class_id: i32,
+        score: f32,
+        x1: f32,
+        y1: f32,
+        x2: f32,
+        y2: f32,
+    ) -> Detection {
         Detection {
             run_id: "r".to_string(),
             frame_idx,

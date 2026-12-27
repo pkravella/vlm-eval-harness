@@ -5,10 +5,12 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use streamdiff_core::{
-    Accuracy, AccuracyReport, AnswerReport, Answers, BUILD_PROFILE, Clip, DiffReport, EvalConfig, GateCheck, GateConfig, IdSwitch,
-    Labels, MIN_CLIPS_FOR_RANGE, MIN_RUNS, MetricDelta, Noise, OverallCheck, QueryTable, RunStats, RunSummary, SetDiff, SetGate, SetValueRecall, SetupChange,
-    TOOL_VERSION, Tally, ValueRecall, VlmMatch, WrongAnswer, compute_set_diff, evaluate_set_gate, hide_passwords, load_clip_answers,
-    load_clip_labels, mark_starting, run_eval, run_query, run_query_rounded,
+    Accuracy, AccuracyReport, AnswerReport, Answers, BUILD_PROFILE, Clip, DiffReport, EvalConfig,
+    GateCheck, GateConfig, IdSwitch, Labels, MIN_CLIPS_FOR_RANGE, MIN_RUNS, MetricDelta, Noise,
+    OverallCheck, QueryTable, RunStats, RunSummary, SetDiff, SetGate, SetValueRecall, SetupChange,
+    TOOL_VERSION, Tally, ValueRecall, VlmMatch, WrongAnswer, compute_set_diff, evaluate_set_gate,
+    hide_passwords, load_clip_answers, load_clip_labels, mark_starting, run_eval, run_query,
+    run_query_rounded,
 };
 
 #[derive(Parser)]
@@ -277,9 +279,13 @@ fn real_main() -> Result<ExitCode> {
             if !clips.is_empty() {
                 let known = set.names().join(", ");
                 if let Some(name) = clips.iter().find(|c| !set.names().contains(&c.as_str())) {
-                    bail!("there's no clip called '{name}' to compare; the clips are: {}", if known.is_empty() { "none" } else { &known });
+                    bail!(
+                        "there's no clip called '{name}' to compare; the clips are: {}",
+                        if known.is_empty() { "none" } else { &known }
+                    );
                 }
-                set.clips.retain(|c| c.clip.as_ref().is_some_and(|name| clips.contains(name)));
+                set.clips
+                    .retain(|c| c.clip.as_ref().is_some_and(|name| clips.contains(name)));
             }
             match (format, set.single()) {
                 (OutputFormat::Table, Some(report)) => print_diff_table(report),
@@ -322,7 +328,9 @@ fn real_main() -> Result<ExitCode> {
             let gate_cfg = GateConfig::from_path(&rules)?;
             let set = compare(&baseline, &candidate, &window, &vlm, &det_classes, &labels)?;
             if set.single().is_some() && gate_cfg.overall.has_rules() {
-                bail!("[overall] rules are for sets of clips, but these runs have a single video; put the rules in [thresholds]");
+                bail!(
+                    "[overall] rules are for sets of clips, but these runs have a single video; put the rules in [thresholds]"
+                );
             }
             let result = evaluate_set_gate(&set, &gate_cfg.thresholds, &gate_cfg.overall);
 
@@ -340,7 +348,9 @@ fn real_main() -> Result<ExitCode> {
                     let payload = serde_json::json!({ "gate": result, "diff": set_json(&set) });
                     println!("{}", serde_json::to_string_pretty(&payload)?);
                 }
-                (OutputFormat::Markdown, _) => print!("{}", gate_markdown::gate_markdown(&set, &result)),
+                (OutputFormat::Markdown, _) => {
+                    print!("{}", gate_markdown::gate_markdown(&set, &result))
+                }
                 (OutputFormat::Table, Some(report)) => {
                     for w in &report.warnings {
                         eprintln!("warning: {w}");
@@ -364,7 +374,9 @@ fn real_main() -> Result<ExitCode> {
         Commands::Query { db, sql, format } => {
             match format {
                 QueryFormat::Table => print_query_table(&run_query_rounded(&db, &sql, 4)?),
-                QueryFormat::Json => println!("{}", serde_json::to_string_pretty(&run_query(&db, &sql)?)?),
+                QueryFormat::Json => {
+                    println!("{}", serde_json::to_string_pretty(&run_query(&db, &sql)?)?)
+                }
             }
             Ok(ExitCode::SUCCESS)
         }
@@ -394,7 +406,12 @@ fn compare(
         return Ok(set);
     }
     if let Some(dir) = &labels.labels {
-        let labels = load_clip_labels(dir, &set.names(), labels.labels_start, &labels.label_classes)?;
+        let labels = load_clip_labels(
+            dir,
+            &set.names(),
+            labels.labels_start,
+            &labels.label_classes,
+        )?;
         set.add_labels(baseline, candidate, &labels)?;
     }
     if let Some(dir) = &vlm.answers {
@@ -414,7 +431,13 @@ fn check_rows(checks: &[GateCheck]) -> (Vec<[String; 6]>, usize) {
             || c.rule.ends_with("_increase_max")
             || c.rule.ends_with("_increase");
         let baseline_fails = !is_change
-            && c.baseline.is_some_and(|b| if c.rule.ends_with("_min") { b < c.limit } else { b > c.limit });
+            && c.baseline.is_some_and(|b| {
+                if c.rule.ends_with("_min") {
+                    b < c.limit
+                } else {
+                    b > c.limit
+                }
+            });
         let status = match (c.passed, c.actual) {
             (true, _) if c.nothing_to_check => "PASS (nothing to check)",
             (true, _) if c.within_noise => "PASS (within noise)",
@@ -427,7 +450,14 @@ fn check_rows(checks: &[GateCheck]) -> (Vec<[String; 6]>, usize) {
         let worst = c.worst.as_deref().map_or(String::new(), shorten);
         let actual = fmt_opt(c.actual, |v| fmt_actual(v, c.limit));
         let baseline = fmt_opt(c.baseline, |v| format!("{v:.3}"));
-        [c.rule.clone(), baseline, actual, format!("{:.3}", c.limit), status.to_string(), worst]
+        [
+            c.rule.clone(),
+            baseline,
+            actual,
+            format!("{:.3}", c.limit),
+            status.to_string(),
+            worst,
+        ]
     });
     (rows.collect(), checks.len() - shown.len())
 }
@@ -450,8 +480,18 @@ fn fmt_actual(actual: f64, limit: f64) -> String {
 /// Rules over all the clips: rule, baseline, actual, limit, mistakes, change, status and worst part.
 fn overall_rows(checks: &[OverallCheck]) -> Vec<[String; 8]> {
     let rows = checks.iter().filter_map(|c| {
-        let [rule, baseline, actual, limit, status, worst] = check_rows(std::slice::from_ref(&c.check)).0.pop()?;
-        Some([rule, baseline, actual, limit, fmt_mistakes(c), fmt_change(c), status, worst])
+        let [rule, baseline, actual, limit, status, worst] =
+            check_rows(std::slice::from_ref(&c.check)).0.pop()?;
+        Some([
+            rule,
+            baseline,
+            actual,
+            limit,
+            fmt_mistakes(c),
+            fmt_change(c),
+            status,
+            worst,
+        ])
     });
     rows.collect()
 }
@@ -462,9 +502,17 @@ fn fmt_mistakes(c: &OverallCheck) -> String {
     let number = |v: f64| format!("{}", (v * 10.0).round() / 10.0);
     let wrong = |t: &Tally| number(t.total - t.right);
     match (&c.baseline_count, &c.candidate_count) {
-        (Some(b), Some(c)) if b.total == c.total => format!("{} -> {} of {}", wrong(b), wrong(c), number(c.total)),
+        (Some(b), Some(c)) if b.total == c.total => {
+            format!("{} -> {} of {}", wrong(b), wrong(c), number(c.total))
+        }
         (Some(b), Some(c)) => {
-            format!("{} of {} -> {} of {}", wrong(b), number(b.total), wrong(c), number(c.total))
+            format!(
+                "{} of {} -> {} of {}",
+                wrong(b),
+                number(b.total),
+                wrong(c),
+                number(c.total)
+            )
         }
         (None, Some(c)) => format!("{} of {}", wrong(c), number(c.total)),
         _ => "-".to_string(),
@@ -476,7 +524,12 @@ fn fmt_change(c: &OverallCheck) -> String {
     // Adding 0 turns -0.0 into 0.0.
     let points = |v: f64| format!("{:+.1}", (v * 1000.0).round() / 10.0 + 0.0);
     match (c.change, c.change_range) {
-        (Some(change), Some([lo, hi])) => format!("{} points ({} to {})", points(change), points(lo), points(hi)),
+        (Some(change), Some([lo, hi])) => format!(
+            "{} points ({} to {})",
+            points(change),
+            points(lo),
+            points(hi)
+        ),
         (Some(change), None) => format!("{} points", points(change)),
         _ => "-".to_string(),
     }
@@ -487,7 +540,11 @@ fn overall_notes(checks: &[OverallCheck]) -> Vec<String> {
     let mut notes = Vec::new();
     for c in checks.iter().filter(|c| !c.check.too_few.is_empty()) {
         let names: Vec<String> = c.check.too_few.iter().map(|n| shorten(n)).collect();
-        notes.push(format!("Too few to judge for {}: {}.", c.check.rule, names.join("; ")));
+        notes.push(format!(
+            "Too few to judge for {}: {}.",
+            c.check.rule,
+            names.join("; ")
+        ));
     }
     if checks.iter().any(|c| c.change_range.is_some()) {
         notes.push(
@@ -502,7 +559,10 @@ fn overall_notes(checks: &[OverallCheck]) -> Vec<String> {
         .iter()
         .filter(|c| c.check.rule.ends_with("_decrease_max"))
         // The rule fails below this change.
-        .filter(|c| c.change_range.is_some_and(|[lo, hi]| lo < -c.check.limit && hi >= -c.check.limit))
+        .filter(|c| {
+            c.change_range
+                .is_some_and(|[lo, hi]| lo < -c.check.limit && hi >= -c.check.limit)
+        })
         .map(|c| c.check.rule.as_str())
         .collect();
     if !too_close.is_empty() {
@@ -529,7 +589,12 @@ fn overall_notes(checks: &[OverallCheck]) -> Vec<String> {
 
 /// Whether the rules file only has overall rules, so a clip that passes wasn't judged on its own.
 fn only_overall_rules(result: &SetGate) -> bool {
-    !result.overall.is_empty() && result.clips.iter().flat_map(|c| &c.checks).all(|c| c.built_in)
+    !result.overall.is_empty()
+        && result
+            .clips
+            .iter()
+            .flat_map(|c| &c.checks)
+            .all(|c| c.built_in)
 }
 
 /// `5 of 8 clips passed, 2 of 4 overall rules failed`
@@ -542,22 +607,55 @@ fn fmt_set_result(result: &SetGate) -> String {
     } else {
         Some(format!("{passed} of {total} clips passed"))
     };
-    let rules: Vec<_> = result.overall.iter().filter(|c| !c.check.built_in || !c.check.passed).collect();
+    let rules: Vec<_> = result
+        .overall
+        .iter()
+        .filter(|c| !c.check.built_in || !c.check.passed)
+        .collect();
     let good = rules.iter().filter(|c| c.check.passed).count();
-    let overall = (!rules.is_empty()).then(|| format!("{good} of {} overall rules passed", rules.len()));
-    clips.into_iter().chain(overall).collect::<Vec<_>>().join(", ")
+    let overall =
+        (!rules.is_empty()).then(|| format!("{good} of {} overall rules passed", rules.len()));
+    clips
+        .into_iter()
+        .chain(overall)
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 fn print_overall(checks: &[OverallCheck]) {
-    let mut rows = vec![["ALL CLIPS", "BASELINE", "ACTUAL", "LIMIT", "MISTAKES", "CHANGE", "STATUS", ""].map(str::to_string)];
+    let mut rows = vec![
+        [
+            "ALL CLIPS",
+            "BASELINE",
+            "ACTUAL",
+            "LIMIT",
+            "MISTAKES",
+            "CHANGE",
+            "STATUS",
+            "",
+        ]
+        .map(str::to_string),
+    ];
     rows.extend(overall_rows(checks));
     let width = |i: usize| rows.iter().map(|r| r[i].chars().count()).max().unwrap_or(0);
     let widths: [usize; 6] = std::array::from_fn(width);
     println!();
     for [rule, cells @ .., status, worst] in &rows {
-        let cells: Vec<String> = cells.iter().zip(&widths[1..]).map(|(c, w)| format!("{c:>w$}")).collect();
-        let worst = if worst.is_empty() { String::new() } else { format!("  (worst: {worst})") };
-        println!("{rule:<width$}  {}  {status}{worst}", cells.join("  "), width = widths[0]);
+        let cells: Vec<String> = cells
+            .iter()
+            .zip(&widths[1..])
+            .map(|(c, w)| format!("{c:>w$}"))
+            .collect();
+        let worst = if worst.is_empty() {
+            String::new()
+        } else {
+            format!("  (worst: {worst})")
+        };
+        println!(
+            "{rule:<width$}  {}  {status}{worst}",
+            cells.join("  "),
+            width = widths[0]
+        );
     }
     for note in overall_notes(checks) {
         println!("\n{note}");
@@ -568,9 +666,16 @@ fn print_checks(checks: &[GateCheck], report: &DiffReport, quality_checked: bool
     let (rows, hidden) = check_rows(checks);
     if !rows.is_empty() {
         let width = rows.iter().map(|r| r[0].len()).max().unwrap_or(0).max(28);
-        println!("{:<width$} {:>10} {:>10} {:>10}  STATUS", "RULE", "BASELINE", "ACTUAL", "LIMIT");
+        println!(
+            "{:<width$} {:>10} {:>10} {:>10}  STATUS",
+            "RULE", "BASELINE", "ACTUAL", "LIMIT"
+        );
         for [rule, baseline, actual, limit, status, worst] in rows {
-            let worst = if worst.is_empty() { worst } else { format!("  (worst: {worst})") };
+            let worst = if worst.is_empty() {
+                worst
+            } else {
+                format!("  (worst: {worst})")
+            };
             println!("{rule:<width$} {baseline:>10} {actual:>10} {limit:>10}  {status}{worst}");
         }
     }
@@ -594,7 +699,11 @@ fn check_notes(checks: &[GateCheck], report: &DiffReport, quality_checked: bool)
     }
     for c in checks.iter().filter(|c| !c.too_few.is_empty()) {
         let names: Vec<String> = c.too_few.iter().map(|n| shorten(n)).collect();
-        data.push(format!("Too few to judge for {}: {}.", c.rule, names.join("; ")));
+        data.push(format!(
+            "Too few to judge for {}: {}.",
+            c.rule,
+            names.join("; ")
+        ));
     }
     let mut notes = Vec::new();
     if !data.is_empty() {
@@ -621,7 +730,9 @@ fn check_notes(checks: &[GateCheck], report: &DiffReport, quality_checked: bool)
             "This could be normal variation. Record at least {MIN_RUNS} runs of each, e.g. with `run --repeat 5`, to rule that out."
         ));
     }
-    if checks.iter().any(|c| c.rule == "drop_rate_max" && c.actual.is_none())
+    if checks
+        .iter()
+        .any(|c| c.rule == "drop_rate_max" && c.actual.is_none())
         && report.candidate.clock_mode == "deterministic"
     {
         notes.push(
@@ -629,28 +740,37 @@ fn check_notes(checks: &[GateCheck], report: &DiffReport, quality_checked: bool)
         );
     }
     if report.answers.is_some()
-        && checks.iter().any(|c| c.rule.starts_with("answer_value") && c.actual.is_none() && !c.passed)
+        && checks
+            .iter()
+            .any(|c| c.rule.starts_with("answer_value") && c.actual.is_none() && !c.passed)
     {
         notes.push(
             "answer_value_recall rules need expected answers that are true, false, null or text. Numbers and lists don't count.".to_string()
         );
     }
     if report.accuracy.is_some()
-        && checks.iter().any(|c| c.rule.starts_with("map50") && c.actual.is_none() && !c.passed)
+        && checks
+            .iter()
+            .any(|c| c.rule.starts_with("map50") && c.actual.is_none() && !c.passed)
     {
         notes.push(
             "Average precision needs labeled objects, and detections with real confidence scores. A run where every score is the same doesn't have one.".to_string()
         );
     }
     if report.accuracy.is_some()
-        && checks.iter().any(|c| c.rule.starts_with("id") && c.actual.is_none() && !c.passed)
+        && checks
+            .iter()
+            .any(|c| c.rule.starts_with("id") && c.actual.is_none() && !c.passed)
     {
         notes.push(
             "Tracking rules need a track_id on the runs' detections, used only once per class in a frame, and labels that give every object in a frame its own ID.".to_string()
         );
     }
     for what in ["runtime", "hardware"] {
-        if checks.iter().any(|c| c.rule == format!("same_{what}") && !c.passed) {
+        if checks
+            .iter()
+            .any(|c| c.rule == format!("same_{what}") && !c.passed)
+        {
             notes.push(format!(
                 "The runs didn't use the same {what}, which changes latency. If that's what you're testing, set allow_{what}_mismatch = true."
             ));
@@ -664,7 +784,10 @@ fn check_notes(checks: &[GateCheck], report: &DiffReport, quality_checked: bool)
             "The runs are labeled as different models but used the same model file. If only the settings changed, set allow_same_model_file = true.".to_string()
         );
     }
-    if let Some(c) = checks.iter().find(|c| c.rule == "scored_frames_min" && !c.passed) {
+    if let Some(c) = checks
+        .iter()
+        .find(|c| c.rule == "scored_frames_min" && !c.passed)
+    {
         notes.push(format!(
             "The quality scores rest on fewer than {} frames, which is too few to trust. Use more frames or labels, or set scored_frames_min.",
             c.limit
@@ -675,8 +798,9 @@ fn check_notes(checks: &[GateCheck], report: &DiffReport, quality_checked: bool)
             "The runs saved detections down to different scores, which changes average precision. Record both with the same conf_threshold and tracking settings.".to_string()
         );
     }
-    if let Some(c) =
-        checks.iter().find(|c| c.rule == "compared_frames_min" && !c.passed)
+    if let Some(c) = checks
+        .iter()
+        .find(|c| c.rule == "compared_frames_min" && !c.passed)
     {
         notes.push(format!(
             "Too many frames were dropped or failed in one of the runs to judge quality. To accept fewer, set compared_frames_min (now {}).",
@@ -720,13 +844,23 @@ fn set_rows(set: &SetDiff) -> Vec<Vec<String>> {
         .into_iter()
         .filter(|(name, _)| match *name {
             // Zero everywhere unless frames were dropped.
-            "drop_rate" => set.clips.iter().any(|c| c.diff.baseline.frames_dropped + c.diff.candidate.frames_dropped > 0),
-            _ => set.clips.iter().any(|c| c.diff.deltas.iter().any(|d| d.name == *name)),
+            "drop_rate" => set
+                .clips
+                .iter()
+                .any(|c| c.diff.baseline.frames_dropped + c.diff.candidate.frames_dropped > 0),
+            _ => set
+                .clips
+                .iter()
+                .any(|c| c.diff.deltas.iter().any(|d| d.name == *name)),
         })
         .collect();
     let row = |name: &str, deltas: &[MetricDelta]| {
         let cells = shown.iter().map(|(metric, both)| {
-            let digits = if metric.ends_with("_ms") || *metric == "id_switches" { 1 } else { 3 };
+            let digits = if metric.ends_with("_ms") || *metric == "id_switches" {
+                1
+            } else {
+                3
+            };
             let show = |v| fmt_opt(v, |v| format!("{v:.digits$}"));
             match deltas.iter().find(|d| d.name == *metric) {
                 Some(d) if *both => format!("{} -> {}", show(d.baseline), show(d.candidate)),
@@ -734,12 +868,20 @@ fn set_rows(set: &SetDiff) -> Vec<Vec<String>> {
                 None => "-".to_string(),
             }
         });
-        std::iter::once(name.to_string()).chain(cells).collect::<Vec<_>>()
+        std::iter::once(name.to_string())
+            .chain(cells)
+            .collect::<Vec<_>>()
     };
     let mut rows = vec![
-        std::iter::once("clip".to_string()).chain(shown.iter().map(|(m, _)| m.to_string())).collect(),
+        std::iter::once("clip".to_string())
+            .chain(shown.iter().map(|(m, _)| m.to_string()))
+            .collect(),
     ];
-    rows.extend(set.clips.iter().map(|c| row(c.clip.as_deref().unwrap_or("-"), &c.diff.deltas)));
+    rows.extend(
+        set.clips
+            .iter()
+            .map(|c| row(c.clip.as_deref().unwrap_or("-"), &c.diff.deltas)),
+    );
     if set.clips.len() > 1 {
         rows.push(row("(average)", &average));
     }
@@ -754,13 +896,19 @@ fn set_warnings(set: &SetDiff) -> Vec<String> {
             (_, true) => "the baseline has",
             _ => "both files have",
         };
-        format!("clip {}: {side} no run of it, so it wasn't compared", m.clip)
+        format!(
+            "clip {}: {side} no run of it, so it wasn't compared",
+            m.clip
+        )
     });
-    let rest = set.warnings().into_iter().map(|(clips, text)| match &clips[..] {
-        [] => text.to_string(),
-        [clip] => format!("clip {clip}: {text}"),
-        _ => format!("clips {}: {text}", clips.join(", ")),
-    });
+    let rest = set
+        .warnings()
+        .into_iter()
+        .map(|(clips, text)| match &clips[..] {
+            [] => text.to_string(),
+            [clip] => format!("clip {clip}: {text}"),
+            _ => format!("clips {}: {text}", clips.join(", ")),
+        });
     missing.chain(rest).collect()
 }
 
@@ -769,12 +917,28 @@ fn set_value_rows(values: &[SetValueRecall]) -> Vec<[String; 5]> {
     let percent = |v: f64| format!("{:.1}%", v * 100.0);
     values
         .iter()
-        .map(|SetValueRecall { total: v, biggest_drop }| {
-            let drop = biggest_drop.as_ref().map_or("-".to_string(), |d| {
-                format!("{} ({} -> {})", d.clip, percent(d.baseline), percent(d.candidate))
-            });
-            [fmt_value(v), percent(v.baseline), percent(v.candidate), v.frames.to_string(), drop]
-        })
+        .map(
+            |SetValueRecall {
+                 total: v,
+                 biggest_drop,
+             }| {
+                let drop = biggest_drop.as_ref().map_or("-".to_string(), |d| {
+                    format!(
+                        "{} ({} -> {})",
+                        d.clip,
+                        percent(d.baseline),
+                        percent(d.candidate)
+                    )
+                });
+                [
+                    fmt_value(v),
+                    percent(v.baseline),
+                    percent(v.candidate),
+                    v.frames.to_string(),
+                    drop,
+                ]
+            },
+        )
         .collect()
 }
 
@@ -783,10 +947,18 @@ fn print_set_table(set: &SetDiff) {
         println!("warning: {w}");
     }
     let first = &set.clips[0].diff;
-    for (side, run) in [("baseline: ", &first.baseline), ("candidate:", &first.candidate)] {
+    for (side, run) in [
+        ("baseline: ", &first.baseline),
+        ("candidate:", &first.candidate),
+    ] {
         println!(
             "{side} {} {} ({}, {}, {} clips{})",
-            run.model_name, run.model_version, run.runtime, run.clock_mode, set.clips.len(), fmt_runs(run)
+            run.model_name,
+            run.model_version,
+            run.runtime,
+            run.clock_mode,
+            set.clips.len(),
+            fmt_runs(run)
         );
     }
     println!();
@@ -807,16 +979,29 @@ fn print_set_table(set: &SetDiff) {
             .zip(&widths)
             .enumerate()
             .map(|(j, (cell, w))| {
-                let cell = if i == 0 { cell.to_uppercase() } else { cell.clone() };
-                if j == 0 { format!("{cell:<w$}") } else { format!("{cell:>w$}") }
+                let cell = if i == 0 {
+                    cell.to_uppercase()
+                } else {
+                    cell.clone()
+                };
+                if j == 0 {
+                    format!("{cell:<w$}")
+                } else {
+                    format!("{cell:>w$}")
+                }
             })
             .collect();
         println!("{}", cells.join("  "));
     }
     let values = set_value_rows(&set.values());
     if !values.is_empty() {
-        println!("\nHow often each expected value was given over all clips, worst for the candidate first:");
-        println!("{:<22} {:>10} {:>10} {:>8}  BIGGEST DROP", "VALUE", "BASELINE", "CANDIDATE", "FRAMES");
+        println!(
+            "\nHow often each expected value was given over all clips, worst for the candidate first:"
+        );
+        println!(
+            "{:<22} {:>10} {:>10} {:>8}  BIGGEST DROP",
+            "VALUE", "BASELINE", "CANDIDATE", "FRAMES"
+        );
         for [value, b, c, frames, drop] in values.iter().take(MAX_VALUES) {
             println!("{value:<22} {b:>10} {c:>10} {frames:>8}  {drop}");
         }
@@ -833,10 +1018,18 @@ fn print_set_markdown(set: &SetDiff) {
         println!("> **Warning:** {w}\n");
     }
     let first = &set.clips[0].diff;
-    for (side, run) in [("Baseline", &first.baseline), ("Candidate", &first.candidate)] {
+    for (side, run) in [
+        ("Baseline", &first.baseline),
+        ("Candidate", &first.candidate),
+    ] {
         println!(
             "- **{side}:** `{} {}` (`{}`, `{}`, {} clips{})",
-            run.model_name, run.model_version, run.runtime, run.clock_mode, set.clips.len(), fmt_runs(run)
+            run.model_name,
+            run.model_version,
+            run.runtime,
+            run.clock_mode,
+            set.clips.len(),
+            fmt_runs(run)
         );
     }
     println!();
@@ -873,12 +1066,20 @@ fn print_set_gate(set: &SetDiff, result: &SetGate) {
     for w in set_warnings(set) {
         eprintln!("warning: {w}");
     }
-    let width = set.clips.iter().filter_map(|c| c.clip.as_ref()).chain(set.missing_clips.iter().map(|m| &m.clip));
+    let width = set
+        .clips
+        .iter()
+        .filter_map(|c| c.clip.as_ref())
+        .chain(set.missing_clips.iter().map(|m| &m.clip));
     let width = width.map(|n| n.chars().count()).max().unwrap_or(0).max(4);
     println!("{:<width$}  RESULT", "CLIP");
     for (gate, clip) in result.clips.iter().zip(&set.clips) {
-        let failed: Vec<&str> =
-            gate.checks.iter().filter(|c| !c.passed).map(|c| c.rule.as_str()).collect();
+        let failed: Vec<&str> = gate
+            .checks
+            .iter()
+            .filter(|c| !c.passed)
+            .map(|c| c.rule.as_str())
+            .collect();
         let status = match gate.passed {
             true if gate.checks.iter().any(|c| c.within_noise) => "PASS (within noise)".to_string(),
             true if only_overall_rules(result) => "no rules of its own".to_string(),
@@ -886,9 +1087,13 @@ fn print_set_gate(set: &SetDiff, result: &SetGate) {
             false if failed.is_empty() => "FAIL (no rules)".to_string(),
             false => format!("FAIL: {}", failed.join(", ")),
         };
-        let evidence = Some(fmt_evidence(&clip.diff)).filter(|e| result.quality_checked && !e.is_empty());
+        let evidence =
+            Some(fmt_evidence(&clip.diff)).filter(|e| result.quality_checked && !e.is_empty());
         let evidence = evidence.map_or(String::new(), |e| format!("  ({e})"));
-        println!("{:<width$}  {status}{evidence}", gate.clip.as_deref().unwrap_or("-"));
+        println!(
+            "{:<width$}  {status}{evidence}",
+            gate.clip.as_deref().unwrap_or("-")
+        );
     }
     for m in &result.missing_clips {
         println!("{:<width$}  FAIL: missing", m.clip);
@@ -903,20 +1108,31 @@ fn print_set_gate(set: &SetDiff, result: &SetGate) {
     if !result.overall.is_empty() {
         print_overall(&result.overall);
     }
-    if result.clips.iter().any(|c| !c.passed && c.checks.iter().all(|c| c.passed)) {
+    if result
+        .clips
+        .iter()
+        .any(|c| !c.passed && c.checks.iter().all(|c| c.passed))
+    {
         println!("\nFAIL: the rules file sets no thresholds");
     } else {
         if !result.quality_checked {
             println!("\n{QUALITY_NOT_CHECKED}");
         }
-        println!("\n{}: {}", if result.passed { "PASS" } else { "FAIL" }, fmt_set_result(result));
+        println!(
+            "\n{}: {}",
+            if result.passed { "PASS" } else { "FAIL" },
+            fmt_set_result(result)
+        );
     }
 }
 
 fn print_run_summary(summary: &RunSummary) {
     println!("Run {} complete -> {}", summary.run_id, summary.output_path);
     if summary.warmup_frames > 0 {
-        println!("  warmup: {} frames (excluded from metrics)", summary.warmup_frames);
+        println!(
+            "  warmup: {} frames (excluded from metrics)",
+            summary.warmup_frames
+        );
     }
     println!(
         "  frames: {} total, {} processed, {} skipped, {} dropped, {} deadline misses",
@@ -935,7 +1151,10 @@ fn print_run_summary(summary: &RunSummary) {
         summary.detections_total, summary.vlm_events_total
     );
     if let Some(err) = &summary.first_error {
-        eprintln!("warning: failed frames: {}, first error: {err}", summary.frames_failed);
+        eprintln!(
+            "warning: failed frames: {}, first error: {err}",
+            summary.frames_failed
+        );
     }
 }
 
@@ -1026,7 +1245,10 @@ fn ap_note(acc: &AccuracyReport) -> Option<String> {
 
 /// The candidate's first few ID switches, if the runs were scored against labeled tracks.
 fn id_switches(report: &DiffReport) -> &[IdSwitch] {
-    let tracking = report.accuracy.as_ref().and_then(|a| a.candidate.tracking.as_ref());
+    let tracking = report
+        .accuracy
+        .as_ref()
+        .and_then(|a| a.candidate.tracking.as_ref());
     tracking.map_or(&[], |t| &t.switches[..t.switches.len().min(5)])
 }
 
@@ -1056,21 +1278,30 @@ fn setup_row(change: &SetupChange) -> [String; 3] {
     let cut = |s: &str| {
         let shown: String = s.chars().skip(start).take(MAX).collect();
         let before = if start > 0 { "..." } else { "" };
-        let after = if s.chars().count() > start + MAX { "..." } else { "" };
+        let after = if s.chars().count() > start + MAX {
+            "..."
+        } else {
+            ""
+        };
         format!("{before}{shown}{after}")
     };
     [change.setting.clone(), cut(&b), cut(&c)]
 }
 
 fn fmt_noise(noise: Noise) -> String {
-    let side = if noise.within_noise { "within" } else { "beyond" };
+    let side = if noise.within_noise {
+        "within"
+    } else {
+        "beyond"
+    };
     format!("{side} noise of {:.1}%", noise.margin_pct)
 }
 
 /// How much a metric varies between repeated runs, if that's known.
 fn fmt_spread(d: &MetricDelta) -> Option<String> {
     d.noise.map(fmt_noise).or_else(|| {
-        d.candidate_range.map(|(lo, hi)| format!("candidate's repeats: {lo:.3} to {hi:.3}"))
+        d.candidate_range
+            .map(|(lo, hi)| format!("candidate's repeats: {lo:.3} to {hi:.3}"))
     })
 }
 
@@ -1081,18 +1312,30 @@ const REPEATS_NOTE: &str =
 fn fmt_evidence(report: &DiffReport) -> String {
     let mut parts = Vec::new();
     if report.baseline.detections_total + report.candidate.detections_total > 0 {
-        parts.push(format!("{} frames compared", report.detection_agreement.frames_compared));
+        parts.push(format!(
+            "{} frames compared",
+            report.detection_agreement.frames_compared
+        ));
     }
     if report.vlm_aligned_events > 0 {
-        parts.push(format!("{} VLM answers compared", report.vlm_aligned_events));
+        parts.push(format!(
+            "{} VLM answers compared",
+            report.vlm_aligned_events
+        ));
     }
     if let Some(acc) = &report.accuracy {
         let matches = &acc.baseline.matches;
         let objects = matches.matched + matches.missed;
-        parts.push(format!("{} labeled frames with {objects} objects", acc.frames_scored));
+        parts.push(format!(
+            "{} labeled frames with {objects} objects",
+            acc.frames_scored
+        ));
     }
     if let Some(ans) = &report.answers {
-        parts.push(format!("{} frames with expected answers", ans.frames_scored));
+        parts.push(format!(
+            "{} frames with expected answers",
+            ans.frames_scored
+        ));
     }
     let repeats = 1 + report.other_repeats.len();
     if repeats > 1 && !parts.is_empty() {
@@ -1183,7 +1426,14 @@ fn print_diff_table(report: &DiffReport) {
         );
         println!(
             "{:<22} {:>8} {:>12} {:>10} {:>7} {:>12} {:>10} {:>7}",
-            "CLASS", "LABELED", "BASE RECALL", "PRECISION", "AP50", "CAND RECALL", "PRECISION", "AP50"
+            "CLASS",
+            "LABELED",
+            "BASE RECALL",
+            "PRECISION",
+            "AP50",
+            "CAND RECALL",
+            "PRECISION",
+            "AP50"
         );
         for [name, labeled, br, bp, ba, cr, cp, ca] in accuracy_rows(acc) {
             println!("{name:<22} {labeled:>8} {br:>12} {bp:>10} {ba:>7} {cr:>12} {cp:>10} {ca:>7}");
@@ -1219,8 +1469,14 @@ fn print_diff_table(report: &DiffReport) {
         }
     }
     if let Some(ans) = report.answers.as_ref().filter(|a| a.frames_scored > 0) {
-        println!("\nVLM accuracy against expected answers ({}):", fmt_answer_frames(ans, &report.vlm_match));
-        println!("{:<22} {:>10} {:>10} {:>8}", "FIELD", "BASELINE", "CANDIDATE", "FRAMES");
+        println!(
+            "\nVLM accuracy against expected answers ({}):",
+            fmt_answer_frames(ans, &report.vlm_match)
+        );
+        println!(
+            "{:<22} {:>10} {:>10} {:>8}",
+            "FIELD", "BASELINE", "CANDIDATE", "FRAMES"
+        );
         for f in &ans.fields {
             println!(
                 "{:<22} {:>9.1}% {:>9.1}% {:>8}",
@@ -1232,7 +1488,10 @@ fn print_diff_table(report: &DiffReport) {
         }
         if !ans.values.is_empty() {
             println!("\nHow often each expected value was given, worst for the candidate first:");
-            println!("{:<22} {:>10} {:>10} {:>8}", "VALUE", "BASELINE", "CANDIDATE", "FRAMES");
+            println!(
+                "{:<22} {:>10} {:>10} {:>8}",
+                "VALUE", "BASELINE", "CANDIDATE", "FRAMES"
+            );
             for v in ans.values.iter().take(MAX_VALUES) {
                 println!(
                     "{:<22} {:>9.1}% {:>9.1}% {:>8}",
@@ -1250,7 +1509,10 @@ fn print_diff_table(report: &DiffReport) {
             println!("\nWrong answers from the candidate:");
             for w in ans.wrong.iter().take(5) {
                 let [field, expected, b, c] = wrong_row(w);
-                println!("  frame {:<6} {field}: expected {expected}, got {c} (baseline: {b})", w.frame_idx);
+                println!(
+                    "  frame {:<6} {field}: expected {expected}, got {c} (baseline: {b})",
+                    w.frame_idx
+                );
             }
         }
     }
@@ -1290,9 +1552,17 @@ fn print_diff_table(report: &DiffReport) {
         }
     }
     if !report.vlm_field_agreement.is_empty() {
-        println!("\nVLM agreement by field{}:", fmt_matching(&report.vlm_match, " (", ")"));
+        println!(
+            "\nVLM agreement by field{}:",
+            fmt_matching(&report.vlm_match, " (", ")")
+        );
         for f in &report.vlm_field_agreement {
-            println!("{:<22} {:>6.1}%  ({} events)", f.field, f.agreement * 100.0, f.compared);
+            println!(
+                "{:<22} {:>6.1}%  ({} events)",
+                f.field,
+                f.agreement * 100.0,
+                f.compared
+            );
         }
     }
     if !report.worst_windows.is_empty() {
@@ -1387,7 +1657,9 @@ fn print_diff_markdown(report: &DiffReport) {
             acc.frames_scored,
             acc.frames_labeled
         );
-        println!("| Class | Labeled | Base recall | Base precision | Base AP50 | Cand recall | Cand precision | Cand AP50 |");
+        println!(
+            "| Class | Labeled | Base recall | Base precision | Base AP50 | Cand recall | Cand precision | Cand AP50 |"
+        );
         println!("|---|---:|---:|---:|---:|---:|---:|---:|");
         for [name, labeled, br, bp, ba, cr, cp, ca] in accuracy_rows(acc) {
             println!("| `{name}` | {labeled} | {br} | {bp} | {ba} | {cr} | {cp} | {ca} |");
@@ -1450,7 +1722,10 @@ fn print_diff_markdown(report: &DiffReport) {
             for w in ans.wrong.iter().take(5) {
                 let [field, expected, b, c] =
                     wrong_row(w).map(|cell| cell.replace('|', "\\|").replace('`', "'"));
-                println!("| {} | `{field}` | `{expected}` | `{b}` | `{c}` |", w.frame_idx);
+                println!(
+                    "| {} | `{field}` | `{expected}` | `{b}` | `{c}` |",
+                    w.frame_idx
+                );
             }
         }
     }
@@ -1496,7 +1771,12 @@ fn print_diff_markdown(report: &DiffReport) {
         println!("| Field | Agreement | Events |");
         println!("|---|---:|---:|");
         for f in &report.vlm_field_agreement {
-            println!("| `{}` | {:.1}% | {} |", f.field, f.agreement * 100.0, f.compared);
+            println!(
+                "| `{}` | {:.1}% | {} |",
+                f.field,
+                f.agreement * 100.0,
+                f.compared
+            );
         }
     }
     if !report.worst_windows.is_empty() {
@@ -1521,9 +1801,16 @@ fn fmt_matching(m: &VlmMatch, before: &str, after: &str) -> String {
     if m.is_exact() {
         return String::new();
     }
-    let mut parts: Vec<String> =
-        m.tolerances.iter().map(|(field, n)| format!("{field} within {n}")).collect();
-    parts.extend(m.any_order.iter().map(|field| format!("{field} in any order")));
+    let mut parts: Vec<String> = m
+        .tolerances
+        .iter()
+        .map(|(field, n)| format!("{field} within {n}"))
+        .collect();
+    parts.extend(
+        m.any_order
+            .iter()
+            .map(|field| format!("{field} in any order")),
+    );
     parts.extend(m.ignore_case.then(|| "ignoring case".to_string()));
     format!("{before}{}{after}", parts.join(", "))
 }
@@ -1554,9 +1841,15 @@ fn shorten(text: &str) -> String {
 
 /// Field, expected, baseline and candidate, on one line each and cut if long.
 fn wrong_row(w: &WrongAnswer) -> [String; 4] {
-    let show =
-        |value: Option<&serde_json::Value>| value.map_or("nothing".to_string(), |v| shorten(&v.to_string()));
-    [w.field.clone(), show(Some(&w.expected)), show(w.baseline.as_ref()), show(w.candidate.as_ref())]
+    let show = |value: Option<&serde_json::Value>| {
+        value.map_or("nothing".to_string(), |v| shorten(&v.to_string()))
+    };
+    [
+        w.field.clone(),
+        show(Some(&w.expected)),
+        show(w.baseline.as_ref()),
+        show(w.candidate.as_ref()),
+    ]
 }
 
 fn print_query_table(table: &QueryTable) {
@@ -1596,7 +1889,13 @@ mod tests {
     use serde_json::json;
     use streamdiff_core::ClipDrop;
 
-    fn check(rule: &str, baseline: Option<f64>, actual: f64, limit: f64, passed: bool) -> GateCheck {
+    fn check(
+        rule: &str,
+        baseline: Option<f64>,
+        actual: f64,
+        limit: f64,
+        passed: bool,
+    ) -> GateCheck {
         GateCheck {
             rule: rule.to_string(),
             limit,
@@ -1613,10 +1912,16 @@ mod tests {
 
     #[test]
     fn the_gate_shows_the_baseline_and_hides_built_in_checks_that_passed() {
-        let built_in = |rule, passed| GateCheck { built_in: true, ..check(rule, None, 1.0, 1.0, passed) };
+        let built_in = |rule, passed| GateCheck {
+            built_in: true,
+            ..check(rule, None, 1.0, 1.0, passed)
+        };
         let checks = [
             check("recall_min", Some(0.95), 0.5, 0.9, false),
-            GateCheck { worst: Some("car, 9 labeled".to_string()), ..check("class_recall_min", Some(0.1), 0.2, 0.9, false) },
+            GateCheck {
+                worst: Some("car, 9 labeled".to_string()),
+                ..check("class_recall_min", Some(0.1), 0.2, 0.9, false)
+            },
             check("vlm_ttft_p95_ms_max", Some(900.0), 950.0, 800.0, false),
             check("precision_min", Some(0.1), 0.95, 0.9, true),
             check("recall_decrease_max", Some(0.8), 0.45, 0.02, false),
@@ -1626,13 +1931,30 @@ mod tests {
             built_in("complete_runs", true),
         ];
         let (rows, hidden) = check_rows(&checks);
-        let rows: Vec<Vec<&str>> = rows.iter().map(|r| r.iter().map(String::as_str).collect()).collect();
+        let rows: Vec<Vec<&str>> = rows
+            .iter()
+            .map(|r| r.iter().map(String::as_str).collect())
+            .collect();
         assert_eq!(
             rows,
             [
                 ["recall_min", "0.950", "0.500", "0.900", "FAIL", ""],
-                ["class_recall_min", "0.100", "0.200", "0.900", "FAIL (baseline fails too)", "car, 9 labeled"],
-                ["vlm_ttft_p95_ms_max", "900.000", "950.000", "800.000", "FAIL (baseline fails too)", ""],
+                [
+                    "class_recall_min",
+                    "0.100",
+                    "0.200",
+                    "0.900",
+                    "FAIL (baseline fails too)",
+                    "car, 9 labeled"
+                ],
+                [
+                    "vlm_ttft_p95_ms_max",
+                    "900.000",
+                    "950.000",
+                    "800.000",
+                    "FAIL (baseline fails too)",
+                    ""
+                ],
                 ["precision_min", "0.100", "0.950", "0.900", "PASS", ""],
                 ["recall_decrease_max", "0.800", "0.450", "0.020", "FAIL", ""],
                 ["idf1_decrease_max", "0.514", "0.0203", "0.020", "FAIL", ""],
@@ -1651,12 +1973,31 @@ mod tests {
             candidate,
             frames: 85,
         };
-        let drop = ClipDrop { clip: "plaza".to_string(), baseline: 2.0 / 3.0, candidate: 0.0 };
+        let drop = ClipDrop {
+            clip: "plaza".to_string(),
+            baseline: 2.0 / 3.0,
+            candidate: 0.0,
+        };
         let rows = set_value_rows(&[
-            SetValueRecall { total: value(json!(true), 0.576, 0.247), biggest_drop: Some(drop) },
-            SetValueRecall { total: value(json!(false), 1.0, 1.0), biggest_drop: None },
+            SetValueRecall {
+                total: value(json!(true), 0.576, 0.247),
+                biggest_drop: Some(drop),
+            },
+            SetValueRecall {
+                total: value(json!(false), 1.0, 1.0),
+                biggest_drop: None,
+            },
         ]);
-        assert_eq!(rows[0], ["car = true", "57.6%", "24.7%", "85", "plaza (66.7% -> 0.0%)"]);
+        assert_eq!(
+            rows[0],
+            [
+                "car = true",
+                "57.6%",
+                "24.7%",
+                "85",
+                "plaza (66.7% -> 0.0%)"
+            ]
+        );
         assert_eq!(rows[1], ["car = false", "100.0%", "100.0%", "85", "-"]);
     }
 
@@ -1671,20 +2012,43 @@ mod tests {
     #[test]
     fn long_setup_values_are_cut_around_the_difference() {
         let row = |b, c| {
-            setup_row(&SetupChange { setting: "s".to_string(), baseline: b, candidate: c })
+            setup_row(&SetupChange {
+                setting: "s".to_string(),
+                baseline: b,
+                candidate: c,
+            })
         };
         assert_eq!(row(Some(json!(0.25)), None), ["s", "0.25", "-"]);
-        assert_eq!(row(Some(json!("a\nb")), Some(json!("a"))), ["s", "a\\nb", "a"]);
+        assert_eq!(
+            row(Some(json!("a\nb")), Some(json!("a"))),
+            ["s", "a\\nb", "a"]
+        );
 
         let long = |end: &str| Some(json!(format!("{}{end}", "é".repeat(200))));
         let [_, b, c] = row(long("one"), long("two"));
-        assert!(b.starts_with("...") && b.ends_with("one") && b.chars().count() <= 46, "{b}");
-        assert!(c.starts_with("...") && c.ends_with("two") && c.chars().count() <= 46, "{c}");
-        let [_, b, _] = row(Some(json!(format!("x{}", "a".repeat(200)))), Some(json!("y")));
-        assert!(b.starts_with('x') && b.ends_with("...") && b.chars().count() <= 46, "{b}");
+        assert!(
+            b.starts_with("...") && b.ends_with("one") && b.chars().count() <= 46,
+            "{b}"
+        );
+        assert!(
+            c.starts_with("...") && c.ends_with("two") && c.chars().count() <= 46,
+            "{c}"
+        );
+        let [_, b, _] = row(
+            Some(json!(format!("x{}", "a".repeat(200)))),
+            Some(json!("y")),
+        );
+        assert!(
+            b.starts_with('x') && b.ends_with("...") && b.chars().count() <= 46,
+            "{b}"
+        );
         let [_, b, c] = row(
-            Some(json!("/Users/pravella/vlm-eval-harness/models/yolo11n.onnx")),
-            Some(json!("/Users/pravella/vlm-eval-harness/models/yolo11s.onnx")),
+            Some(json!(
+                "/Users/pravella/vlm-eval-harness/models/yolo11n.onnx"
+            )),
+            Some(json!(
+                "/Users/pravella/vlm-eval-harness/models/yolo11s.onnx"
+            )),
         );
         assert_eq!(b, ".../vlm-eval-harness/models/yolo11n.onnx");
         assert_eq!(c, ".../vlm-eval-harness/models/yolo11s.onnx");

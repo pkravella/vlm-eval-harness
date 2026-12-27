@@ -1,5 +1,6 @@
 use crate::answers::{
-    AnswerReport, Answers, Reply, TEXT_FIELD, ValueRecall, VlmMatch, covers, flatten_json, score_answers,
+    AnswerReport, Answers, Reply, TEXT_FIELD, ValueRecall, VlmMatch, covers, flatten_json,
+    score_answers,
 };
 use crate::average_precision::AveragePrecision;
 use crate::clips::{ClipDiff, compute_set_diff};
@@ -31,7 +32,6 @@ const MAX_NOISE_EXCUSE: f64 = 2.0;
 /// otherwise. A model that drops most frames could otherwise score well on the few it kept.
 const DEFAULT_COMPARED_FRAMES_MIN: f64 = 0.9;
 
-
 /// Metrics about a run's output, as opposed to its speed.
 const OUTPUT_METRICS: [&str; 9] = [
     "detections_total",
@@ -44,7 +44,14 @@ const OUTPUT_METRICS: [&str; 9] = [
     "mean_track_len_frames",
     "box_iou_jitter",
 ];
-const LABEL_METRICS: [&str; 6] = ["recall", "precision", "map50", "map50_95", "idf1", "id_switches"];
+const LABEL_METRICS: [&str; 6] = [
+    "recall",
+    "precision",
+    "map50",
+    "map50_95",
+    "idf1",
+    "id_switches",
+];
 
 /// One value per repeated run, latest first.
 #[derive(Debug, Clone, Default, Serialize)]
@@ -268,15 +275,28 @@ pub(crate) fn diff_runs(
     det_classes: &[String],
 ) -> Result<DiffReport> {
     let compare = |base: &[String], cand: &[String]| {
-        diff_latest(base_conn, cand_conn, base, cand, window_ms, vlm_match, det_classes)
+        diff_latest(
+            base_conn,
+            cand_conn,
+            base,
+            cand,
+            window_ms,
+            vlm_match,
+            det_classes,
+        )
     };
     let mut report = compare(base_runs, cand_runs)?;
     for i in 1..base_runs.len().max(cand_runs.len()) {
         let run = |runs: &[String]| vec![runs[i % runs.len()].clone()];
-        report.other_repeats.push(compare(&run(base_runs), &run(cand_runs))?);
+        report
+            .other_repeats
+            .push(compare(&run(base_runs), &run(cand_runs))?);
     }
-    if report.frames_mismatched == 0 && report.other_repeats.iter().any(|r| r.frames_mismatched > 0) {
-        report.warnings.push("in an earlier repeat, the runs covered different frames".to_string());
+    if report.frames_mismatched == 0 && report.other_repeats.iter().any(|r| r.frames_mismatched > 0)
+    {
+        report
+            .warnings
+            .push("in an earlier repeat, the runs covered different frames".to_string());
     }
     report.average_repeats(&OUTPUT_METRICS);
     Ok(report)
@@ -360,7 +380,9 @@ fn diff_latest(
 
     for (side, run) in [("baseline", &baseline), ("candidate", &candidate)] {
         if run.complete == Some(false) {
-            warnings.push(format!("the {side} run didn't finish, so it only covers part of the video"));
+            warnings.push(format!(
+                "the {side} run didn't finish, so it only covers part of the video"
+            ));
         }
         if let Some(err) = &run.first_error {
             warnings.push(format!(
@@ -372,7 +394,11 @@ fn diff_latest(
     }
     if let Some(gap) = cache_gap(&baseline, &candidate) {
         let (b, c) = (cache_range(&baseline), cache_range(&candidate));
-        let percent = format!("baseline={} candidate={}", fmt_percent_range(b), fmt_percent_range(c));
+        let percent = format!(
+            "baseline={} candidate={}",
+            fmt_percent_range(b),
+            fmt_percent_range(c)
+        );
         if gap > MAX_CACHE_SHARE_GAP {
             warnings.push(format!(
                 "the VLM server reused different amounts of cached prompt ({percent}), so latency isn't comparable; restart it before each run, including repeats, or set avoid_prompt_cache"
@@ -405,10 +431,17 @@ fn diff_latest(
         .tolerances
         .iter()
         .map(|(path, _)| ("--vlm-tolerance", path))
-        .chain(vlm_match.any_order.iter().map(|path| ("--vlm-any-order", path)))
+        .chain(
+            vlm_match
+                .any_order
+                .iter()
+                .map(|path| ("--vlm-any-order", path)),
+        )
     {
         if !vlm.fields.iter().any(|f| covers(path, &f.field)) {
-            warnings.push(format!("no compared VLM answer has the field '{path}', so {option} did nothing"));
+            warnings.push(format!(
+                "no compared VLM answer has the field '{path}', so {option} did nothing"
+            ));
         }
     }
     if vlm.aligned < baseline.vlm_events_total.max(candidate.vlm_events_total) {
@@ -436,7 +469,10 @@ fn diff_latest(
                 ),
             }
         }
-        let compared = base_dets.keys().filter(|k| cand_dets.contains_key(k)).count();
+        let compared = base_dets
+            .keys()
+            .filter(|k| cand_dets.contains_key(k))
+            .count();
         if compared < base_dets.len().max(cand_dets.len()) {
             warnings.push(format!(
                 "only {compared} frames were processed by both runs (baseline={} candidate={}); det_agreement covers just those",
@@ -471,8 +507,16 @@ fn diff_latest(
 
     let mut deltas = Vec::new();
     for (name, base, cand) in [
-        ("latency_p50_ms", baseline.latency_p50_ms, candidate.latency_p50_ms),
-        ("latency_p95_ms", baseline.latency_p95_ms, candidate.latency_p95_ms),
+        (
+            "latency_p50_ms",
+            baseline.latency_p50_ms,
+            candidate.latency_p50_ms,
+        ),
+        (
+            "latency_p95_ms",
+            baseline.latency_p95_ms,
+            candidate.latency_p95_ms,
+        ),
     ] {
         match (base, cand) {
             (Some(b), Some(c)) => deltas.push(metric_delta(name, b, c)),
@@ -499,7 +543,11 @@ fn diff_latest(
     ]);
 
     if baseline.frames_failed > 0 || candidate.frames_failed > 0 {
-        deltas.push(metric_delta("error_rate", baseline.error_rate, candidate.error_rate));
+        deltas.push(metric_delta(
+            "error_rate",
+            baseline.error_rate,
+            candidate.error_rate,
+        ));
     }
 
     if baseline.detections_total > 0 || candidate.detections_total > 0 {
@@ -557,18 +605,17 @@ fn diff_latest(
     }
 
     for d in &mut deltas {
-        if let (Some(b), Some(c)) = (baseline.per_run.get(&d.name), candidate.per_run.get(&d.name)) {
+        if let (Some(b), Some(c)) = (
+            baseline.per_run.get(&d.name),
+            candidate.per_run.get(&d.name),
+        ) {
             d.noise = noise::compare(b, c);
         }
     }
 
     let base_win = load_window_stats(base_conn, base_runs, window_ms)?;
     let cand_win = load_window_stats(cand_conn, cand_runs, window_ms)?;
-    let mut keys: Vec<i64> = base_win
-        .keys()
-        .chain(cand_win.keys())
-        .copied()
-        .collect();
+    let mut keys: Vec<i64> = base_win.keys().chain(cand_win.keys()).copied().collect();
     keys.sort();
     keys.dedup();
 
@@ -623,7 +670,10 @@ fn diff_latest(
 /// Lowest and highest share of the prompt that was cached in any of the repeated runs.
 fn cache_range(run: &RunStats) -> (f64, f64) {
     let shares = || run.vlm_cached_token_shares.iter().copied();
-    (shares().fold(f64::INFINITY, f64::min), shares().fold(f64::NEG_INFINITY, f64::max))
+    (
+        shares().fold(f64::INFINITY, f64::min),
+        shares().fold(f64::NEG_INFINITY, f64::max),
+    )
 }
 
 /// The biggest difference in cache use between any two runs, since a run that was mostly cached can't
@@ -638,7 +688,11 @@ fn cache_gap(a: &RunStats, b: &RunStats) -> Option<f64> {
 
 fn fmt_percent_range((low, high): (f64, f64)) -> String {
     let [low, high] = [low, high].map(|v| format!("{:.0}%", v * 100.0));
-    if low == high { low } else { format!("{low} to {high}") }
+    if low == high {
+        low
+    } else {
+        format!("{low} to {high}")
+    }
 }
 
 /// Whether runs labeled as different models used the same model file. `None` if they have the same
@@ -662,15 +716,32 @@ fn cutoff_changes(a: &RunStats, b: &RunStats) -> Option<Vec<(&'static str, Value
         names.extend(["track_high_thresh", "track_low_thresh"]);
     }
     names.retain(|name| a[*name] != b[*name]);
-    Some(names.into_iter().map(|name| (name, a[name].clone(), b[name].clone())).collect())
+    Some(
+        names
+            .into_iter()
+            .map(|name| (name, a[name].clone(), b[name].clone()))
+            .collect(),
+    )
 }
 
 fn setup_changes(baseline: &RunStats, candidate: &RunStats) -> Vec<SetupChange> {
     let text = |v: &Option<String>| v.clone().map(Value::String);
     let mut pairs = vec![
-        ("streamdiff".to_string(), text(&baseline.tool_version), text(&candidate.tool_version)),
-        ("build".to_string(), text(&baseline.build_profile), text(&candidate.build_profile)),
-        ("model_file".to_string(), text(&baseline.model_sha256), text(&candidate.model_sha256)),
+        (
+            "streamdiff".to_string(),
+            text(&baseline.tool_version),
+            text(&candidate.tool_version),
+        ),
+        (
+            "build".to_string(),
+            text(&baseline.build_profile),
+            text(&candidate.build_profile),
+        ),
+        (
+            "model_file".to_string(),
+            text(&baseline.model_sha256),
+            text(&candidate.model_sha256),
+        ),
     ];
     // Reports show these elsewhere: videos and clips have checks, and the model is in the heading.
     let shown = ["video_uri", "clips", "model.name", "model.version"].map(str::to_string);
@@ -690,7 +761,11 @@ fn setup_changes(baseline: &RunStats, candidate: &RunStats) -> Vec<SetupChange> 
     pairs
         .into_iter()
         .filter(|(_, b, c)| b != c)
-        .map(|(setting, baseline, candidate)| SetupChange { setting, baseline, candidate })
+        .map(|(setting, baseline, candidate)| SetupChange {
+            setting,
+            baseline,
+            candidate,
+        })
         .collect()
 }
 
@@ -717,8 +792,15 @@ impl DiffReport {
     /// Like `AnswerReport::values`, but averaged over the repeats.
     pub(crate) fn average_values(&self) -> Vec<ValueRecall> {
         let mut out: Vec<(ValueRecall, f64)> = Vec::new();
-        for v in self.repeats().filter_map(|r| r.answers.as_ref()).flat_map(|a| &a.values) {
-            match out.iter_mut().find(|(o, _)| o.field == v.field && o.value == v.value) {
+        for v in self
+            .repeats()
+            .filter_map(|r| r.answers.as_ref())
+            .flat_map(|a| &a.values)
+        {
+            match out
+                .iter_mut()
+                .find(|(o, _)| o.field == v.field && o.value == v.value)
+            {
                 Some((sum, n)) => {
                     sum.baseline += v.baseline;
                     sum.candidate += v.candidate;
@@ -752,15 +834,24 @@ impl DiffReport {
                 continue;
             }
             let each = |value: fn(&MetricDelta) -> Option<f64>| -> Option<Vec<f64>> {
-                self.repeats().map(|r| r.deltas.iter().find(|d| d.name == name).and_then(value)).collect()
+                self.repeats()
+                    .map(|r| r.deltas.iter().find(|d| d.name == name).and_then(value))
+                    .collect()
             };
             let (baseline, candidate) = (each(|d| d.baseline), each(|d| d.candidate));
             let range = candidate.as_ref().map(|all| {
-                all.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), v| (lo.min(*v), hi.max(*v)))
+                all.iter()
+                    .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), v| {
+                        (lo.min(*v), hi.max(*v))
+                    })
             });
             self.deltas[i] = MetricDelta {
                 candidate_range: range.filter(|(lo, hi)| lo < hi),
-                ..metric_delta(&name, baseline.and_then(|v| mean(&v)), candidate.and_then(|v| mean(&v)))
+                ..metric_delta(
+                    &name,
+                    baseline.and_then(|v| mean(&v)),
+                    candidate.and_then(|v| mean(&v)),
+                )
             };
         }
     }
@@ -828,12 +919,17 @@ impl DiffReport {
         }
         let (base, cand) = (&baseline.average_precision, &candidate.average_precision);
         if base.is_some() || cand.is_some() {
-            let each =
-                |value: fn(&AveragePrecision) -> f64| (base.as_ref().map(value), cand.as_ref().map(value));
-            for (name, (b, c)) in [("map50", each(|a| a.map50)), ("map50_95", each(|a| a.map50_95))] {
+            let each = |value: fn(&AveragePrecision) -> f64| {
+                (base.as_ref().map(value), cand.as_ref().map(value))
+            };
+            for (name, (b, c)) in [
+                ("map50", each(|a| a.map50)),
+                ("map50_95", each(|a| a.map50_95)),
+            ] {
                 self.deltas.push(metric_delta(name, b, c));
             }
-            for (name, b, c) in cutoff_changes(&self.baseline, &self.candidate).unwrap_or_default() {
+            for (name, b, c) in cutoff_changes(&self.baseline, &self.candidate).unwrap_or_default()
+            {
                 self.warnings.push(format!(
                     "{name} mismatch: baseline={b} candidate={c}, so map50 and map50_95 aren't comparable; it decides which weak detections are saved"
                 ));
@@ -841,10 +937,13 @@ impl DiffReport {
         }
         let (base, cand) = (&baseline.tracking, &candidate.tracking);
         if base.is_some() || cand.is_some() {
-            let each = |value: fn(&TrackAccuracy) -> f64| (base.as_ref().map(value), cand.as_ref().map(value));
-            for (name, (b, c)) in
-                [("idf1", each(|t| t.idf1)), ("id_switches", each(|t| t.id_switches as f64))]
-            {
+            let each = |value: fn(&TrackAccuracy) -> f64| {
+                (base.as_ref().map(value), cand.as_ref().map(value))
+            };
+            for (name, (b, c)) in [
+                ("idf1", each(|t| t.idf1)),
+                ("id_switches", each(|t| t.id_switches as f64)),
+            ] {
                 self.deltas.push(metric_delta(name, b, c));
             }
         }
@@ -937,7 +1036,10 @@ impl FrameSize {
         )?;
         let mut config: Value =
             serde_json::from_str(&config).context("invalid config_json in run file")?;
-        let (width, height) = (config["target_width"].take(), config["target_height"].take());
+        let (width, height) = (
+            config["target_width"].take(),
+            config["target_height"].take(),
+        );
         Ok(if width.is_null() && height.is_null() {
             Self::Original
         } else {
@@ -992,12 +1094,19 @@ struct PartRepeats {
 
 impl PartRepeats {
     fn average(self, name: String) -> PartScore {
-        let [baseline, candidate] =
-            [0, 1].map(|i| self.scores.iter().filter_map(|s| s[i]).collect::<Vec<f64>>());
+        let [baseline, candidate] = [0, 1].map(|i| {
+            self.scores
+                .iter()
+                .filter_map(|s| s[i])
+                .collect::<Vec<f64>>()
+        });
         // No precision means no detections, so none were wrong. That way, a class that only the
         // candidate invents counts as a decrease.
-        let decreases: Vec<f64> =
-            self.scores.iter().map(|[b, c]| b.unwrap_or(1.0) - c.unwrap_or(1.0)).collect();
+        let decreases: Vec<f64> = self
+            .scores
+            .iter()
+            .map(|[b, c]| b.unwrap_or(1.0) - c.unwrap_or(1.0))
+            .collect();
         let has_data = self.scores.iter().flatten().any(Option::is_some);
         PartScore {
             name,
@@ -1019,7 +1128,10 @@ fn class_scores(
     let mut parts: BTreeMap<&str, PartRepeats> = BTreeMap::new();
     for accuracy in report.repeats().filter_map(|r| r.accuracy.as_ref()) {
         let mut scores: BTreeMap<&str, [Option<f64>; 2]> = BTreeMap::new();
-        for (i, run) in [&accuracy.baseline, &accuracy.candidate].into_iter().enumerate() {
+        for (i, run) in [&accuracy.baseline, &accuracy.candidate]
+            .into_iter()
+            .enumerate()
+        {
             for c in &run.classes {
                 scores.entry(&c.class_name).or_default()[i] = value(c);
                 let part = parts.entry(&c.class_name).or_default();
@@ -1041,7 +1153,11 @@ fn class_scores(
 
 fn value_scores(report: &DiffReport) -> Vec<PartScore> {
     let mut parts: BTreeMap<(&str, String), PartRepeats> = BTreeMap::new();
-    for v in report.repeats().filter_map(|r| r.answers.as_ref()).flat_map(|a| &a.values) {
+    for v in report
+        .repeats()
+        .filter_map(|r| r.answers.as_ref())
+        .flat_map(|a| &a.values)
+    {
         let part = parts.entry((&v.field, v.value.to_string())).or_default();
         part.count = part.count.max(v.frames);
         part.scores.push([Some(v.baseline), Some(v.candidate)]);
@@ -1168,19 +1284,30 @@ pub(crate) fn evaluate_clip(
         report.mean_over_repeats(|r| value(side(r.accuracy.as_ref()?)))
     };
     let accuracy_decrease = |value: fn(&Accuracy) -> Option<f64>| {
-        accuracy(baseline, value).zip(accuracy(candidate, value)).map(|(b, c)| b - c)
+        accuracy(baseline, value)
+            .zip(accuracy(candidate, value))
+            .map(|(b, c)| b - c)
     };
     let tracking = |side: Side, value: fn(&TrackAccuracy) -> f64| {
         report.mean_over_repeats(|r| side(r.accuracy.as_ref()?).tracking.as_ref().map(value))
     };
     let increase = |value: fn(&TrackAccuracy) -> f64| {
-        tracking(baseline, value).zip(tracking(candidate, value)).map(|(b, c)| c - b)
+        tracking(baseline, value)
+            .zip(tracking(candidate, value))
+            .map(|(b, c)| c - b)
     };
     let ap = |side: Side, value: fn(&AveragePrecision) -> f64| {
-        report.mean_over_repeats(|r| side(r.accuracy.as_ref()?).average_precision.as_ref().map(value))
+        report.mean_over_repeats(|r| {
+            side(r.accuracy.as_ref()?)
+                .average_precision
+                .as_ref()
+                .map(value)
+        })
     };
     let ap_decrease = |value: fn(&AveragePrecision) -> f64| {
-        ap(baseline, value).zip(ap(candidate, value)).map(|(b, c)| b - c)
+        ap(baseline, value)
+            .zip(ap(candidate, value))
+            .map(|(b, c)| b - c)
     };
     let has_latency_rule = thresholds.latency_p95_pct_increase.is_some()
         || thresholds.deadline_miss_rate_max.is_some()
@@ -1221,8 +1348,16 @@ pub(crate) fn evaluate_clip(
         .compared_frames_min
         .or((has_quality_rule || overall.has_rules()).then_some(DEFAULT_COMPARED_FRAMES_MIN));
     let compared_share = report.min_over_repeats(|r| {
-        let labeled = r.accuracy.as_ref().filter(|_| has_label_rule || overall.judges_labels()).and_then(|a| a.compared_share);
-        let answered = r.answers.as_ref().filter(|_| has_answer_rule || overall.judges_answers()).and_then(|a| a.compared_share);
+        let labeled = r
+            .accuracy
+            .as_ref()
+            .filter(|_| has_label_rule || overall.judges_labels())
+            .and_then(|a| a.compared_share);
+        let answered = r
+            .answers
+            .as_ref()
+            .filter(|_| has_answer_rule || overall.judges_answers())
+            .and_then(|a| a.compared_share);
         let all = r.compared_share?;
         Some(all.min(labeled.unwrap_or(all)).min(answered.unwrap_or(all)))
     });
@@ -1232,9 +1367,17 @@ pub(crate) fn evaluate_clip(
     let scored_frames = report.min_over_repeats(|r| {
         [
             has_box_rule.then_some(r.detection_agreement.frames_compared),
-            thresholds.vlm_event_agreement_min.map(|_| r.vlm_aligned_events),
-            r.accuracy.as_ref().filter(|_| has_label_rule).map(|a| a.frames_scored),
-            r.answers.as_ref().filter(|_| has_answer_rule).map(|a| a.frames_scored),
+            thresholds
+                .vlm_event_agreement_min
+                .map(|_| r.vlm_aligned_events),
+            r.accuracy
+                .as_ref()
+                .filter(|_| has_label_rule)
+                .map(|a| a.frames_scored),
+            r.answers
+                .as_ref()
+                .filter(|_| has_answer_rule)
+                .map(|a| a.frames_scored),
         ]
         .into_iter()
         .flatten()
@@ -1269,20 +1412,33 @@ pub(crate) fn evaluate_clip(
             .reduce(|a, b| if badness(b.0) > badness(a.0) { b } else { a });
         Some(GateCheck {
             worst: worst.map(|(_, p)| p.name.clone()),
-            too_few: scored().filter(|(_, p)| p.count < min_count).map(|(_, p)| p.name.clone()).collect(),
+            too_few: scored()
+                .filter(|(_, p)| p.count < min_count)
+                .map(|(_, p)| p.name.clone())
+                .collect(),
             ..check(worst.map(|(value, _)| value))?
         })
     };
     let worst_at_least = |rule: &str, limit: Option<f64>, parts: &[PartScore], min_count: u64| {
-        let mut check =
-            judge_worst(&|actual| at_least(rule, limit, actual), parts, min_count, |p| p.candidate, |v| -v)?;
+        let mut check = judge_worst(
+            &|actual| at_least(rule, limit, actual),
+            parts,
+            min_count,
+            |p| p.candidate,
+            |v| -v,
+        )?;
         let judged = parts.iter().find(|p| Some(&p.name) == check.worst.as_ref());
         check.baseline = judged.and_then(|p| p.baseline);
         Some(check)
     };
     let worst_decrease = |rule: &str, limit: Option<f64>, parts: &[PartScore], min_count: u64| {
-        let mut check =
-            judge_worst(&|actual| at_most(rule, limit, actual), parts, min_count, |p| p.decrease, |v| v)?;
+        let mut check = judge_worst(
+            &|actual| at_most(rule, limit, actual),
+            parts,
+            min_count,
+            |p| p.decrease,
+            |v| v,
+        )?;
         let judged = parts.iter().find(|p| Some(&p.name) == check.worst.as_ref());
         check.baseline = judged.and_then(|p| p.baseline);
         Some(check)
@@ -1293,7 +1449,8 @@ pub(crate) fn evaluate_clip(
     };
     let drop_rate = |run: &RunStats| {
         // Deterministic runs wait for the model, so their drop rate of 0 means nothing.
-        (run.frames_total > 0 && run.clock_mode != ClockMode::Deterministic.as_str()).then_some(run.drop_rate)
+        (run.frames_total > 0 && run.clock_mode != ClockMode::Deterministic.as_str())
+            .then_some(run.drop_rate)
     };
     let deadline_miss_rate = |run: &RunStats| {
         (run.latency_p95_ms.is_some() || run.frames_dropped > 0).then_some(run.deadline_miss_rate)
@@ -1309,9 +1466,16 @@ pub(crate) fn evaluate_clip(
                 .zip(cand.latency_p95_ms)
                 .map(|(b, c)| (c - b) / b * 100.0),
         ),
-        with_baseline(at_most("drop_rate_max", thresholds.drop_rate_max, drop_rate(cand)), drop_rate(base)),
         with_baseline(
-            at_most("deadline_miss_rate_max", thresholds.deadline_miss_rate_max, deadline_miss_rate(cand)),
+            at_most("drop_rate_max", thresholds.drop_rate_max, drop_rate(cand)),
+            drop_rate(base),
+        ),
+        with_baseline(
+            at_most(
+                "deadline_miss_rate_max",
+                thresholds.deadline_miss_rate_max,
+                deadline_miss_rate(cand),
+            ),
             deadline_miss_rate(base),
         ),
         at_most(
@@ -1323,7 +1487,11 @@ pub(crate) fn evaluate_clip(
                 .map(|(b, c)| c - b),
         ),
         with_baseline(
-            at_most("vlm_ttft_p95_ms_max", thresholds.vlm_ttft_p95_ms_max, cand.vlm_ttft_p95_ms),
+            at_most(
+                "vlm_ttft_p95_ms_max",
+                thresholds.vlm_ttft_p95_ms_max,
+                cand.vlm_ttft_p95_ms,
+            ),
             base.vlm_ttft_p95_ms,
         ),
         at_least(
@@ -1339,35 +1507,83 @@ pub(crate) fn evaluate_clip(
         at_least("compared_frames_min", compared_limit, compared_share),
         at_least("scored_frames_min", scored_limit, scored_frames),
         with_baseline(
-            at_least("recall_min", thresholds.recall_min, accuracy(candidate, |a| a.recall)),
+            at_least(
+                "recall_min",
+                thresholds.recall_min,
+                accuracy(candidate, |a| a.recall),
+            ),
             accuracy(baseline, |a| a.recall),
         ),
         with_baseline(
-            at_least("precision_min", thresholds.precision_min, accuracy(candidate, |a| a.precision)),
+            at_least(
+                "precision_min",
+                thresholds.precision_min,
+                accuracy(candidate, |a| a.precision),
+            ),
             accuracy(baseline, |a| a.precision),
         ),
         with_baseline(
-            at_most("recall_decrease_max", thresholds.recall_decrease_max, accuracy_decrease(|a| a.recall)),
+            at_most(
+                "recall_decrease_max",
+                thresholds.recall_decrease_max,
+                accuracy_decrease(|a| a.recall),
+            ),
             accuracy(baseline, |a| a.recall),
         ),
         with_baseline(
-            at_most("precision_decrease_max", thresholds.precision_decrease_max, accuracy_decrease(|a| a.precision)),
+            at_most(
+                "precision_decrease_max",
+                thresholds.precision_decrease_max,
+                accuracy_decrease(|a| a.precision),
+            ),
             accuracy(baseline, |a| a.precision),
         ),
-        worst_at_least("class_recall_min", thresholds.class_recall_min, &recalls, class_min),
-        worst_at_least("class_precision_min", thresholds.class_precision_min, &precisions, class_min),
-        worst_decrease("class_recall_decrease_max", thresholds.class_recall_decrease_max, &recalls, class_min),
-        worst_decrease("class_precision_decrease_max", thresholds.class_precision_decrease_max, &precisions, class_min),
+        worst_at_least(
+            "class_recall_min",
+            thresholds.class_recall_min,
+            &recalls,
+            class_min,
+        ),
+        worst_at_least(
+            "class_precision_min",
+            thresholds.class_precision_min,
+            &precisions,
+            class_min,
+        ),
+        worst_decrease(
+            "class_recall_decrease_max",
+            thresholds.class_recall_decrease_max,
+            &recalls,
+            class_min,
+        ),
+        worst_decrease(
+            "class_precision_decrease_max",
+            thresholds.class_precision_decrease_max,
+            &precisions,
+            class_min,
+        ),
         with_baseline(
-            at_least("map50_min", thresholds.map50_min, ap(candidate, |a| a.map50)),
+            at_least(
+                "map50_min",
+                thresholds.map50_min,
+                ap(candidate, |a| a.map50),
+            ),
             ap(baseline, |a| a.map50),
         ),
         with_baseline(
-            at_most("map50_decrease_max", thresholds.map50_decrease_max, ap_decrease(|a| a.map50)),
+            at_most(
+                "map50_decrease_max",
+                thresholds.map50_decrease_max,
+                ap_decrease(|a| a.map50),
+            ),
             ap(baseline, |a| a.map50),
         ),
         with_baseline(
-            at_least("map50_95_min", thresholds.map50_95_min, ap(candidate, |a| a.map50_95)),
+            at_least(
+                "map50_95_min",
+                thresholds.map50_95_min,
+                ap(candidate, |a| a.map50_95),
+            ),
             ap(baseline, |a| a.map50_95),
         ),
         with_baseline(
@@ -1379,11 +1595,19 @@ pub(crate) fn evaluate_clip(
             ap(baseline, |a| a.map50_95),
         ),
         with_baseline(
-            at_least("idf1_min", thresholds.idf1_min, tracking(candidate, |t| t.idf1)),
+            at_least(
+                "idf1_min",
+                thresholds.idf1_min,
+                tracking(candidate, |t| t.idf1),
+            ),
             tracking(baseline, |t| t.idf1),
         ),
         with_baseline(
-            at_most("idf1_decrease_max", thresholds.idf1_decrease_max, increase(|t| t.idf1).map(|d| 0.0 - d)),
+            at_most(
+                "idf1_decrease_max",
+                thresholds.idf1_decrease_max,
+                increase(|t| t.idf1).map(|d| 0.0 - d),
+            ),
             tracking(baseline, |t| t.idf1),
         ),
         at_most(
@@ -1392,20 +1616,39 @@ pub(crate) fn evaluate_clip(
             increase(|t| t.id_switches as f64),
         ),
         with_baseline(
-            at_least("answer_accuracy_min", thresholds.answer_accuracy_min, answer_accuracy(|a| a.candidate)),
+            at_least(
+                "answer_accuracy_min",
+                thresholds.answer_accuracy_min,
+                answer_accuracy(|a| a.candidate),
+            ),
             answer_accuracy(|a| a.baseline),
         ),
         with_baseline(
             at_most(
                 "answer_accuracy_decrease_max",
                 thresholds.answer_accuracy_decrease_max,
-                answer_accuracy(|a| a.baseline).zip(answer_accuracy(|a| a.candidate)).map(|(b, c)| b - c),
+                answer_accuracy(|a| a.baseline)
+                    .zip(answer_accuracy(|a| a.candidate))
+                    .map(|(b, c)| b - c),
             ),
             answer_accuracy(|a| a.baseline),
         ),
-        worst_at_least("answer_value_recall_min", thresholds.answer_value_recall_min, &values, value_min),
-        worst_decrease("answer_value_recall_decrease_max", thresholds.answer_value_recall_decrease_max, &values, value_min),
-        with_baseline(at_most("error_rate_max", error_limit, error_rate(cand)), error_rate(base)),
+        worst_at_least(
+            "answer_value_recall_min",
+            thresholds.answer_value_recall_min,
+            &values,
+            value_min,
+        ),
+        worst_decrease(
+            "answer_value_recall_decrease_max",
+            thresholds.answer_value_recall_decrease_max,
+            &values,
+            value_min,
+        ),
+        with_baseline(
+            at_most("error_rate_max", error_limit, error_rate(cand)),
+            error_rate(base),
+        ),
         at_most(
             "vlm_cache_match",
             cache_gap.map(|_| MAX_CACHE_SHARE_GAP),
@@ -1430,7 +1673,9 @@ pub(crate) fn evaluate_clip(
             && latency_noise.is_some_and(|n| n.within_noise)
         {
             check.within_noise = true;
-            check.passed = check.actual.is_some_and(|a| a <= check.limit * MAX_NOISE_EXCUSE);
+            check.passed = check
+                .actual
+                .is_some_and(|a| a <= check.limit * MAX_NOISE_EXCUSE);
         }
     }
 
@@ -1440,8 +1685,14 @@ pub(crate) fn evaluate_clip(
         thresholds.map50_decrease_max.is_some() || thresholds.map50_95_decrease_max.is_some();
     for (rule, passed) in [
         ("different_runs", Some(!report.shared_runs)),
-        ("different_model_file", different_model.filter(|_| !thresholds.allow_same_model_file)),
-        ("same_score_cutoffs", same_cutoffs.filter(|_| has_ap_decrease_rule)),
+        (
+            "different_model_file",
+            different_model.filter(|_| !thresholds.allow_same_model_file),
+        ),
+        (
+            "same_score_cutoffs",
+            same_cutoffs.filter(|_| has_ap_decrease_rule),
+        ),
     ] {
         if let Some(passed) = passed {
             checks.push(yes_no_check(rule, passed));
@@ -1455,8 +1706,16 @@ pub(crate) fn evaluate_clip(
         checks.push(yes_no_check("same_build", b == c));
     }
     for (rule, allowed, same) in [
-        ("same_runtime", thresholds.allow_runtime_mismatch, base.runtime == cand.runtime),
-        ("same_hardware", thresholds.allow_hardware_mismatch, base.hardware_info == cand.hardware_info),
+        (
+            "same_runtime",
+            thresholds.allow_runtime_mismatch,
+            base.runtime == cand.runtime,
+        ),
+        (
+            "same_hardware",
+            thresholds.allow_hardware_mismatch,
+            base.hardware_info == cand.hardware_info,
+        ),
     ] {
         if has_latency_rule && !allowed {
             checks.push(yes_no_check(rule, same));
@@ -1485,7 +1744,11 @@ pub(crate) fn evaluate_clip(
     }
 
     let passed = (has_rules || overall.has_rules()) && checks.iter().all(|c| c.passed);
-    GateResult { passed, quality_checked: has_quality_rule || overall.has_rules(), checks }
+    GateResult {
+        passed,
+        quality_checked: has_quality_rule || overall.has_rules(),
+        checks,
+    }
 }
 
 /// Stats of the latest run, with latency, drops and errors combined over all of `run_ids`.
@@ -1496,7 +1759,8 @@ fn load_group_stats(conn: &Connection, run_ids: &[String]) -> Result<RunStats> {
         .collect::<Result<Vec<_>>>()?;
     let average =
         |value: fn(&RunStats) -> f64| runs.iter().map(value).sum::<f64>() / runs.len() as f64;
-    let each = |value: fn(&RunStats) -> Option<f64>| runs.iter().filter_map(value).collect::<Vec<_>>();
+    let each =
+        |value: fn(&RunStats) -> Option<f64>| runs.iter().filter_map(value).collect::<Vec<_>>();
     // Missing from any run means missing, rather than an average that hides the gap.
     let combine = |values: &[f64]| noise::mean(values).filter(|_| values.len() == runs.len());
 
@@ -1575,7 +1839,7 @@ fn load_run_stats(conn: &Connection, run_id: &str) -> Result<RunStats> {
         Option<f64>,
         Option<f64>,
     ) = conn.query_row(
-            "SELECT
+        "SELECT
                 COUNT(*),
                 COUNT(latency_ms),
                 COALESCE(SUM(CASE WHEN dropped THEN 1 ELSE 0 END), 0),
@@ -1583,18 +1847,18 @@ fn load_run_stats(conn: &Connection, run_id: &str) -> Result<RunStats> {
                 quantile_cont(latency_ms, 0.50) FILTER (WHERE NOT dropped),
                 quantile_cont(latency_ms, 0.95) FILTER (WHERE NOT dropped)
              FROM frame_events WHERE run_id = ?1",
-            [&run_id],
-            |r| {
-                Ok((
-                    r.get(0)?,
-                    r.get(1)?,
-                    r.get(2)?,
-                    r.get(3)?,
-                    r.get(4)?,
-                    r.get(5)?,
-                ))
-            },
-        )?;
+        [&run_id],
+        |r| {
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                r.get(4)?,
+                r.get(5)?,
+            ))
+        },
+    )?;
 
     let detections_total: i64 = conn.query_row(
         "SELECT COUNT(*) FROM detections WHERE run_id = ?1",
@@ -1622,8 +1886,11 @@ fn load_run_stats(conn: &Connection, run_id: &str) -> Result<RunStats> {
 
     // Files from older versions don't have these columns and tables.
     let complete = if has_column(conn, "runs", "status")? {
-        let status: Option<String> =
-            conn.query_row("SELECT status FROM runs WHERE run_id = ?1", [&run_id], |r| r.get(0))?;
+        let status: Option<String> = conn.query_row(
+            "SELECT status FROM runs WHERE run_id = ?1",
+            [&run_id],
+            |r| r.get(0),
+        )?;
         status.map(|s| s == "complete")
     } else {
         None
@@ -1731,8 +1998,8 @@ fn load_window_stats(
          ORDER BY win_idx",
         vec!["?"; run_ids.len()].join(", ")
     ))?;
-    let args = std::iter::once(SqlValue::Double(win))
-        .chain(run_ids.iter().cloned().map(SqlValue::Text));
+    let args =
+        std::iter::once(SqlValue::Double(win)).chain(run_ids.iter().cloned().map(SqlValue::Text));
     let rows = stmt.query_map(params_from_iter(args), |r| {
         Ok((r.get::<_, i64>(0)?, (r.get(1)?, r.get(2)?)))
     })?;
@@ -1923,7 +2190,10 @@ fn compared_share(
     include: impl Fn(i64) -> bool,
 ) -> Option<f64> {
     // If a run samples frames, one that both dropped might never have been due.
-    let samples = a.values().chain(b.values()).any(|u| *u == FrameUse::Skipped);
+    let samples = a
+        .values()
+        .chain(b.values())
+        .any(|u| *u == FrameUse::Skipped);
     let mut due = 0u64;
     let mut compared = 0u64;
     for (&idx, &a_use) in a {
@@ -1938,7 +2208,7 @@ fn compared_share(
         due += 1;
         compared += (pair == [FrameUse::Processed; 2]) as u64;
     }
-    (due > 0).then(|| compared as f64 / due as f64)
+    (due > 0).then_some(compared as f64 / due as f64)
 }
 
 /// Detections by frame, with an empty entry for processed frames where nothing was found.
@@ -2191,7 +2461,13 @@ mod tests {
     }
 
     /// The fixtures reuse run ids, but two real recordings never share one.
-    fn compute_diff(a: &Path, b: &Path, window_ms: f64, matching: &VlmMatch, classes: &[String]) -> Result<DiffReport> {
+    fn compute_diff(
+        a: &Path,
+        b: &Path,
+        window_ms: f64,
+        matching: &VlmMatch,
+        classes: &[String],
+    ) -> Result<DiffReport> {
         if a != b && a.exists() && b.exists() {
             give_new_ids(b);
         }
@@ -2201,9 +2477,19 @@ mod tests {
     fn give_new_ids(path: &Path) {
         let conn = Connection::open(path).unwrap();
         let id = Uuid::new_v4();
-        for table in ["runs", "frame_events", "detections", "vlm_events", "frame_errors"] {
+        for table in [
+            "runs",
+            "frame_events",
+            "detections",
+            "vlm_events",
+            "frame_errors",
+        ] {
             if has_column(&conn, table, "run_id").unwrap() {
-                conn.execute(&format!("UPDATE {table} SET run_id = '{id}-' || run_id"), []).unwrap();
+                conn.execute(
+                    &format!("UPDATE {table} SET run_id = '{id}-' || run_id"),
+                    [],
+                )
+                .unwrap();
             }
         }
     }
@@ -2310,7 +2596,10 @@ mod tests {
 
     #[test]
     fn detection_agreement_gate_fails_without_detections() {
-        assert!(!gate(&diff_runs("video", &[], &[], &[]), "det_agreement_min = 0.9"));
+        assert!(!gate(
+            &diff_runs("video", &[], &[], &[]),
+            "det_agreement_min = 0.9"
+        ));
     }
 
     fn diff_classes(base: &TempDb, cand: &TempDb, classes: &[&str]) -> DiffReport {
@@ -2357,7 +2646,10 @@ mod tests {
         a.add_run("1", "video", 10.0, base);
         b.add_run("1", video_b, 10.0, cand);
         let ignore_fields = ignore.iter().map(|s| s.to_string()).collect();
-        let matching = VlmMatch { ignore_fields, ..Default::default() };
+        let matching = VlmMatch {
+            ignore_fields,
+            ..Default::default()
+        };
         compute_diff(&a.0, &b.0, 1000.0, &matching, &[]).unwrap()
     }
 
@@ -2371,8 +2663,14 @@ mod tests {
     #[test]
     fn equivalent_vlm_answers_agree_when_allowed() {
         let (a, b) = vlm_runs(
-            &[r#"{"color": "Red", "score": 0.91, "tags": ["a", "b"]}"#, "All clear"],
-            &[r#"Here it is: {"color": "red", "score": 0.92, "tags": ["b", "a"]}"#, "all clear"],
+            &[
+                r#"{"color": "Red", "score": 0.91, "tags": ["a", "b"]}"#,
+                "All clear",
+            ],
+            &[
+                r#"Here it is: {"color": "red", "score": 0.92, "tags": ["b", "a"]}"#,
+                "all clear",
+            ],
         );
         let exact = compute_diff(&a.0, &b.0, 1000.0, &VlmMatch::default(), &[]).unwrap();
         assert_eq!(exact.vlm_event_agreement, Some(0.0));
@@ -2384,20 +2682,29 @@ mod tests {
         };
         let loose = compute_diff(&a.0, &b.0, 1000.0, &matching, &[]).unwrap();
         assert_eq!(loose.vlm_event_agreement, Some(1.0));
-        let about: Vec<_> = loose.warnings.iter().filter(|w| w.contains("--vlm")).collect();
+        let about: Vec<_> = loose
+            .warnings
+            .iter()
+            .filter(|w| w.contains("--vlm"))
+            .collect();
         assert!(about.len() == 1 && about[0].contains("'scor'"), "{about:?}");
     }
 
     #[test]
     fn json_with_text_around_it_is_found_in_older_files() {
         let (a, b) = vlm_runs(&[r#"{"ok": true}"#], &[r#"Sure: {"ok": true}"#]);
-        Connection::open(&b.0).unwrap().execute_batch("UPDATE vlm_events SET structured_json = NULL").unwrap();
+        Connection::open(&b.0)
+            .unwrap()
+            .execute_batch("UPDATE vlm_events SET structured_json = NULL")
+            .unwrap();
         let report = compute_diff(&a.0, &b.0, 1000.0, &VlmMatch::default(), &[]).unwrap();
         assert_eq!(report.vlm_event_agreement, Some(1.0));
     }
 
     fn answers(frames: &[(i64, Value)]) -> Answers {
-        Answers { frames: frames.iter().cloned().collect() }
+        Answers {
+            frames: frames.iter().cloned().collect(),
+        }
     }
 
     #[test]
@@ -2406,17 +2713,38 @@ mod tests {
         let (a, b) = vlm_runs(&[right; 10], &[r#"{"hazard": true, "count": 3}"#; 10]);
         let want = serde_json::json!({"hazard": true, "count": 2});
         let mut report = compute_diff(&a.0, &b.0, 1000.0, &VlmMatch::default(), &[]).unwrap();
-        for rule in ["answer_accuracy_min = 0.0", "answer_accuracy_decrease_max = 1.0"] {
-            assert_eq!(failed_check(&report, rule), [rule.split(' ').next().unwrap()]);
+        for rule in [
+            "answer_accuracy_min = 0.0",
+            "answer_accuracy_decrease_max = 1.0",
+        ] {
+            assert_eq!(
+                failed_check(&report, rule),
+                [rule.split(' ').next().unwrap()]
+            );
         }
-        report.add_answers(&a.0, &b.0, &answers(&[(0, want.clone()), (3, want.clone()), (99, want)])).unwrap();
+        report
+            .add_answers(
+                &a.0,
+                &b.0,
+                &answers(&[(0, want.clone()), (3, want.clone()), (99, want)]),
+            )
+            .unwrap();
         let scored = report.answers.as_ref().unwrap();
         assert_eq!((scored.frames_with_answers, scored.frames_scored), (3, 2));
         assert_eq!((scored.baseline, scored.candidate), (Some(1.0), Some(0.5)));
         assert_eq!(report.deltas.last().unwrap().name, "answer_accuracy");
-        assert!(gate(&report, "answer_accuracy_min = 0.5\nanswer_accuracy_decrease_max = 0.5"));
-        for rule in ["answer_accuracy_min = 0.6", "answer_accuracy_decrease_max = 0.4"] {
-            assert_eq!(failed_check(&report, rule), [rule.split(' ').next().unwrap()]);
+        assert!(gate(
+            &report,
+            "answer_accuracy_min = 0.5\nanswer_accuracy_decrease_max = 0.5"
+        ));
+        for rule in [
+            "answer_accuracy_min = 0.6",
+            "answer_accuracy_decrease_max = 0.4",
+        ] {
+            assert_eq!(
+                failed_check(&report, rule),
+                [rule.split(' ').next().unwrap()]
+            );
         }
     }
 
@@ -2447,8 +2775,14 @@ mod tests {
     fn answers_for_frames_nobody_processed_warn_and_fail_the_gate() {
         let (a, b) = vlm_runs(&["yes"; 10], &["yes"; 10]);
         let mut report = compute_diff(&a.0, &b.0, 1000.0, &VlmMatch::default(), &[]).unwrap();
-        report.add_answers(&a.0, &b.0, &answers(&[(50, Value::from("yes"))])).unwrap();
-        assert!(report.warnings.iter().any(|w| w.contains("frame_idx")), "{:?}", report.warnings);
+        report
+            .add_answers(&a.0, &b.0, &answers(&[(50, Value::from("yes"))]))
+            .unwrap();
+        assert!(
+            report.warnings.iter().any(|w| w.contains("frame_idx")),
+            "{:?}",
+            report.warnings
+        );
         assert!(!gate(&report, "answer_accuracy_min = 0.0"));
     }
 
@@ -2531,10 +2865,21 @@ mod tests {
         let report = diff_after_sql("", ONE_FAILED_FRAME);
         assert_eq!(report.candidate.frames_failed, 1);
         assert_eq!(report.candidate.error_rate, 0.1);
-        assert!(report.warnings.iter().any(|w| w.contains("candidate") && w.contains("boom")));
-        assert_eq!(failed_check(&report, "drop_rate_max = 0.1"), ["error_rate_max"]);
+        assert!(
+            report
+                .warnings
+                .iter()
+                .any(|w| w.contains("candidate") && w.contains("boom"))
+        );
+        assert_eq!(
+            failed_check(&report, "drop_rate_max = 0.1"),
+            ["error_rate_max"]
+        );
         assert!(failed_check(&report, "error_rate_max = 0.1").is_empty());
-        assert_eq!(failed_check(&report, "error_rate_max = 0.05"), ["error_rate_max"]);
+        assert_eq!(
+            failed_check(&report, "error_rate_max = 0.05"),
+            ["error_rate_max"]
+        );
     }
 
     #[test]
@@ -2543,11 +2888,17 @@ mod tests {
         for (base, cand, side) in [("", stopped, "candidate"), (stopped, "", "baseline")] {
             let report = diff_after_sql(base, cand);
             assert!(
-                report.warnings.iter().any(|w| w.contains(side) && w.contains("didn't finish")),
+                report
+                    .warnings
+                    .iter()
+                    .any(|w| w.contains(side) && w.contains("didn't finish")),
                 "{:?}",
                 report.warnings
             );
-            assert_eq!(failed_check(&report, "drop_rate_max = 0.1"), ["complete_runs"]);
+            assert_eq!(
+                failed_check(&report, "drop_rate_max = 0.1"),
+                ["complete_runs"]
+            );
         }
     }
 
@@ -2562,9 +2913,16 @@ mod tests {
         for (sql, frames) in [(short, "7 frames"), (sparse, "5 frames")] {
             for (base, cand) in [("", sql), (sql, "")] {
                 let report = diff_after_sql(base, cand);
-                assert!(report.warnings.iter().any(|w| w.contains(frames)), "{:?}", report.warnings);
+                assert!(
+                    report.warnings.iter().any(|w| w.contains(frames)),
+                    "{:?}",
+                    report.warnings
+                );
                 assert_eq!(failed_check(&report, DROP_RULE), ["same_frames"]);
-                assert!(gate(&report, &format!("{DROP_RULE}\nallow_frame_mismatch = true")));
+                assert!(gate(
+                    &report,
+                    &format!("{DROP_RULE}\nallow_frame_mismatch = true")
+                ));
             }
         }
     }
@@ -2606,8 +2964,14 @@ mod tests {
     #[test]
     fn every_quality_rule_checks_how_many_frames_were_compared() {
         let xs = [0.0; 10];
-        let (a, b) = (TempDb::with_boxes("person", &xs), TempDb::with_boxes("person", &xs));
-        Connection::open(&b.0).unwrap().execute_batch(&drop_frames("frame_idx >= 4")).unwrap();
+        let (a, b) = (
+            TempDb::with_boxes("person", &xs),
+            TempDb::with_boxes("person", &xs),
+        );
+        Connection::open(&b.0)
+            .unwrap()
+            .execute_batch(&drop_frames("frame_idx >= 4"))
+            .unwrap();
         let report = diff_labeled(&a, &b, &person_labels(&xs));
         for rule in [
             "det_agreement_min = 0.0",
@@ -2621,7 +2985,11 @@ mod tests {
             "class_precision_decrease_max = 1.0",
             "track_frag_rate_increase = 100.0",
         ] {
-            assert_eq!(failed_check(&report, rule), ["compared_frames_min"], "{rule}");
+            assert_eq!(
+                failed_check(&report, rule),
+                ["compared_frames_min"],
+                "{rule}"
+            );
         }
     }
 
@@ -2629,10 +2997,19 @@ mod tests {
     fn label_rules_need_enough_of_the_labeled_frames() {
         // Only one of ten frames is dropped, but it's one of the two with labels.
         let xs = [0.0; 10];
-        let (a, b) = (TempDb::with_boxes("person", &xs), TempDb::with_boxes("person", &xs));
-        Connection::open(&b.0).unwrap().execute_batch(&drop_frames("frame_idx = 1")).unwrap();
+        let (a, b) = (
+            TempDb::with_boxes("person", &xs),
+            TempDb::with_boxes("person", &xs),
+        );
+        Connection::open(&b.0)
+            .unwrap()
+            .execute_batch(&drop_frames("frame_idx = 1"))
+            .unwrap();
         let report = diff_labeled(&a, &b, &person_labels(&[0.0, 0.0]));
-        assert_eq!(failed_check(&report, "recall_min = 0.9"), ["compared_frames_min"]);
+        assert_eq!(
+            failed_check(&report, "recall_min = 0.9"),
+            ["compared_frames_min"]
+        );
         assert!(gate(&report, "det_agreement_min = 0.9"));
     }
 
@@ -2646,7 +3023,10 @@ mod tests {
             assert!(gate(&diff_after_sql(base, cand), rule));
         }
         let missed_a_sample = format!("{sampled}{}", drop_frames("frame_idx IN (5, 6)"));
-        assert_eq!(failed_check(&diff_after_sql(sampled, &missed_a_sample), rule), ["compared_frames_min"]);
+        assert_eq!(
+            failed_check(&diff_after_sql(sampled, &missed_a_sample), rule),
+            ["compared_frames_min"]
+        );
     }
 
     #[test]
@@ -2656,23 +3036,41 @@ mod tests {
             assert_eq!(diff_after_sql(base, cand).vlm_event_agreement, Some(0.4));
         }
         // A failed frame has its own rule.
-        assert_eq!(diff_after_sql("", ONE_FAILED_FRAME).vlm_event_agreement, Some(1.0));
+        assert_eq!(
+            diff_after_sql("", ONE_FAILED_FRAME).vlm_event_agreement,
+            Some(1.0)
+        );
     }
 
     #[test]
     fn different_deadlines_warn_and_fail_the_rules_that_depend_on_them() {
-        let deadline = |ms: u32| format!("UPDATE runs SET config_json = '{{\"deadline_ms\": {ms}}}';");
+        let deadline =
+            |ms: u32| format!("UPDATE runs SET config_json = '{{\"deadline_ms\": {ms}}}';");
         let report = diff_after_sql(&deadline(33), &deadline(5000));
-        assert!(report.warnings.iter().any(|w| w.contains("deadline_ms")), "{:?}", report.warnings);
+        assert!(
+            report.warnings.iter().any(|w| w.contains("deadline_ms")),
+            "{:?}",
+            report.warnings
+        );
         // In realtime the deadline also decides which frames are dropped, which affects everything.
-        for rule in ["deadline_miss_rate_max = 0.1", "vlm_event_agreement_min = 0.9", DROP_RULE] {
+        for rule in [
+            "deadline_miss_rate_max = 0.1",
+            "vlm_event_agreement_min = 0.9",
+            DROP_RULE,
+        ] {
             assert_eq!(failed_check(&report, rule), ["same_deadline"]);
         }
-        assert!(gate(&diff_after_sql(&deadline(33), &deadline(33)), "deadline_miss_rate_max = 0.1"));
+        assert!(gate(
+            &diff_after_sql(&deadline(33), &deadline(33)),
+            "deadline_miss_rate_max = 0.1"
+        ));
 
         let fixed = |ms| format!("{}{DETERMINISTIC}", deadline(ms));
         let report = diff_after_sql(&fixed(33), &fixed(5000));
-        assert_eq!(failed_check(&report, "deadline_miss_rate_max = 0.1"), ["same_deadline"]);
+        assert_eq!(
+            failed_check(&report, "deadline_miss_rate_max = 0.1"),
+            ["same_deadline"]
+        );
         assert!(gate(&report, "vlm_event_agreement_min = 0.9"));
     }
 
@@ -2685,7 +3083,13 @@ mod tests {
             .as_array()
             .expect("no setup_changes in the report")
             .iter()
-            .map(|c| (c["setting"].as_str().unwrap().to_string(), c["baseline"].clone(), c["candidate"].clone()))
+            .map(|c| {
+                (
+                    c["setting"].as_str().unwrap().to_string(),
+                    c["baseline"].clone(),
+                    c["candidate"].clone(),
+                )
+            })
             .collect()
     }
 
@@ -2721,7 +3125,14 @@ mod tests {
                 change("target_width", Value::Null, json!(640)),
             ]
         );
-        assert!(report.warnings.iter().any(|w| w.contains("versions of streamdiff")), "{:?}", report.warnings);
+        assert!(
+            report
+                .warnings
+                .iter()
+                .any(|w| w.contains("versions of streamdiff")),
+            "{:?}",
+            report.warnings
+        );
         assert!(setup_changes(&diff_after_sql("", "")).is_empty());
     }
 
@@ -2729,10 +3140,17 @@ mod tests {
     fn passwords_in_urls_are_not_shown() {
         use serde_json::json;
         let config = |url: &str| with_config(json!({"runner": {"endpoint": url}}));
-        let report = diff_after_sql(&config("http://me:secret@a/v1?x=b@c"), &config("http://b/v1?x=b@c"));
+        let report = diff_after_sql(
+            &config("http://me:secret@a/v1?x=b@c"),
+            &config("http://b/v1?x=b@c"),
+        );
         assert_eq!(
             setup_changes(&report),
-            [change("runner.endpoint", json!("http://***@a/v1?x=b@c"), json!("http://b/v1?x=b@c"))]
+            [change(
+                "runner.endpoint",
+                json!("http://***@a/v1?x=b@c"),
+                json!("http://b/v1?x=b@c")
+            )]
         );
         let report = diff_after_sql(&config("http://me:one@a"), &config("http://me:two@a"));
         assert!(setup_changes(&report).is_empty());
@@ -2743,18 +3161,27 @@ mod tests {
         let build = |b: &str| format!("UPDATE runs SET build_profile = '{b}'");
         let report = diff_after_sql(&build("debug"), &build("release"));
         assert!(
-            report.warnings.iter().any(|w| w.contains("baseline=debug candidate=release")),
+            report
+                .warnings
+                .iter()
+                .any(|w| w.contains("baseline=debug candidate=release")),
             "{:?}",
             report.warnings
         );
-        assert_eq!(setup_changes(&report), [change("build", "debug".into(), "release".into())]);
+        assert_eq!(
+            setup_changes(&report),
+            [change("build", "debug".into(), "release".into())]
+        );
     }
 
     #[test]
     fn different_builds_fail_latency_rules_only() {
         let build = |b: &str| format!("UPDATE runs SET build_profile = {b}");
-        let latency_rules =
-            ["latency_p95_pct_increase = 15.0", "deadline_miss_rate_max = 0.1", "vlm_ttft_p95_ms_max = 800.0"];
+        let latency_rules = [
+            "latency_p95_pct_increase = 15.0",
+            "deadline_miss_rate_max = 0.1",
+            "vlm_ttft_p95_ms_max = 800.0",
+        ];
         for (base, cand) in [("'debug'", "'release'"), ("'release'", "'debug'")] {
             let report = diff_after_sql(&build(base), &build(cand));
             for rule in latency_rules {
@@ -2768,14 +3195,24 @@ mod tests {
 
     #[test]
     fn different_runtimes_or_hardware_warn_and_fail_latency_rules_unless_allowed() {
-        let latency_rules =
-            ["latency_p95_pct_increase = 15.0", "deadline_miss_rate_max = 0.1", "vlm_ttft_p95_ms_max = 800.0"];
+        let latency_rules = [
+            "latency_p95_pct_increase = 15.0",
+            "deadline_miss_rate_max = 0.1",
+            "vlm_ttft_p95_ms_max = 800.0",
+        ];
         for (column, check, allow) in [
             ("runtime", "same_runtime", "allow_runtime_mismatch"),
             ("hardware_info", "same_hardware", "allow_hardware_mismatch"),
         ] {
             let report = diff_after_sql("", &format!("UPDATE runs SET {column} = 'other'"));
-            assert!(report.warnings.iter().any(|w| w.contains("candidate=other")), "{:?}", report.warnings);
+            assert!(
+                report
+                    .warnings
+                    .iter()
+                    .any(|w| w.contains("candidate=other")),
+                "{:?}",
+                report.warnings
+            );
             for rule in latency_rules {
                 assert_eq!(failed_check(&report, rule), [check]);
                 assert!(gate(&report, &format!("{rule}\n{allow} = true")));
@@ -2803,7 +3240,10 @@ mod tests {
         // Files from older versions have them.
         let sql = "INSERT INTO frame_errors VALUES ('1', 0, 0.0, 'request to http://me:secret@a/v1 failed')";
         let report = diff_after_sql("", sql);
-        assert_eq!(report.candidate.first_error.as_deref(), Some("request to http://***@a/v1 failed"));
+        assert_eq!(
+            report.candidate.first_error.as_deref(),
+            Some("request to http://***@a/v1 failed")
+        );
         assert!(!serde_json::to_string(&report).unwrap().contains("secret"));
     }
 
@@ -2812,31 +3252,59 @@ mod tests {
         let tracked = TempDb::with_boxes("person", &[0.0, 0.0, 0.0]);
         let untracked = TempDb::with_boxes("person", &[0.0, 0.0, 0.0]);
         let conn = Connection::open(&untracked.0).unwrap();
-        conn.execute_batch("UPDATE detections SET track_id = NULL").unwrap();
+        conn.execute_batch("UPDATE detections SET track_id = NULL")
+            .unwrap();
         drop(conn);
-        let report = compute_diff(&tracked.0, &untracked.0, 1000.0, &VlmMatch::default(), &[]).unwrap();
+        let report =
+            compute_diff(&tracked.0, &untracked.0, 1000.0, &VlmMatch::default(), &[]).unwrap();
         for name in ["track_frag_rate", "mean_track_len_frames", "box_iou_jitter"] {
             let d = report.deltas.iter().find(|d| d.name == name).unwrap();
             assert!(d.baseline.is_some(), "{name}");
-            assert_eq!((d.candidate, d.delta, d.pct_change), (None, None, None), "{name}");
+            assert_eq!(
+                (d.candidate, d.delta, d.pct_change),
+                (None, None, None),
+                "{name}"
+            );
         }
 
         let report = diff_runs("video", &["a"], &[], &[]);
-        let ttft = report.deltas.iter().find(|d| d.name == "vlm_ttft_p95_ms").unwrap();
+        let ttft = report
+            .deltas
+            .iter()
+            .find(|d| d.name == "vlm_ttft_p95_ms")
+            .unwrap();
         assert_eq!((ttft.baseline, ttft.candidate), (Some(1.0), None));
     }
 
     #[test]
     fn two_models_with_the_same_file_fail_the_gate_unless_allowed() {
-        let run = |version: &str| format!("UPDATE runs SET model_sha256 = 'abc', model_version = '{version}'");
+        let run = |version: &str| {
+            format!("UPDATE runs SET model_sha256 = 'abc', model_version = '{version}'")
+        };
         let report = diff_after_sql(&run("v1"), &run("v2"));
-        assert!(report.warnings.iter().any(|w| w.contains("same model file")));
-        assert_eq!(failed_check(&report, "drop_rate_max = 0.1"), ["different_model_file"]);
-        assert!(gate(&report, "drop_rate_max = 0.1\nallow_same_model_file = true"));
+        assert!(
+            report
+                .warnings
+                .iter()
+                .any(|w| w.contains("same model file"))
+        );
+        assert_eq!(
+            failed_check(&report, "drop_rate_max = 0.1"),
+            ["different_model_file"]
+        );
+        assert!(gate(
+            &report,
+            "drop_rate_max = 0.1\nallow_same_model_file = true"
+        ));
 
         // The same label says nothing about a new model, so there's no mix-up.
         let report = diff_after_sql(&run("v1"), &run("v1"));
-        assert!(!report.warnings.iter().any(|w| w.contains("same model file")));
+        assert!(
+            !report
+                .warnings
+                .iter()
+                .any(|w| w.contains("same model file"))
+        );
         assert!(gate(&report, "drop_rate_max = 0.1"));
     }
 
@@ -2846,15 +3314,22 @@ mod tests {
         a.add_run("1", "video", 10.0, &[]);
         std::fs::copy(&a.0, &b.0).unwrap();
         for other in [&a, &b] {
-            let report = super::compute_diff(&a.0, &other.0, 1000.0, &VlmMatch::default(), &[]).unwrap();
-            assert_eq!(failed_check(&report, "drop_rate_max = 0.1"), ["different_runs"]);
+            let report =
+                super::compute_diff(&a.0, &other.0, 1000.0, &VlmMatch::default(), &[]).unwrap();
+            assert_eq!(
+                failed_check(&report, "drop_rate_max = 0.1"),
+                ["different_runs"]
+            );
         }
 
         // A copy that gained another repeat still counts the baseline's run as the candidate's.
         b.add_repeat("1", "2", "video", 10.0, &[]);
         let report = super::compute_diff(&a.0, &b.0, 1000.0, &VlmMatch::default(), &[]).unwrap();
         assert!(report.warnings.iter().any(|w| w.contains("same run")));
-        assert_eq!(failed_check(&report, "drop_rate_max = 0.1"), ["different_runs"]);
+        assert_eq!(
+            failed_check(&report, "drop_rate_max = 0.1"),
+            ["different_runs"]
+        );
     }
 
     #[test]
@@ -2866,23 +3341,40 @@ mod tests {
                 "UPDATE detections SET score = 0.9 - frame_idx * 0.1;
                  UPDATE runs SET config_json = '{{\"runner\": {{{settings}}}}}'"
             );
-            Connection::open(&db.0).unwrap().execute_batch(&sql).unwrap();
+            Connection::open(&db.0)
+                .unwrap()
+                .execute_batch(&sql)
+                .unwrap();
             db
         };
         let base = r#""conf_threshold": 0.25, "enable_tracking": false, "track_low_thresh": 0.1"#;
-        let tracked = |low: f64| format!(r#""conf_threshold": 0.25, "enable_tracking": true, "track_low_thresh": {low}"#);
+        let tracked = |low: f64| {
+            format!(r#""conf_threshold": 0.25, "enable_tracking": true, "track_low_thresh": {low}"#)
+        };
         let labels = person_labels(&xs);
         for (a, b, setting) in [
-            (base.to_string(), base.replace("0.25", "0.001"), "conf_threshold"),
+            (
+                base.to_string(),
+                base.replace("0.25", "0.001"),
+                "conf_threshold",
+            ),
             // The tracker throws away weak detections it can't match.
             (base.to_string(), tracked(0.1), "enable_tracking"),
             (tracked(0.1), tracked(0.2), "track_low_thresh"),
         ] {
             let report = diff_labeled(&run(&a), &run(&b), &labels);
             let expected = format!("{setting} mismatch");
-            assert!(report.warnings.iter().any(|w| w.contains(&expected)), "{:?}", report.warnings);
+            assert!(
+                report.warnings.iter().any(|w| w.contains(&expected)),
+                "{:?}",
+                report.warnings
+            );
             for rule in ["map50_decrease_max = 1.0", "map50_95_decrease_max = 1.0"] {
-                assert_eq!(failed_check(&report, rule), ["same_score_cutoffs"], "{setting}");
+                assert_eq!(
+                    failed_check(&report, rule),
+                    ["same_score_cutoffs"],
+                    "{setting}"
+                );
             }
             // These don't compare the runs' average precision.
             assert!(gate(&report, "map50_min = 0.0\nrecall_decrease_max = 1.0"));
@@ -2897,7 +3389,10 @@ mod tests {
         // Realtime latency includes time spent waiting, so the two can't be compared.
         for (base, cand) in [("", DETERMINISTIC), (DETERMINISTIC, "")] {
             let report = diff_after_sql(base, cand);
-            for rule in ["latency_p95_pct_increase = 15.0", "vlm_event_agreement_min = 0.9"] {
+            for rule in [
+                "latency_p95_pct_increase = 15.0",
+                "vlm_event_agreement_min = 0.9",
+            ] {
                 assert_eq!(failed_check(&report, rule), ["same_clock_mode"]);
             }
         }
@@ -2958,7 +3453,12 @@ mod tests {
         };
         Labels {
             classes: BTreeSet::from(["person".to_string()]),
-            frames: xs.iter().map(frame).enumerate().map(|(i, f)| (i as i64, f)).collect(),
+            frames: xs
+                .iter()
+                .map(frame)
+                .enumerate()
+                .map(|(i, f)| (i as i64, f))
+                .collect(),
         }
     }
 
@@ -2977,10 +3477,19 @@ mod tests {
 
         let acc = report.accuracy.as_ref().unwrap();
         assert_eq!((acc.frames_labeled, acc.frames_scored), (4, 4));
-        assert_eq!((acc.baseline.recall, acc.baseline.precision), (Some(1.0), Some(1.0)));
-        assert_eq!((acc.candidate.recall, acc.candidate.precision), (Some(0.5), Some(0.5)));
+        assert_eq!(
+            (acc.baseline.recall, acc.baseline.precision),
+            (Some(1.0), Some(1.0))
+        );
+        assert_eq!(
+            (acc.candidate.recall, acc.candidate.precision),
+            (Some(0.5), Some(0.5))
+        );
         for name in ["recall", "precision"] {
-            assert_eq!(report.deltas.iter().find(|d| d.name == name).unwrap().delta, Some(-0.5));
+            assert_eq!(
+                report.deltas.iter().find(|d| d.name == name).unwrap().delta,
+                Some(-0.5)
+            );
         }
 
         for rule in ["recall_min", "precision_min"] {
@@ -3019,19 +3528,41 @@ mod tests {
         // Misses one of the two people, out of twelve objects.
         let report = diff_labeled(&run(&[100.0; 2]), &run(&[100.0]), &labels);
         assert!(gate(&report, "recall_min = 0.9\nrecall_decrease_max = 0.1"));
-        assert!(gate(&report, "class_recall_min = 0.5\nclass_recall_decrease_max = 0.5"));
+        assert!(gate(
+            &report,
+            "class_recall_min = 0.5\nclass_recall_decrease_max = 0.5"
+        ));
         for rule in ["class_recall_min = 0.6", "class_recall_decrease_max = 0.4"] {
-            assert_eq!(failed_check(&report, rule), [rule.split(' ').next().unwrap()]);
+            assert_eq!(
+                failed_check(&report, rule),
+                [rule.split(' ').next().unwrap()]
+            );
         }
         let result = evaluate_gate(&report, &toml::from_str("class_recall_min = 0.6").unwrap());
-        let check = result.checks.iter().find(|c| c.rule == "class_recall_min").unwrap();
-        assert_eq!((check.actual, check.worst.as_deref()), (Some(0.5), Some("person, 2 labeled")));
+        let check = result
+            .checks
+            .iter()
+            .find(|c| c.rule == "class_recall_min")
+            .unwrap();
+        assert_eq!(
+            (check.actual, check.worst.as_deref()),
+            (Some(0.5), Some("person, 2 labeled"))
+        );
 
         // One of its three people isn't there.
         let report = diff_labeled(&run(&[100.0; 2]), &run(&[100.0; 4]), &labels);
-        assert!(gate(&report, "precision_min = 0.8\nclass_precision_min = 0.5\nclass_precision_decrease_max = 0.5"));
-        for rule in ["class_precision_min = 0.6", "class_precision_decrease_max = 0.4"] {
-            assert_eq!(failed_check(&report, rule), [rule.split(' ').next().unwrap()]);
+        assert!(gate(
+            &report,
+            "precision_min = 0.8\nclass_precision_min = 0.5\nclass_precision_decrease_max = 0.5"
+        ));
+        for rule in [
+            "class_precision_min = 0.6",
+            "class_precision_decrease_max = 0.4",
+        ] {
+            assert_eq!(
+                failed_check(&report, rule),
+                [rule.split(' ').next().unwrap()]
+            );
         }
     }
 
@@ -3039,23 +3570,41 @@ mod tests {
     fn a_class_only_the_candidate_invents_is_a_precision_decrease() {
         // Nobody is labeled, and the baseline rightly finds nobody.
         let mut labels = person_labels(&[0.0; 10]);
-        labels.frames.values_mut().for_each(|f| f.boxes[0].class_name = "car".to_string());
+        labels
+            .frames
+            .values_mut()
+            .for_each(|f| f.boxes[0].class_name = "car".to_string());
         labels.classes.insert("car".to_string());
-        let (good, bad) = (TempDb::with_boxes("car", &[0.0; 10]), TempDb::with_boxes("car", &[0.0; 10]));
+        let (good, bad) = (
+            TempDb::with_boxes("car", &[0.0; 10]),
+            TempDb::with_boxes("car", &[0.0; 10]),
+        );
         bad.add_boxes("person", &[100.0]);
         let report = diff_labeled(&good, &bad, &labels);
         let rule = "class_precision_decrease_max = 0.5";
-        assert_eq!(failed_check(&report, rule), ["class_precision_decrease_max"]);
+        assert_eq!(
+            failed_check(&report, rule),
+            ["class_precision_decrease_max"]
+        );
         assert!(gate(&diff_labeled(&bad, &good, &labels), rule));
-        assert!(gate(&report, "class_recall_min = 1.0"), "a class without labels has no recall");
+        assert!(
+            gate(&report, "class_recall_min = 1.0"),
+            "a class without labels has no recall"
+        );
     }
 
     #[test]
     fn value_rules_catch_a_rare_answer_that_accuracy_hides() {
         let reply = |hazard: bool| format!(r#"{{"hazard": {hazard}, "count": 1}}"#);
         let (yes, no) = (reply(true), reply(false));
-        let right: Vec<&str> = (0..10).map(|i| if i < 2 { yes.as_str() } else { no.as_str() }).collect();
-        let want: Vec<_> = right.iter().enumerate().map(|(i, r)| (i as i64, serde_json::from_str(r).unwrap())).collect();
+        let right: Vec<&str> = (0..10)
+            .map(|i| if i < 2 { yes.as_str() } else { no.as_str() })
+            .collect();
+        let want: Vec<_> = right
+            .iter()
+            .enumerate()
+            .map(|(i, r)| (i as i64, serde_json::from_str(r).unwrap()))
+            .collect();
         let score = |cand: &[&str]| {
             let (a, b) = vlm_runs(&right, cand);
             let mut report = compute_diff(&a.0, &b.0, 1000.0, &VlmMatch::default(), &[]).unwrap();
@@ -3063,9 +3612,15 @@ mod tests {
             report
         };
         // Never says there's a hazard, or always does.
-        for (cand, worst) in [(&no, "hazard = true, 2 frames"), (&yes, "hazard = false, 8 frames")] {
+        for (cand, worst) in [
+            (&no, "hazard = true, 2 frames"),
+            (&yes, "hazard = false, 8 frames"),
+        ] {
             let report = score(&[cand.as_str(); 10]);
-            for rule in ["answer_value_recall_min = 0.1", "answer_value_recall_decrease_max = 0.9"] {
+            for rule in [
+                "answer_value_recall_min = 0.1",
+                "answer_value_recall_decrease_max = 0.9",
+            ] {
                 let name = rule.split(' ').next().unwrap();
                 assert_eq!(failed_check(&report, rule), [name]);
                 let result = evaluate_gate(&report, &toml::from_str(rule).unwrap());
@@ -3073,10 +3628,19 @@ mod tests {
                 assert_eq!(check.worst.as_deref(), Some(worst));
             }
         }
-        assert!(gate(&score(&[no.as_str(); 10]), "answer_accuracy_min = 0.9"));
-        assert!(gate(&score(&right), "answer_value_recall_min = 1.0\nanswer_value_recall_decrease_max = 0.0"));
+        assert!(gate(
+            &score(&[no.as_str(); 10]),
+            "answer_accuracy_min = 0.9"
+        ));
+        assert!(gate(
+            &score(&right),
+            "answer_value_recall_min = 1.0\nanswer_value_recall_decrease_max = 0.0"
+        ));
         // Without expected answers there's nothing to go by.
-        assert!(!gate(&diff_runs("video", &[&yes], &[&yes], &[]), "answer_value_recall_min = 0.0"));
+        assert!(!gate(
+            &diff_runs("video", &[&yes], &[&yes], &[]),
+            "answer_value_recall_min = 0.0"
+        ));
     }
 
     #[test]
@@ -3089,7 +3653,10 @@ mod tests {
                 "UPDATE detections SET score = {score};
                  UPDATE runs SET config_json = '{{\"runner\": {{\"conf_threshold\": {threshold}}}}}'"
             );
-            Connection::open(&db.0).unwrap().execute_batch(&sql).unwrap();
+            Connection::open(&db.0)
+                .unwrap()
+                .execute_batch(&sql)
+                .unwrap();
             db
         };
         let labels = person_labels(&[0.0, 10.0, 20.0, 30.0]);
@@ -3100,8 +3667,12 @@ mod tests {
         assert_eq!(acc.baseline.recall, acc.candidate.recall);
         // Half the objects are found, so 51 of 101 recall levels count.
         let half = 51.0 / 101.0;
-        let [b, c] = [&acc.baseline, &acc.candidate].map(|a| a.average_precision.as_ref().unwrap().map50);
-        assert!((b - half).abs() < 1e-9 && (c - half / 2.0).abs() < 1e-9, "{b} {c}");
+        let [b, c] =
+            [&acc.baseline, &acc.candidate].map(|a| a.average_precision.as_ref().unwrap().map50);
+        assert!(
+            (b - half).abs() < 1e-9 && (c - half / 2.0).abs() < 1e-9,
+            "{b} {c}"
+        );
         assert!(!report.warnings.iter().any(|w| w.contains("conf_threshold")));
         for (rule, pass, fail) in [
             ("map50_min", 0.25, 0.26),
@@ -3115,25 +3686,44 @@ mod tests {
 
         // A custom model that doesn't report scores has 1.0 everywhere.
         let report = diff_labeled(&good, &run("1.0", 0.25), &labels);
-        for rule in ["map50_min = 0.0", "map50_decrease_max = 1.0", "map50_95_min = 0.0", "map50_95_decrease_max = 1.0"] {
-            assert_eq!(failed_check(&report, rule), [rule.split(' ').next().unwrap()]);
+        for rule in [
+            "map50_min = 0.0",
+            "map50_decrease_max = 1.0",
+            "map50_95_min = 0.0",
+            "map50_95_decrease_max = 1.0",
+        ] {
+            assert_eq!(
+                failed_check(&report, rule),
+                [rule.split(' ').next().unwrap()]
+            );
         }
     }
 
     #[test]
     fn a_changed_track_id_reaches_the_report_and_the_gate() {
         let xs = [0.0, 10.0, 20.0, 30.0];
-        let (good, bad) = (TempDb::with_boxes("person", &xs), TempDb::with_boxes("person", &xs));
+        let (good, bad) = (
+            TempDb::with_boxes("person", &xs),
+            TempDb::with_boxes("person", &xs),
+        );
         let sql = |s: &str| Connection::open(&bad.0).unwrap().execute_batch(s).unwrap();
         sql("UPDATE detections SET track_id = 2 WHERE frame_idx >= 2");
         let report = diff_labeled(&good, &bad, &person_labels(&xs));
         // The boxes are right, so nothing else can tell.
-        assert_eq!(report.accuracy.as_ref().unwrap().candidate.recall, Some(1.0));
+        assert_eq!(
+            report.accuracy.as_ref().unwrap().candidate.recall,
+            Some(1.0)
+        );
         let delta = |name: &str| report.deltas.iter().find(|d| d.name == name).unwrap().delta;
-        assert_eq!((delta("idf1"), delta("id_switches")), (Some(-0.5), Some(1.0)));
-        for (rule, pass, fail) in
-            [("idf1_min", 0.5, 0.6), ("idf1_decrease_max", 0.5, 0.4), ("id_switches_increase_max", 1.0, 0.0)]
-        {
+        assert_eq!(
+            (delta("idf1"), delta("id_switches")),
+            (Some(-0.5), Some(1.0))
+        );
+        for (rule, pass, fail) in [
+            ("idf1_min", 0.5, 0.6),
+            ("idf1_decrease_max", 0.5, 0.4),
+            ("id_switches_increase_max", 1.0, 0.0),
+        ] {
             assert!(gate(&report, &format!("{rule} = {pass:?}")));
             assert_eq!(failed_check(&report, &format!("{rule} = {fail:?}")), [rule]);
         }
@@ -3141,8 +3731,15 @@ mod tests {
         // A run without track IDs has nothing to score.
         sql("UPDATE detections SET track_id = NULL");
         let report = diff_labeled(&good, &bad, &person_labels(&xs));
-        for rule in ["idf1_min = 0.0", "idf1_decrease_max = 1.0", "id_switches_increase_max = 9.0"] {
-            assert_eq!(failed_check(&report, rule), [rule.split(' ').next().unwrap()]);
+        for rule in [
+            "idf1_min = 0.0",
+            "idf1_decrease_max = 1.0",
+            "id_switches_increase_max = 9.0",
+        ] {
+            assert_eq!(
+                failed_check(&report, rule),
+                [rule.split(' ').next().unwrap()]
+            );
         }
     }
 
@@ -3150,7 +3747,12 @@ mod tests {
     fn label_rules_fail_without_labels() {
         let [a, b] = [(); 2].map(|_| TempDb::with_boxes("person", &[0.0]));
         let report = compute_diff(&a.0, &b.0, 1000.0, &VlmMatch::default(), &[]).unwrap();
-        for rule in ["recall_min", "precision_min", "recall_decrease_max", "precision_decrease_max"] {
+        for rule in [
+            "recall_min",
+            "precision_min",
+            "recall_decrease_max",
+            "precision_decrease_max",
+        ] {
             assert_eq!(failed_check(&report, &format!("{rule} = 0.0")), [rule]);
         }
     }
@@ -3159,13 +3761,27 @@ mod tests {
     fn label_problems_warn() {
         let db = TempDb::with_boxes("human", &[0.0, 10.0]);
         let report = diff_labeled(&db, &db, &person_labels(&[0.0, 10.0]));
-        assert!(report.warnings.iter().any(|w| w.contains("person") && w.contains("--label-class")), "{:?}", report.warnings);
+        assert!(
+            report
+                .warnings
+                .iter()
+                .any(|w| w.contains("person") && w.contains("--label-class")),
+            "{:?}",
+            report.warnings
+        );
 
         let mut late = person_labels(&[0.0]);
         let frame = late.frames.remove(&0).unwrap();
         late.frames.insert(500, frame);
         let report = diff_labeled(&db, &db, &late);
-        assert!(report.warnings.iter().any(|w| w.contains("no labeled frames")), "{:?}", report.warnings);
+        assert!(
+            report
+                .warnings
+                .iter()
+                .any(|w| w.contains("no labeled frames")),
+            "{:?}",
+            report.warnings
+        );
         assert!(!gate(&report, "recall_min = 0.0"));
     }
 
@@ -3187,7 +3803,10 @@ mod tests {
     fn det_agreement_allows_for_different_frame_sizes() {
         let xs = [0.0, 10.0, 20.0];
         let agreement = |base_sql: &str, cand_sql: &str| {
-            let (a, b) = (TempDb::with_boxes("person", &xs), TempDb::with_boxes("person", &xs));
+            let (a, b) = (
+                TempDb::with_boxes("person", &xs),
+                TempDb::with_boxes("person", &xs),
+            );
             for (db, sql) in [(&a, base_sql), (&b, cand_sql)] {
                 Connection::open(&db.0).unwrap().execute_batch(sql).unwrap();
             }
@@ -3200,7 +3819,11 @@ mod tests {
         let old_full_size = "UPDATE runs SET frame_width = NULL;
             UPDATE detections SET x1 = x1 * 2, x2 = x2 * 2, y1 = y1 * 2, y2 = y2 * 2;";
         for (base, cand) in [("", stretched), (stretched, ""), (old_full_size, stretched)] {
-            assert_eq!(agreement(base, cand), (Some(1.0), vec![]), "{base} / {cand}");
+            assert_eq!(
+                agreement(base, cand),
+                (Some(1.0), vec![]),
+                "{base} / {cand}"
+            );
         }
 
         // Older files that resized frames don't say from what, so only equal settings compare.
@@ -3210,7 +3833,10 @@ mod tests {
         assert_eq!(agreement(&old(100), &old(100)), (Some(1.0), vec![]));
         for (base, cand) in [(old(100), old(50)), (old(100), String::new())] {
             let (_, warnings) = agreement(&base, &cand);
-            assert!(warnings.iter().any(|w| w.contains("frame size")), "{warnings:?}");
+            assert!(
+                warnings.iter().any(|w| w.contains("frame size")),
+                "{warnings:?}"
+            );
         }
     }
 
@@ -3220,11 +3846,17 @@ mod tests {
         let sql = |s: &str| Connection::open(&db.0).unwrap().execute_batch(s).unwrap();
         sql("UPDATE runs SET frame_width = NULL, config_json = '{\"target_width\": 100}'");
         let mut report = compute_diff(&db.0, &db.0, 1000.0, &VlmMatch::default(), &[]).unwrap();
-        let err = report.add_labels(&db.0, &db.0, &person_labels(&[0.0])).unwrap_err();
+        let err = report
+            .add_labels(&db.0, &db.0, &person_labels(&[0.0]))
+            .unwrap_err();
         assert!(err.to_string().contains("record it again"), "{err}");
         // Without resizing, detections are already in original pixels.
-        sql("UPDATE runs SET config_json = '{\"target_width\": null}'; UPDATE detections SET x2 = 80, y2 = 80");
-        report.add_labels(&db.0, &db.0, &person_labels(&[0.0])).unwrap();
+        sql(
+            "UPDATE runs SET config_json = '{\"target_width\": null}'; UPDATE detections SET x2 = 80, y2 = 80",
+        );
+        report
+            .add_labels(&db.0, &db.0, &person_labels(&[0.0]))
+            .unwrap();
         assert_eq!(report.accuracy.unwrap().candidate.recall, Some(1.0));
     }
 
@@ -3238,7 +3870,14 @@ mod tests {
     }
 
     fn diff_repeated(base: &[f64], cand: &[f64]) -> DiffReport {
-        compute_diff(&repeated(base).0, &repeated(cand).0, 1000.0, &VlmMatch::default(), &[]).unwrap()
+        compute_diff(
+            &repeated(base).0,
+            &repeated(cand).0,
+            1000.0,
+            &VlmMatch::default(),
+            &[],
+        )
+        .unwrap()
     }
 
     fn latency_check(report: &DiffReport) -> GateCheck {
@@ -3270,9 +3909,18 @@ mod tests {
     #[test]
     fn latency_over_the_limit_passes_only_if_it_is_within_noise() {
         // Both are about 20% slower on average.
-        let check = latency_check(&diff_repeated(&[100.0, 150.0, 100.0], &[120.0, 180.0, 120.0]));
-        assert!(check.passed && check.within_noise && check.actual.unwrap() > 15.0, "{check:?}");
-        let check = latency_check(&diff_repeated(&[100.0, 101.0, 102.0], &[120.0, 121.0, 122.0]));
+        let check = latency_check(&diff_repeated(
+            &[100.0, 150.0, 100.0],
+            &[120.0, 180.0, 120.0],
+        ));
+        assert!(
+            check.passed && check.within_noise && check.actual.unwrap() > 15.0,
+            "{check:?}"
+        );
+        let check = latency_check(&diff_repeated(
+            &[100.0, 101.0, 102.0],
+            &[120.0, 121.0, 122.0],
+        ));
         assert!(!check.passed && !check.within_noise, "{check:?}");
     }
 
@@ -3292,7 +3940,10 @@ mod tests {
 
     #[test]
     fn a_change_under_the_limit_is_not_marked_as_noise() {
-        let check = latency_check(&diff_repeated(&[100.0, 101.0, 102.0], &[100.0, 101.0, 102.0]));
+        let check = latency_check(&diff_repeated(
+            &[100.0, 101.0, 102.0],
+            &[100.0, 101.0, 102.0],
+        ));
         assert!(check.passed && !check.within_noise, "{check:?}");
     }
 
@@ -3302,18 +3953,23 @@ mod tests {
         let conn = Connection::open(&db.0).unwrap();
         for (i, finds) in finds.iter().enumerate().skip(1) {
             let copy = |table: &str, change: &str| {
-                format!("INSERT INTO {table} SELECT * REPLACE ('r{i}' AS run_id{change}) FROM {table} WHERE run_id = '1';")
+                format!(
+                    "INSERT INTO {table} SELECT * REPLACE ('r{i}' AS run_id{change}) FROM {table} WHERE run_id = '1';"
+                )
             };
-            conn.execute_batch(&copy("runs", &format!(", '0{i}' AS created_at"))).unwrap();
+            conn.execute_batch(&copy("runs", &format!(", '0{i}' AS created_at")))
+                .unwrap();
             conn.execute_batch(&copy("frame_events", "")).unwrap();
             if *finds {
                 conn.execute_batch(&copy("detections", "")).unwrap();
             }
         }
         if !finds[0] {
-            conn.execute_batch("DELETE FROM detections WHERE run_id = '1'").unwrap();
+            conn.execute_batch("DELETE FROM detections WHERE run_id = '1'")
+                .unwrap();
         }
-        conn.execute_batch("UPDATE runs SET group_id = 'g'").unwrap();
+        conn.execute_batch("UPDATE runs SET group_id = 'g'")
+            .unwrap();
         db
     }
 
@@ -3340,10 +3996,20 @@ mod tests {
             assert_eq!(failed_check(&report, &format!("{rule} = {fail}")), [rule]);
         }
         // Precision has no data in the runs that found nothing.
-        assert_eq!(failed_check(&report, "precision_min = 0.0"), ["precision_min"]);
+        assert_eq!(
+            failed_check(&report, "precision_min = 0.0"),
+            ["precision_min"]
+        );
 
-        let same = diff_labeled(&good, &person_repeats(&[true, true, true]), &person_labels(&[0.0; 10]));
-        assert!(gate(&same, "recall_min = 1.0\ndet_agreement_min = 1.0\nclass_precision_min = 1.0"));
+        let same = diff_labeled(
+            &good,
+            &person_repeats(&[true, true, true]),
+            &person_labels(&[0.0; 10]),
+        );
+        assert!(gate(
+            &same,
+            "recall_min = 1.0\ndet_agreement_min = 1.0\nclass_precision_min = 1.0"
+        ));
         assert!(same.deltas.iter().all(|d| d.candidate_range.is_none()));
     }
 
@@ -3357,7 +4023,11 @@ mod tests {
         let mut report = compute_diff(&a.0, &b.0, 1000.0, &VlmMatch::default(), &[]).unwrap();
         let want: Vec<_> = (0..10).map(|i| (i, Value::from("yes"))).collect();
         report.add_answers(&a.0, &b.0, &answers(&want)).unwrap();
-        for rule in ["vlm_event_agreement_min", "answer_accuracy_min", "answer_value_recall_min"] {
+        for rule in [
+            "vlm_event_agreement_min",
+            "answer_accuracy_min",
+            "answer_value_recall_min",
+        ] {
             assert!(gate(&report, &format!("{rule} = 0.5")), "{rule}");
             assert_eq!(failed_check(&report, &format!("{rule} = 0.6")), [rule]);
         }
@@ -3367,11 +4037,20 @@ mod tests {
     fn frames_missing_from_any_repeat_count() {
         let good = person_repeats(&[true, true]);
         for (sql, failed) in [
-            (drop_frames("frame_idx >= 4 AND run_id = 'r1'"), "compared_frames_min"),
-            ("DELETE FROM frame_events WHERE frame_idx = 9 AND run_id = 'r1'".to_string(), "same_frames"),
+            (
+                drop_frames("frame_idx >= 4 AND run_id = 'r1'"),
+                "compared_frames_min",
+            ),
+            (
+                "DELETE FROM frame_events WHERE frame_idx = 9 AND run_id = 'r1'".to_string(),
+                "same_frames",
+            ),
         ] {
             let bad = person_repeats(&[true, true]);
-            Connection::open(&bad.0).unwrap().execute_batch(&sql).unwrap();
+            Connection::open(&bad.0)
+                .unwrap()
+                .execute_batch(&sql)
+                .unwrap();
             let report = compute_diff(&good.0, &bad.0, 1000.0, &VlmMatch::default(), &[]).unwrap();
             assert_eq!(failed_check(&report, "det_agreement_min = 0.0"), [failed]);
         }
@@ -3381,7 +4060,11 @@ mod tests {
     fn quality_rules_need_a_minimum_number_of_frames() {
         let failed = |report: &DiffReport, rules: &str| -> Vec<(String, Option<f64>)> {
             let checks = evaluate_gate(report, &toml::from_str(rules).unwrap()).checks;
-            checks.into_iter().filter(|c| !c.passed).map(|c| (c.rule, c.actual)).collect()
+            checks
+                .into_iter()
+                .filter(|c| !c.passed)
+                .map(|c| (c.rule, c.actual))
+                .collect()
         };
         let too_few = |n: f64| vec![("scored_frames_min".to_string(), Some(n))];
         let run = || TempDb::with_boxes("person", &[0.0; 10]);
@@ -3389,13 +4072,26 @@ mod tests {
         let report = diff_labeled(&run(), &run(), &person_labels(&[0.0; 2]));
         assert_eq!(failed(&report, "det_agreement_min = 0.9"), []);
         assert_eq!(failed(&report, "recall_min = 0.9"), too_few(2.0));
-        assert_eq!(failed(&report, "recall_min = 0.9\nscored_frames_min = 2"), []);
-        assert_eq!(failed(&report, "det_agreement_min = 0.9\nscored_frames_min = 11"), too_few(10.0));
-        assert_eq!(failed(&report, "drop_rate_max = 0.1"), [], "not a quality rule");
+        assert_eq!(
+            failed(&report, "recall_min = 0.9\nscored_frames_min = 2"),
+            []
+        );
+        assert_eq!(
+            failed(&report, "det_agreement_min = 0.9\nscored_frames_min = 11"),
+            too_few(10.0)
+        );
+        assert_eq!(
+            failed(&report, "drop_rate_max = 0.1"),
+            [],
+            "not a quality rule"
+        );
 
         let (a, b) = vlm_runs(&["yes"; 3], &["yes"; 3]);
         let report = compute_diff(&a.0, &b.0, 1000.0, &VlmMatch::default(), &[]).unwrap();
-        assert_eq!(failed(&report, "vlm_event_agreement_min = 0.9"), too_few(3.0));
+        assert_eq!(
+            failed(&report, "vlm_event_agreement_min = 0.9"),
+            too_few(3.0)
+        );
     }
 
     #[test]
@@ -3415,20 +4111,37 @@ mod tests {
         let c = check(&report, "class_recall_min = 0.9\nclass_objects_min = 3");
         assert!(c.passed && c.too_few == ["person, 2 labeled"], "{c:?}");
         // With every class left out, there's nothing to go by.
-        assert_eq!(check(&report, "class_recall_min = 0.0\nclass_objects_min = 11").actual, None);
+        assert_eq!(
+            check(&report, "class_recall_min = 0.0\nclass_objects_min = 11").actual,
+            None
+        );
 
         // An invented class has no labels, so its detections count instead.
         let report = diff_labeled(&run(&[]), &run(&[500.0; 5]), &person_and_no_person_labels());
-        let c = check(&report, "class_precision_decrease_max = 0.1\nclass_objects_min = 5");
-        assert!(!c.passed && c.worst.as_deref() == Some("person, 5 detected"), "{c:?}");
+        let c = check(
+            &report,
+            "class_precision_decrease_max = 0.1\nclass_objects_min = 5",
+        );
+        assert!(
+            !c.passed && c.worst.as_deref() == Some("person, 5 detected"),
+            "{c:?}"
+        );
 
         let (a, b) = vlm_runs(&["yes"; 10], &["yes"; 10]);
         let mut report = compute_diff(&a.0, &b.0, 1000.0, &VlmMatch::default(), &[]).unwrap();
-        let want: Vec<_> = (0..10).map(|i| (i, Value::from(if i == 0 { "no" } else { "yes" }))).collect();
+        let want: Vec<_> = (0..10)
+            .map(|i| (i, Value::from(if i == 0 { "no" } else { "yes" })))
+            .collect();
         report.add_answers(&a.0, &b.0, &answers(&want)).unwrap();
         assert!(!check(&report, "answer_value_recall_min = 0.9").passed);
-        let c = check(&report, "answer_value_recall_min = 0.9\nanswer_value_frames_min = 2");
-        assert!(c.passed && c.too_few == ["(text) = \"no\", 1 frames"], "{c:?}");
+        let c = check(
+            &report,
+            "answer_value_recall_min = 0.9\nanswer_value_frames_min = 2",
+        );
+        assert!(
+            c.passed && c.too_few == ["(text) = \"no\", 1 frames"],
+            "{c:?}"
+        );
     }
 
     /// Cars on ten frames. People were looked for, but there are none.
@@ -3441,7 +4154,10 @@ mod tests {
     #[test]
     fn problems_in_any_repeated_run_count() {
         for (sql, rule) in [
-            ("UPDATE runs SET status = 'running' WHERE run_id = '0'", "complete_runs"),
+            (
+                "UPDATE runs SET status = 'running' WHERE run_id = '0'",
+                "complete_runs",
+            ),
             (
                 "UPDATE frame_events SET latency_ms = NULL WHERE run_id = '0' AND frame_idx = 3;
                  INSERT INTO frame_errors VALUES ('0', 3, 99.0, 'boom')",
@@ -3468,7 +4184,9 @@ mod tests {
                  INSERT INTO frame_errors VALUES ('1', 3, 99.0, 'boom')",
             )
             .unwrap();
-        let run = compute_diff(&db.0, &db.0, 1000.0, &VlmMatch::default(), &[]).unwrap().candidate;
+        let run = compute_diff(&db.0, &db.0, 1000.0, &VlmMatch::default(), &[])
+            .unwrap()
+            .candidate;
         assert_eq!(run.drop_rate, 0.2);
         assert!((run.deadline_miss_rate - 0.2).abs() < 1e-9);
         assert_eq!((run.frames_failed, run.error_rate), (1, 1.0 / 16.0));
@@ -3487,7 +4205,11 @@ mod tests {
         ];
         for (base, cand) in [(20, 990), (990, 20)] {
             let report = diff_after_sql(&cached(base), &cached(cand));
-            assert!(report.warnings.iter().any(|w| w.contains("cache")), "{:?}", report.warnings);
+            assert!(
+                report.warnings.iter().any(|w| w.contains("cache")),
+                "{:?}",
+                report.warnings
+            );
             for rule in latency_rules {
                 assert_eq!(failed_check(&report, rule), ["vlm_cache_match"]);
             }
@@ -3503,7 +4225,11 @@ mod tests {
         assert!(gate(&report, "latency_p95_pct_increase = 15.0"));
 
         let report = diff_after_sql(&cached(990), &cached(990));
-        assert!(report.warnings.iter().any(|w| w.contains("cache")), "{:?}", report.warnings);
+        assert!(
+            report.warnings.iter().any(|w| w.contains("cache")),
+            "{:?}",
+            report.warnings
+        );
         assert!(gate(&report, "latency_p95_pct_increase = 15.0"));
     }
 
@@ -3512,7 +4238,10 @@ mod tests {
         let db = repeated(&vec![10.0; tokens.len()]);
         for (i, n) in tokens.iter().enumerate() {
             let sql = format!("{} WHERE run_id LIKE '%{i}'", cached(*n));
-            Connection::open(&db.0).unwrap().execute_batch(&sql).unwrap();
+            Connection::open(&db.0)
+                .unwrap()
+                .execute_batch(&sql)
+                .unwrap();
         }
         db
     }
@@ -3526,46 +4255,84 @@ mod tests {
         // The server saw every frame for the first time in the first run only. Both sides have the
         // same average, so comparing those isn't enough.
         let first_run_cold = report(&[30, 990, 990], &[30, 990, 990]);
-        assert_eq!(first_run_cold.baseline.vlm_cached_token_shares, [0.99, 0.99, 0.03]);
-        let warning = first_run_cold.warnings.iter().find(|w| w.contains("cache")).unwrap();
-        assert!(warning.contains("baseline=3% to 99%") && warning.contains("isn't comparable"), "{warning}");
-        for rule in ["latency_p95_pct_increase = 15.0", "vlm_ttft_p95_ms_max = 800.0"] {
+        assert_eq!(
+            first_run_cold.baseline.vlm_cached_token_shares,
+            [0.99, 0.99, 0.03]
+        );
+        let warning = first_run_cold
+            .warnings
+            .iter()
+            .find(|w| w.contains("cache"))
+            .unwrap();
+        assert!(
+            warning.contains("baseline=3% to 99%") && warning.contains("isn't comparable"),
+            "{warning}"
+        );
+        for rule in [
+            "latency_p95_pct_increase = 15.0",
+            "vlm_ttft_p95_ms_max = 800.0",
+        ] {
             assert_eq!(failed_check(&first_run_cold, rule), ["vlm_cache_match"]);
         }
         assert!(gate(&first_run_cold, "vlm_event_agreement_min = 0.9"));
         // One side is enough.
-        assert_eq!(failed_check(&report(&[30, 30], &[30, 300]), "vlm_ttft_p95_ms_max = 800.0"), ["vlm_cache_match"]);
+        assert_eq!(
+            failed_check(
+                &report(&[30, 30], &[30, 300]),
+                "vlm_ttft_p95_ms_max = 800.0"
+            ),
+            ["vlm_cache_match"]
+        );
         // The server was restarted before every run.
         let restarted = report(&[30, 30, 30], &[90, 90, 90]);
         assert!(gate(&restarted, "latency_p95_pct_increase = 15.0"));
-        assert!(!restarted.warnings.iter().any(|w| w.contains("cache")), "{:?}", restarted.warnings);
+        assert!(
+            !restarted.warnings.iter().any(|w| w.contains("cache")),
+            "{:?}",
+            restarted.warnings
+        );
     }
 
     #[test]
     fn score_rules_give_the_baselines_score_too() {
         // The baseline is right on 4 of 10 frames, and the candidate on 6.
-        let replies = |n: usize| (0..10).map(|i| if i < n { "yes" } else { "no" }).collect::<Vec<_>>();
+        let replies = |n: usize| {
+            (0..10)
+                .map(|i| if i < n { "yes" } else { "no" })
+                .collect::<Vec<_>>()
+        };
         let (a, b) = vlm_runs(&replies(4), &replies(6));
         let mut report = compute_diff(&a.0, &b.0, 1000.0, &VlmMatch::default(), &[]).unwrap();
         let want: Vec<_> = (0..10).map(|i| (i, Value::from("yes"))).collect();
         report.add_answers(&a.0, &b.0, &answers(&want)).unwrap();
         let check = |report: &DiffReport, rule: &str| {
-            let checks = evaluate_gate(report, &rules_for_small_runs(&format!("{rule} = 0.9"))).checks;
+            let checks =
+                evaluate_gate(report, &rules_for_small_runs(&format!("{rule} = 0.9"))).checks;
             checks.into_iter().find(|c| c.rule == rule).unwrap()
         };
         for rule in ["answer_accuracy_min", "answer_value_recall_min"] {
             let c = check(&report, rule);
             assert_eq!((c.baseline, c.actual), (Some(0.4), Some(0.6)), "{rule}");
         }
-        for rule in ["answer_accuracy_decrease_max", "answer_value_recall_decrease_max"] {
+        for rule in [
+            "answer_accuracy_decrease_max",
+            "answer_value_recall_decrease_max",
+        ] {
             let c = check(&report, rule);
             assert_eq!(c.baseline, Some(0.4), "{rule}");
-            assert!((c.actual.unwrap() - -0.2).abs() < 1e-12, "{rule}: {:?}", c.actual);
+            assert!(
+                (c.actual.unwrap() - -0.2).abs() < 1e-12,
+                "{rule}: {:?}",
+                c.actual
+            );
         }
         // Agreement compares the two runs with each other, so it has no baseline score.
         assert_eq!(check(&report, "vlm_event_agreement_min").baseline, None);
 
-        let (half, all) = (TempDb::with_boxes("person", &[0.0; 5]), TempDb::with_boxes("person", &[0.0; 10]));
+        let (half, all) = (
+            TempDb::with_boxes("person", &[0.0; 5]),
+            TempDb::with_boxes("person", &[0.0; 10]),
+        );
         let report = diff_labeled(&half, &all, &person_labels(&[0.0; 10]));
         for rule in ["recall_min", "class_recall_min"] {
             let c = check(&report, rule);
@@ -3582,17 +4349,41 @@ mod tests {
         let report = diff_after_sql(&cached(20), &cached(20));
         let own = |rules: &str| -> Vec<String> {
             let checks = evaluate_gate(&report, &toml::from_str(rules).unwrap()).checks;
-            assert!(checks.iter().any(|c| c.built_in && c.rule == "complete_runs"));
-            checks.into_iter().filter(|c| !c.built_in).map(|c| c.rule).collect()
+            assert!(
+                checks
+                    .iter()
+                    .any(|c| c.built_in && c.rule == "complete_runs")
+            );
+            checks
+                .into_iter()
+                .filter(|c| !c.built_in)
+                .map(|c| c.rule)
+                .collect()
         };
-        assert_eq!(own("latency_p95_pct_increase = 15.0"), ["latency_p95_pct_increase"]);
-        assert_eq!(own("vlm_event_agreement_min = 0.9"), ["vlm_event_agreement_min"]);
+        assert_eq!(
+            own("latency_p95_pct_increase = 15.0"),
+            ["latency_p95_pct_increase"]
+        );
+        assert_eq!(
+            own("vlm_event_agreement_min = 0.9"),
+            ["vlm_event_agreement_min"]
+        );
         let all = "error_rate_max = 0.1\ncompared_frames_min = 0.5\nscored_frames_min = 5\nvlm_event_agreement_min = 0.9";
         assert_eq!(own(all).len(), 4);
         // Failed frames are checked even without a rule.
         let failed = diff_after_sql("", ONE_FAILED_FRAME);
-        let checks = evaluate_gate(&failed, &toml::from_str("latency_p95_pct_increase = 15.0").unwrap()).checks;
-        assert!(checks.iter().find(|c| c.rule == "error_rate_max").unwrap().built_in);
+        let checks = evaluate_gate(
+            &failed,
+            &toml::from_str("latency_p95_pct_increase = 15.0").unwrap(),
+        )
+        .checks;
+        assert!(
+            checks
+                .iter()
+                .find(|c| c.rule == "error_rate_max")
+                .unwrap()
+                .built_in
+        );
     }
 
     /// The fixtures are too short for the default minimum.
@@ -3617,11 +4408,19 @@ mod tests {
     #[test]
     fn the_gate_says_whether_any_rule_judges_quality() {
         let report = diff_runs("video", &["clear"], &["clear"], &[]);
-        let checked = |rules: &str| evaluate_gate(&report, &toml::from_str(rules).unwrap()).quality_checked;
+        let checked =
+            |rules: &str| evaluate_gate(&report, &toml::from_str(rules).unwrap()).quality_checked;
         assert!(!checked(""));
         // These settings only support other rules, so they don't judge anything themselves.
-        assert!(!checked("latency_p95_pct_increase = 15.0\ndrop_rate_max = 0.1\nerror_rate_max = 0.1\ncompared_frames_min = 0.9\nscored_frames_min = 5"));
-        for rule in ["det_agreement_min = 0.9", "class_recall_min = 0.5", "answer_accuracy_min = 0.9", "vlm_event_agreement_min = 0.9"] {
+        assert!(!checked(
+            "latency_p95_pct_increase = 15.0\ndrop_rate_max = 0.1\nerror_rate_max = 0.1\ncompared_frames_min = 0.9\nscored_frames_min = 5"
+        ));
+        for rule in [
+            "det_agreement_min = 0.9",
+            "class_recall_min = 0.5",
+            "answer_accuracy_min = 0.9",
+            "vlm_event_agreement_min = 0.9",
+        ] {
             assert!(checked(rule), "{rule}");
         }
     }
@@ -3635,7 +4434,10 @@ mod tests {
     fn gate_fails_on_video_mismatch_unless_allowed() {
         let report = diff_runs("other", &[], &[], &[]);
         assert!(!gate(&report, "drop_rate_max = 0.1"));
-        assert!(gate(&report, "drop_rate_max = 0.1\nallow_video_mismatch = true"));
+        assert!(gate(
+            &report,
+            "drop_rate_max = 0.1\nallow_video_mismatch = true"
+        ));
     }
 
     #[test]

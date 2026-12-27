@@ -149,7 +149,11 @@ impl StdioRunner {
 fn write_frames(mut stdin: ChildStdin, frames: Receiver<Vec<u8>>) {
     for message in frames {
         // If the program has exited, the reading side reports it.
-        if stdin.write_all(&message).and_then(|()| stdin.flush()).is_err() {
+        if stdin
+            .write_all(&message)
+            .and_then(|()| stdin.flush())
+            .is_err()
+        {
             break;
         }
     }
@@ -319,9 +323,18 @@ mod tests {
             let out = r.run_frame("run-1", &frame(i)).unwrap();
             assert_eq!(out.detections.len(), 2);
             let d = &out.detections[0];
-            assert_eq!((d.run_id.as_str(), d.frame_idx, d.stream_ts_ms), ("run-1", i, i as f64 * 40.0));
-            assert_eq!((d.class_name.as_str(), d.class_id, d.track_id), ("cat", 3, Some(7)));
-            assert_eq!((d.score, [d.x1, d.y1, d.x2, d.y2]), (0.5, [1.0, 2.0, 3.5, 4.0]));
+            assert_eq!(
+                (d.run_id.as_str(), d.frame_idx, d.stream_ts_ms),
+                ("run-1", i, i as f64 * 40.0)
+            );
+            assert_eq!(
+                (d.class_name.as_str(), d.class_id, d.track_id),
+                ("cat", 3, Some(7))
+            );
+            assert_eq!(
+                (d.score, [d.x1, d.y1, d.x2, d.y2]),
+                (0.5, [1.0, 2.0, 3.5, 4.0])
+            );
             let d = &out.detections[1];
             assert_eq!((d.score, d.track_id), (1.0, None));
             assert!(!out.skipped && out.error.is_none() && out.vlm_events.is_empty());
@@ -365,7 +378,10 @@ mod tests {
             r#"case $i in 0) echo '{"frame_idx":0,"skipped":true}';; 1) echo '{"frame_idx":1,"error":"out of memory"}';; *) echo "{\"frame_idx\":$i}";; esac"#,
         );
         assert!(r.run_frame("r", &frame(0)).unwrap().skipped);
-        assert_eq!(r.run_frame("r", &frame(1)).unwrap().error.as_deref(), Some("out of memory"));
+        assert_eq!(
+            r.run_frame("r", &frame(1)).unwrap().error.as_deref(),
+            Some("out of memory")
+        );
         assert!(r.run_frame("r", &frame(2)).unwrap().error.is_none());
     }
 
@@ -382,24 +398,36 @@ mod tests {
     #[test]
     fn bad_replies_are_clear_errors() {
         let stray = error_for("echo Loading model...");
-        assert!(stray.contains("Loading model...") && stray.contains("stderr"), "{stray}");
+        assert!(
+            stray.contains("Loading model...") && stray.contains("stderr"),
+            "{stray}"
+        );
         // A typo must not look like "nothing detected".
         assert!(error_for(r#"echo '{"frame_idx":0,"detection":[]}'"#).contains("detection"));
         let wrong = error_for(r#"echo '{"frame_idx":4}'"#);
-        assert!(wrong.contains("frame 4") && wrong.contains("frame 0"), "{wrong}");
-        let boxed =
-            error_for(r#"echo '{"frame_idx":0,"detections":[{"class_name":"a","box":[5,5,2,2]}]}'"#);
+        assert!(
+            wrong.contains("frame 4") && wrong.contains("frame 0"),
+            "{wrong}"
+        );
+        let boxed = error_for(
+            r#"echo '{"frame_idx":0,"detections":[{"class_name":"a","box":[5,5,2,2]}]}'"#,
+        );
         assert!(boxed.contains("x1, y1, x2, y2"), "{boxed}");
         let repeated = error_for(
             r#"echo '{"frame_idx":0,"detections":[{"class_name":"a","box":[0,0,1,1],"track_id":4},{"class_name":"a","box":[5,5,9,9],"track_id":4}]}'"#,
         );
-        assert!(repeated.contains("track_id 4") && repeated.contains("frame 0"), "{repeated}");
+        assert!(
+            repeated.contains("track_id 4") && repeated.contains("frame 0"),
+            "{repeated}"
+        );
     }
 
     #[test]
     fn a_program_that_exits_is_reported_with_its_status() {
         assert!(error_for("exit 3").contains('3'));
-        let err = start(&["/no/such/program"], Duration::from_secs(1)).err().unwrap();
+        let err = start(&["/no/such/program"], Duration::from_secs(1))
+            .err()
+            .unwrap();
         assert!(format!("{err:#}").contains("/no/such/program"));
         assert!(start(&[], Duration::from_secs(1)).is_err());
     }

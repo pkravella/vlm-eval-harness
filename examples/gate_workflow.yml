@@ -1,0 +1,71 @@
+# Example GitHub Actions workflow that runs `streamdiff gate` on pull requests
+# and posts the Markdown report to both the job summary and the PR.
+#
+# Copy this to `.github/workflows/streamdiff.yml` and replace the config, gate,
+# baseline and video paths with your own.
+
+name: Video model regression gate
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+  pull-requests: write
+
+env:
+  STREAMDIFF_VERSION: v0.1.0
+  STREAMDIFF_REPO: pkravella/vlm-eval-harness
+
+jobs:
+  gate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install ffmpeg
+        run: sudo apt-get update && sudo apt-get install -y ffmpeg
+
+      - name: Download streamdiff
+        run: |
+          set -euo pipefail
+          name="streamdiff-${STREAMDIFF_VERSION}-x86_64-unknown-linux-gnu"
+          base="https://github.com/${STREAMDIFF_REPO}/releases/download/${STREAMDIFF_VERSION}"
+          curl -fsSL -O "${base}/${name}.tar.gz"
+          curl -fsSL -O "${base}/${name}.tar.gz.sha256"
+          sha256sum -c "${name}.tar.gz.sha256"
+          tar -xzf "${name}.tar.gz"
+          mv "${name}/streamdiff" /usr/local/bin/streamdiff
+          streamdiff --version
+
+      - name: Run candidate model
+        run: |
+          # Replace with your eval config and video (or omit --video when using [[clips]]).
+          streamdiff run \
+            --config eval.toml \
+            --video sample.mp4 \
+            --out candidate.duckdb \
+            --model-version "${{ github.sha }}"
+
+      - name: Gate candidate against baseline
+        id: gate
+        run: |
+          set +e
+          # Replace baseline.duckdb, gate.toml and optional --labels / --answers flags.
+          streamdiff gate baseline.duckdb candidate.duckdb \
+            --rules gate.toml \
+            --format markdown > gate.md
+          code=$?
+          cat gate.md >> "$GITHUB_STEP_SUMMARY"
+          echo "exit_code=${code}" >> "$GITHUB_OUTPUT"
+
+      - name: Comment on PR
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          gh pr comment "$PR_NUMBER" --repo "${{ github.repository }}" --body-file gate.md
+
+      - name: Fail job if gate failed
+        if: steps.gate.outputs.exit_code != '0'
+        run: exit "${{ steps.gate.outputs.exit_code }}"

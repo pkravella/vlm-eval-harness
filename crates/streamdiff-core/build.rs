@@ -10,10 +10,20 @@ fn main() {
 }
 
 fn git_commit() -> Option<String> {
-    let root = Path::new(&std::env::var_os("CARGO_MANIFEST_DIR")?).join("../..").canonicalize().ok()?;
+    let root = Path::new(&std::env::var_os("CARGO_MANIFEST_DIR")?)
+        .join("../..")
+        .canonicalize()
+        .ok()?;
     let git = |args: &[&str]| {
-        let out = Command::new("git").arg("-C").arg(&root).args(args).output().ok()?;
-        out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(&root)
+            .args(args)
+            .output()
+            .ok()?;
+        out.status
+            .success()
+            .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
     };
     // Rebuild when the code changes, or when a commit or branch switch moves HEAD.
     let sources = ["crates", "Cargo.toml", "Cargo.lock"];
@@ -21,7 +31,11 @@ fn git_commit() -> Option<String> {
         println!("cargo:rerun-if-changed={}", root.join(source).display());
     }
     // A copy inside someone else's repository would otherwise report their commit.
-    if Path::new(&git(&["rev-parse", "--show-toplevel"])?).canonicalize().ok()? != root {
+    if Path::new(&git(&["rev-parse", "--show-toplevel"])?)
+        .canonicalize()
+        .ok()?
+        != root
+    {
         return None;
     }
     for name in ["HEAD", "logs/HEAD"] {
@@ -31,6 +45,17 @@ fn git_commit() -> Option<String> {
         }
     }
     let commit = git(&["rev-parse", "--short=12", "HEAD"])?;
-    let changes = git(&["status", "--porcelain", "--", sources[0], sources[1], sources[2]])?;
-    Some(if changes.is_empty() { commit } else { format!("{commit}, modified") })
+    let changes = git(&[
+        "status",
+        "--porcelain",
+        "--",
+        sources[0],
+        sources[1],
+        sources[2],
+    ])?;
+    Some(if changes.is_empty() {
+        commit
+    } else {
+        format!("{commit}, modified")
+    })
 }

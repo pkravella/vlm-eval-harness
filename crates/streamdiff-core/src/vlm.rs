@@ -46,7 +46,9 @@ impl OpenaiVlmRunner {
         let api_key = match &opts.api_key_env {
             Some(env_name) => {
                 let val = std::env::var(env_name).with_context(|| {
-                    format!("api_key_env '{env_name}' is set in config but missing from environment")
+                    format!(
+                        "api_key_env '{env_name}' is set in config but missing from environment"
+                    )
                 })?;
                 Some(val)
             }
@@ -161,7 +163,9 @@ impl OpenaiVlmRunner {
         };
         // Two models that both fail like this would otherwise agree with each other.
         match reply.finish_reason.as_deref() {
-            Some("length") => bail!("the reply was cut off at the token limit; raise max_tokens, or set it if it's \"none\""),
+            Some("length") => bail!(
+                "the reply was cut off at the token limit; raise max_tokens, or set it if it's \"none\""
+            ),
             Some("content_filter") => bail!("the server's content filter stopped the reply"),
             _ if reply.text.trim().is_empty() => bail!("the reply has no text"),
             _ => Ok(reply),
@@ -175,14 +179,19 @@ impl Runner for OpenaiVlmRunner {
     }
 
     fn run_frame(&mut self, run_id: &str, frame: &Frame) -> Result<RunnerOutput> {
-        if frame.index % self.opts.sample_every_n_frames != 0 {
+        if !frame.index.is_multiple_of(self.opts.sample_every_n_frames) {
             return Ok(RunnerOutput {
                 skipped: true,
                 ..Default::default()
             });
         }
 
-        let jpeg = encode_rgb_jpeg(&frame.rgb, frame.width, frame.height, self.opts.jpeg_quality)?;
+        let jpeg = encode_rgb_jpeg(
+            &frame.rgb,
+            frame.width,
+            frame.height,
+            self.opts.jpeg_quality,
+        )?;
         let reply = match self.call_endpoint(&jpeg) {
             Ok(reply) => reply,
             Err(err) => {
@@ -413,7 +422,9 @@ fn embedded_json(text: &str) -> Option<Value> {
         match values.next() {
             Some(Ok(value))
                 if has_fields(&value)
-                    || value.as_array().is_some_and(|a| !a.is_empty() && a.iter().all(has_fields)) =>
+                    || value
+                        .as_array()
+                        .is_some_and(|a| !a.is_empty() && a.iter().all(has_fields)) =>
             {
                 if found.replace(value).is_some() {
                     return None;
@@ -511,12 +522,25 @@ mod tests {
     #[test]
     fn extracts_json_with_text_around_it() {
         for (text, expected) in [
-            ("Sure! {\"ok\": true} Hope that helps {smile}.", r#"{"ok":true}"#),
-            ("Brace in text {: {\"a\": \"}\", \"b\": {\"c\": [1]}}", r#"{"a":"}","b":{"c":[1]}}"#),
-            ("Objects: [{\"id\": 1}, {\"id\": 2}]", r#"[{"id":1},{"id":2}]"#),
+            (
+                "Sure! {\"ok\": true} Hope that helps {smile}.",
+                r#"{"ok":true}"#,
+            ),
+            (
+                "Brace in text {: {\"a\": \"}\", \"b\": {\"c\": [1]}}",
+                r#"{"a":"}","b":{"c":[1]}}"#,
+            ),
+            (
+                "Objects: [{\"id\": 1}, {\"id\": 2}]",
+                r#"[{"id":1},{"id":2}]"#,
+            ),
             ("```\nnot json\n```\n{\"ok\": true}", r#"{"ok":true}"#),
         ] {
-            assert_eq!(extract_structured_json(text).as_deref(), Some(expected), "{text}");
+            assert_eq!(
+                extract_structured_json(text).as_deref(),
+                Some(expected),
+                "{text}"
+            );
         }
         // With two answers there's no telling which one counts, and [1] or {} may just be prose.
         for text in ["{\"a\": 1} or {\"a\": 2}", "see [1] and {}", "{\"a\": tru"] {
@@ -693,13 +717,19 @@ mod tests {
     }
 
     fn run_once(opts: OpenaiVlmOptions) -> RunnerOutput {
-        OpenaiVlmRunner::new(opts).unwrap().run_frame("run-1", &test_frame()).unwrap()
+        OpenaiVlmRunner::new(opts)
+            .unwrap()
+            .run_frame("run-1", &test_frame())
+            .unwrap()
     }
 
     #[test]
     fn http_errors_are_reported_with_the_servers_message() {
         for (body, expected) in [
-            (r#"{"error":{"message":"model \"nope\" not found"}}"#, "model \"nope\" not found"),
+            (
+                r#"{"error":{"message":"model \"nope\" not found"}}"#,
+                "model \"nope\" not found",
+            ),
             (r#"{"error":"out of memory"}"#, "out of memory"),
             ("upstream is down", "upstream is down"),
         ] {
@@ -716,7 +746,12 @@ mod tests {
     fn timeouts_and_refused_connections_are_reported() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}/", listener.local_addr().unwrap());
-        assert!(run_once(test_options(url.clone())).error.unwrap().contains("timeout"));
+        assert!(
+            run_once(test_options(url.clone()))
+                .error
+                .unwrap()
+                .contains("timeout")
+        );
         drop(listener);
         assert!(run_once(test_options(url)).error.is_some());
     }
@@ -727,7 +762,10 @@ mod tests {
         let error = "data: {\"error\":{\"message\":\"ran out of memory\"}}\n\n";
         for (body, expected) in [
             (partial.to_string(), "ended early"),
-            (format!("{partial}{error}data: [DONE]\n\n"), "ran out of memory"),
+            (
+                format!("{partial}{error}data: [DONE]\n\n"),
+                "ran out of memory",
+            ),
         ] {
             let (url, server) = serve(vec![http("200 OK", &body)]);
             let out = run_once(test_options(url));
@@ -740,22 +778,45 @@ mod tests {
     #[test]
     fn empty_and_cut_off_replies_are_errors() {
         let sse = |delta: &str, reason: &str| {
-            format!("data: {{\"choices\":[{{\"delta\":{{{delta}}},\"finish_reason\":\"{reason}\"}}]}}\n\ndata: [DONE]\n\n")
+            format!(
+                "data: {{\"choices\":[{{\"delta\":{{{delta}}},\"finish_reason\":\"{reason}\"}}]}}\n\ndata: [DONE]\n\n"
+            )
         };
         let json = |content: &str, reason: &str| {
-            format!("{{\"choices\":[{{\"message\":{{\"content\":{content}}},\"finish_reason\":\"{reason}\"}}]}}")
+            format!(
+                "{{\"choices\":[{{\"message\":{{\"content\":{content}}},\"finish_reason\":\"{reason}\"}}]}}"
+            )
         };
         for (stream, body, expected) in [
-            (true, sse("\"content\":\"{\\\"person\\\": tr\"", "length"), "max_tokens"),
-            (true, sse("\"reasoning_content\":\"hmm\"", "length"), "max_tokens"),
-            (true, sse("\"reasoning_content\":\"hmm\"", "stop"), "no text"),
+            (
+                true,
+                sse("\"content\":\"{\\\"person\\\": tr\"", "length"),
+                "max_tokens",
+            ),
+            (
+                true,
+                sse("\"reasoning_content\":\"hmm\"", "length"),
+                "max_tokens",
+            ),
+            (
+                true,
+                sse("\"reasoning_content\":\"hmm\"", "stop"),
+                "no text",
+            ),
             (true, sse("\"content\":\" \"", "stop"), "no text"),
             (false, json("\"a per\"", "length"), "max_tokens"),
             (false, json("null", "stop"), "no text"),
-            (false, r#"{"error":{"message":"model not loaded"}}"#.to_string(), "model not loaded"),
+            (
+                false,
+                r#"{"error":{"message":"model not loaded"}}"#.to_string(),
+                "model not loaded",
+            ),
         ] {
             let (url, server) = serve(vec![http("200 OK", &body)]);
-            let out = run_once(OpenaiVlmOptions { stream, ..test_options(url) });
+            let out = run_once(OpenaiVlmOptions {
+                stream,
+                ..test_options(url)
+            });
             server.join().unwrap();
             let err = out.error.unwrap_or_else(|| panic!("accepted {body}"));
             assert!(err.contains(expected), "{err}");
@@ -765,7 +826,8 @@ mod tests {
 
     #[test]
     fn a_stream_without_done_is_fine_if_it_has_a_finish_reason() {
-        let body = "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\n";
+        let body =
+            "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\n";
         let (url, server) = serve(vec![http("200 OK", body)]);
         let out = run_once(test_options(url));
         server.join().unwrap();
@@ -783,19 +845,31 @@ mod tests {
         let json = format!("{{\"choices\":[{{\"message\":{{\"content\":\"ok\"}}}}],{USAGE}}}");
         for (stream, body) in [(true, sse), (false, json)] {
             let (url, server) = serve(vec![http("200 OK", &body)]);
-            let out = run_once(OpenaiVlmOptions { stream, ..test_options(url) });
+            let out = run_once(OpenaiVlmOptions {
+                stream,
+                ..test_options(url)
+            });
             let req = server.join().unwrap().remove(0);
             let ev = &out.vlm_events[0];
-            assert_eq!((ev.tokens_in, ev.cached_tokens, ev.tokens_out), (Some(1100), Some(1090), Some(4)));
+            assert_eq!(
+                (ev.tokens_in, ev.cached_tokens, ev.tokens_out),
+                (Some(1100), Some(1090), Some(4))
+            );
             // Only valid on streaming requests; servers reject it otherwise.
-            assert_eq!(req.pointer("/stream_options/include_usage").is_some(), stream);
+            assert_eq!(
+                req.pointer("/stream_options/include_usage").is_some(),
+                stream
+            );
         }
     }
 
     #[test]
     fn usage_reporting_can_be_turned_off() {
         let (url, server) = serve(vec![http("200 OK", "data: [DONE]\n\n")]);
-        run_once(OpenaiVlmOptions { report_usage: false, ..test_options(url) });
+        run_once(OpenaiVlmOptions {
+            report_usage: false,
+            ..test_options(url)
+        });
         assert!(server.join().unwrap()[0].get("stream_options").is_none());
     }
 
@@ -803,7 +877,10 @@ mod tests {
     fn avoid_prompt_cache_starts_each_prompt_with_a_unique_tag() {
         let done = http("200 OK", "data: [DONE]\n\n");
         let (url, server) = serve(vec![done.clone(), done]);
-        let opts = OpenaiVlmOptions { avoid_prompt_cache: true, ..test_options(url) };
+        let opts = OpenaiVlmOptions {
+            avoid_prompt_cache: true,
+            ..test_options(url)
+        };
         let mut runner = OpenaiVlmRunner::new(opts).unwrap();
         for _ in 0..2 {
             runner.run_frame("run-1", &test_frame()).unwrap();
@@ -812,11 +889,20 @@ mod tests {
             .join()
             .unwrap()
             .iter()
-            .map(|r| r.pointer("/messages/0/content/0/text").unwrap().as_str().unwrap().to_string())
+            .map(|r| {
+                r.pointer("/messages/0/content/0/text")
+                    .unwrap()
+                    .as_str()
+                    .unwrap()
+                    .to_string()
+            })
             .collect();
         assert_ne!(prompts[0], prompts[1]);
         for p in &prompts {
-            assert!(p.ends_with("Describe scene") && !p.starts_with("Describe"), "{p}");
+            assert!(
+                p.ends_with("Describe scene") && !p.starts_with("Describe"),
+                "{p}"
+            );
         }
     }
 }

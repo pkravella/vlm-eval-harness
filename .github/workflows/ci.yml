@@ -28,8 +28,11 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - name: Install Rust
-        run: rustup toolchain install stable --profile minimal && rustup default stable
+        run: rustup toolchain install stable --profile minimal --component rustfmt,clippy && rustup default stable
       - uses: Swatinem/rust-cache@v2
+      - name: Check formatting
+        if: runner.os == 'Linux'
+        run: cargo fmt --all -- --check
       - name: Install ffmpeg (Linux)
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y ffmpeg
@@ -38,6 +41,9 @@ jobs:
         run: brew install ffmpeg
       - name: Test
         run: cargo test --workspace --locked
+      - name: Lint
+        if: runner.os == 'Linux'
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: Smoke test run, diff and gate
         run: |
           ffmpeg -loglevel error -f lavfi -i testsrc=size=320x240:rate=30 -t 3 -pix_fmt yuv420p sample.mp4
@@ -90,3 +96,18 @@ jobs:
             $bin gate fast.duckdb slow.duckdb --rules slow-gate.toml || code=$?
             test "$code" -eq 1 # 0 is a pass, 2 is an error
           done
+      - name: Smoke test clip sets
+        run: |
+          bin=target/debug/streamdiff
+          cp sample.mp4 street.mp4
+          cp sample.mp4 parking.mp4
+          $bin run --config examples/clips_eval.toml --out clips-base.duckdb
+          $bin run --config examples/clips_eval.toml --out clips-cand.duckdb
+          $bin diff clips-base.duckdb clips-cand.duckdb --format markdown >> "$GITHUB_STEP_SUMMARY"
+          printf '[thresholds]\ndet_agreement_min = 1.0\n\n[overall]\ndet_agreement_min = 1.0\n' > clips-gate.toml
+          $bin gate clips-base.duckdb clips-cand.duckdb --rules clips-gate.toml --format markdown >> "$GITHUB_STEP_SUMMARY"
+          sed 's/^detections_per_frame = .*/detections_per_frame = 0/' examples/clips_eval.toml > clips-blind.toml
+          $bin run --config clips-blind.toml --out clips-blind.duckdb
+          code=0
+          $bin gate clips-base.duckdb clips-blind.duckdb --rules clips-gate.toml || code=$?
+          test "$code" -eq 1

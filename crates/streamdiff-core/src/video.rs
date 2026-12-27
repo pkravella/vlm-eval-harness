@@ -108,7 +108,9 @@ pub(crate) fn check_exists(uri: &str) -> Result<()> {
 
 /// The length that goes with `target` when a frame's sides are `other` and `side`.
 fn other_side(target: u32, other: u32, side: u32) -> u32 {
-    (target as f64 * other as f64 / side as f64).round().max(1.0) as u32
+    (target as f64 * other as f64 / side as f64)
+        .round()
+        .max(1.0) as u32
 }
 
 impl VideoSource for FfmpegVideoSource {
@@ -183,7 +185,11 @@ struct FrameInfo {
 #[derive(Debug, PartialEq)]
 enum LogLine {
     TimeBase(f64),
-    Frame { pts: Option<i64>, width: u32, height: u32 },
+    Frame {
+        pts: Option<i64>,
+        width: u32,
+        height: u32,
+    },
     Error(String),
 }
 
@@ -203,8 +209,14 @@ impl Decoder {
         let mut child = cmd
             .spawn()
             .context("failed to spawn ffmpeg (is ffmpeg on PATH?)")?;
-        let stdout = child.stdout.take().context("failed to capture ffmpeg stdout")?;
-        let stderr = child.stderr.take().context("failed to capture ffmpeg stderr")?;
+        let stdout = child
+            .stdout
+            .take()
+            .context("failed to capture ffmpeg stdout")?;
+        let stderr = child
+            .stderr
+            .take()
+            .context("failed to capture ffmpeg stderr")?;
 
         // On its own thread, so ffmpeg never blocks on a full stderr pipe.
         let (tx, log) = unbounded();
@@ -232,8 +244,14 @@ impl Decoder {
             match line {
                 LogLine::TimeBase(seconds) => self.time_base = Some(seconds),
                 LogLine::Frame { pts, width, height } => {
-                    let ts_ms = pts.zip(self.time_base).map(|(pts, tb)| pts as f64 * tb * 1000.0);
-                    return Ok(FrameInfo { ts_ms, width, height });
+                    let ts_ms = pts
+                        .zip(self.time_base)
+                        .map(|(pts, tb)| pts as f64 * tb * 1000.0);
+                    return Ok(FrameInfo {
+                        ts_ms,
+                        width,
+                        height,
+                    });
                 }
                 LogLine::Error(message) => self.decoding_error(&message)?,
             }
@@ -358,11 +376,7 @@ fn parse_rate(raw: &str) -> Option<f64> {
     let (num, den) = raw.split_once('/')?;
     let n: f64 = num.parse().ok()?;
     let d: f64 = den.parse().ok()?;
-    if d == 0.0 {
-        None
-    } else {
-        Some(n / d)
-    }
+    if d == 0.0 { None } else { Some(n / d) }
 }
 
 pub fn sha256_file(path: &Path) -> Result<String> {
@@ -412,9 +426,19 @@ mod tests {
         fn rotated(&self) -> String {
             let flat = self.make(
                 "flat.mp4",
-                &["-f", "lavfi", "-i", "color=red:s=64x16:r=10:d=0.5,pad=64:32:0:0:blue", "-pix_fmt", "yuv420p"],
+                &[
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "color=red:s=64x16:r=10:d=0.5,pad=64:32:0:0:blue",
+                    "-pix_fmt",
+                    "yuv420p",
+                ],
             );
-            self.make("rotated.mp4", &["-display_rotation", "90", "-i", &flat, "-c", "copy"])
+            self.make(
+                "rotated.mp4",
+                &["-display_rotation", "90", "-i", &flat, "-c", "copy"],
+            )
         }
     }
 
@@ -440,7 +464,11 @@ mod tests {
             frame.rgb[p] > frame.rgb[p + 2]
         };
         for y in 0..64 {
-            assert_eq!((is_red(4, y), is_red(28, y)), (is_red(4, 0), !is_red(4, 0)), "row {y}");
+            assert_eq!(
+                (is_red(4, y), is_red(28, y)),
+                (is_red(4, 0), !is_red(4, 0)),
+                "row {y}"
+            );
         }
     }
 
@@ -456,7 +484,17 @@ mod tests {
     #[test]
     fn setting_one_side_keeps_the_shape() {
         let clips = Clips::new();
-        let path = clips.make("wide.mp4", &["-f", "lavfi", "-i", "testsrc=s=320x180:r=10:d=0.3", "-pix_fmt", "yuv420p"]);
+        let path = clips.make(
+            "wide.mp4",
+            &[
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc=s=320x180:r=10:d=0.3",
+                "-pix_fmt",
+                "yuv420p",
+            ],
+        );
         // The upright size of the rotated clip is 32x64. 101 / 320 * 180 is 56.8.
         for (path, w, h, expected) in [
             (path.clone(), Some(160), None, (160, 90)),
@@ -481,14 +519,28 @@ mod tests {
         let path = clips.make(
             "vfr.mp4",
             &[
-                "-f", "lavfi", "-i", "testsrc=s=64x32:r=30:d=2",
-                "-vf", "select='lt(n,30)+not(mod(n,3))'", "-fps_mode", "vfr", "-pix_fmt", "yuv420p",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc=s=64x32:r=30:d=2",
+                "-vf",
+                "select='lt(n,30)+not(mod(n,3))'",
+                "-fps_mode",
+                "vfr",
+                "-pix_fmt",
+                "yuv420p",
             ],
         );
         let mut source = FfmpegVideoSource::open(&path, None, None).unwrap();
-        let times: Vec<f64> = read_all(&mut source).unwrap().iter().map(|f| f.stream_ts_ms).collect();
-        let expected: Vec<f64> =
-            (0..60).filter(|n| *n < 30 || n % 3 == 0).map(|n| n as f64 * 1000.0 / 30.0).collect();
+        let times: Vec<f64> = read_all(&mut source)
+            .unwrap()
+            .iter()
+            .map(|f| f.stream_ts_ms)
+            .collect();
+        let expected: Vec<f64> = (0..60)
+            .filter(|n| *n < 30 || n % 3 == 0)
+            .map(|n| n as f64 * 1000.0 / 30.0)
+            .collect();
         assert_eq!(times.len(), expected.len());
         for (got, want) in times.iter().zip(&expected) {
             assert!((got - want).abs() < 1.0, "{got} vs {want}");
@@ -500,10 +552,21 @@ mod tests {
         let clips = Clips::new();
         let path = clips.make(
             "late.mkv",
-            &["-f", "lavfi", "-i", "testsrc=s=64x32:r=10:d=0.5", "-output_ts_offset", "5"],
+            &[
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc=s=64x32:r=10:d=0.5",
+                "-output_ts_offset",
+                "5",
+            ],
         );
         let mut source = FfmpegVideoSource::open(&path, None, None).unwrap();
-        let times: Vec<f64> = read_all(&mut source).unwrap().iter().map(|f| f.stream_ts_ms).collect();
+        let times: Vec<f64> = read_all(&mut source)
+            .unwrap()
+            .iter()
+            .map(|f| f.stream_ts_ms)
+            .collect();
         assert_eq!(times, [0.0, 100.0, 200.0, 300.0, 400.0]);
     }
 
@@ -512,15 +575,29 @@ mod tests {
         let clips = Clips::new();
         let path = clips.make(
             "damaged.ts",
-            &["-f", "lavfi", "-i", "testsrc=s=320x240:r=30:d=3", "-c:v", "mpeg4", "-pix_fmt", "yuv420p"],
+            &[
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc=s=320x240:r=30:d=3",
+                "-c:v",
+                "mpeg4",
+                "-pix_fmt",
+                "yuv420p",
+            ],
         );
         let mut bytes = std::fs::read(&path).unwrap();
         let third = bytes.len() / 3;
         bytes[third..].fill(0);
         std::fs::write(&path, bytes).unwrap();
 
-        let result = FfmpegVideoSource::open(&path, None, None).and_then(|mut s| read_all(&mut s)).map(|f| f.len());
-        let err = format!("{:#}", result.expect_err("a damaged file must not look complete"));
+        let result = FfmpegVideoSource::open(&path, None, None)
+            .and_then(|mut s| read_all(&mut s))
+            .map(|f| f.len());
+        let err = format!(
+            "{:#}",
+            result.expect_err("a damaged file must not look complete")
+        );
         assert!(err.contains("ffmpeg"), "{err}");
     }
 
@@ -531,18 +608,35 @@ mod tests {
                 "[Parsed_showinfo_0 @ 0x14f0] [info] n:   1 pts: {pts} pts_time:0.03 fmt:yuv420p sar:1/1 s:240x320 i:P"
             ))
         };
-        let info = |pts| Some(LogLine::Frame { pts, width: 240, height: 320 });
+        let info = |pts| {
+            Some(LogLine::Frame {
+                pts,
+                width: 240,
+                height: 320,
+            })
+        };
         assert_eq!(frame("   512"), info(Some(512)));
         assert_eq!(frame("NOPTS"), info(None));
         assert_eq!(
-            parse_log_line("[Parsed_showinfo_0 @ 0x14f0] [info] config in time_base: 1/50, frame_rate: 25/1"),
+            parse_log_line(
+                "[Parsed_showinfo_0 @ 0x14f0] [info] config in time_base: 1/50, frame_rate: 25/1"
+            ),
             Some(LogLine::TimeBase(0.02))
         );
         let error = |m: &str| Some(LogLine::Error(m.to_string()));
-        assert_eq!(parse_log_line("[mpeg4 @ 0x12] [error] Error at MB: 243"), error("Error at MB: 243"));
-        assert_eq!(parse_log_line("[fatal] no such filter"), error("no such filter"));
+        assert_eq!(
+            parse_log_line("[mpeg4 @ 0x12] [error] Error at MB: 243"),
+            error("Error at MB: 243")
+        );
+        assert_eq!(
+            parse_log_line("[fatal] no such filter"),
+            error("no such filter")
+        );
         // A title that looks like an error isn't one.
-        assert_eq!(parse_log_line("[info]     title           : [error] x"), None);
+        assert_eq!(
+            parse_log_line("[info]     title           : [error] x"),
+            None
+        );
     }
 
     #[test]
